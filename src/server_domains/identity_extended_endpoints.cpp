@@ -388,23 +388,65 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
         std::int64_t refresh_exp_ms = 0;
         bool ok = false;
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 1> fp = {pg::PgParam::bytea(tok_dig)};
-            auto rows = db.query(
+        std::optional<std::array<std::uint8_t, 48>> active_admin_sdig;
+        bool flow_found = false;
+        Uuid uid{};
+        std::int64_t ugen = 0;
+        std::vector<std::uint8_t> scope;
+        std::string opts;
+        bool is_admin_acct = false;
+        bool totp_found = false;
+        std::vector<std::uint8_t> sealed_seed;
+        std::string totp_alg;
+        std::int64_t last_step = 0;
+        std::int32_t failed_count = 0;
+
+        const std::array<pg::PgParam, 1> fp = {pg::PgParam::bytea_view(tok_dig)};
+        const std::array<pg::PgPipelineItem, 2> pre_pipe = {{
+            {
                 "SELECT u.id, u.generation, ps.account_id, f.scope, f.options, u.role "
                 "FROM public.blog_user u "
                 "JOIN public.passkey_subject ps ON ps.user_id = u.id "
                 "JOIN public.mfa_flow f ON f.user_id = u.id AND f.generation = u.generation "
                 "WHERE u.enabled AND f.digest = $1 AND f.kind = 3 AND f.expires_at > pg_catalog.clock_timestamp() "
                 "FOR UPDATE OF u, f",
-                fp);
-            if (rows.empty()) throw BusinessError(Rejection::Unauthorized, "MFA login challenge expired or invalid.");
-            Uuid uid = rows[0][0].as_uuid();
-            std::int64_t ugen = rows[0][1].as_i64();
-            account_id = rows[0][2].as_i32();
-            auto scope = rows[0][3].as_bytes();
-            std::string opts = rows[0][4].as_str();
-            const bool is_admin_acct = (rows[0][5].as_str() == "admin");
+                fp,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() < 6) return;
+                    flow_found = true;
+                    uid = rv.as_uuid(0);
+                    ugen = rv.as_i64(1);
+                    account_id = rv.as_i32(2);
+                    scope = rv.as_bytes(3);
+                    opts = rv.as_str(4);
+                    is_admin_acct = (rv.as_str(5) == "admin");
+                },
+                false,
+            },
+            {
+                "SELECT t.sealed_seed, t.algorithm, t.last_step, "
+                "       CASE WHEN t.failed_count >= 5 THEN 0 ELSE t.failed_count END "
+                "FROM public.mfa_totp t "
+                "JOIN public.mfa_flow f ON f.user_id = t.user_id "
+                "WHERE f.digest = $1 AND f.kind = 3 AND f.expires_at > pg_catalog.clock_timestamp() "
+                "  AND t.retry_after <= pg_catalog.clock_timestamp() "
+                "FOR UPDATE OF t",
+                fp,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() < 4) return;
+                    totp_found = true;
+                    sealed_seed = rv.as_bytes(0);
+                    totp_alg = rv.as_str(1);
+                    last_step = rv.as_i64(2);
+                    failed_count = rv.as_i32(3);
+                },
+                false,
+            },
+        }};
+
+        // Collapse 9-10 sequential PG RTTs into 2 RTTs (prelude lock+fetch, then fused TOTP update + session create + COMMIT).
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), pre_pipe, [&](pg::PgConnection& db, pg::PgTransaction& tx) {
+            if (!flow_found) throw BusinessError(Rejection::Unauthorized, "MFA login challenge expired or invalid.");
             if (scope.size() <= 48 || !crypto::fixed_time_equals(std::span<const std::uint8_t>(scope.data(), 48), bind_dig)) {
                 throw BusinessError(Rejection::Unauthorized, "MFA login binding mismatch.");
             }
@@ -421,41 +463,128 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 persistent = (opts == "persistent") && runtime.capabilities.site_persistent_refresh;
                 if (opts != "" && !persistent) throw BusinessError(Rejection::Unauthorized, "Invalid MFA login mode.");
             }
-            if (!verify_mfa_factor(runtime, db, uid, attempt)) return;
+            if (attempt.code.empty() == attempt.recovery_code.empty() || !totp_found) return;
 
-            db.execute("DELETE FROM public.mfa_flow WHERE digest = $1 AND kind = 3", fp);
-            std::span<const std::uint8_t> cred_id(scope.data() + 48, scope.size() - 48);
+            bool verified = false;
+            std::int64_t next_step = last_step;
+            if (!attempt.code.empty()) {
+                const std::string aad = std::format("fsus:mfa-totp:v3:{}", uid.to_string());
+                auto seed = runtime.open_secret_envelope(sealed_seed, aad);
+                if (seed) {
+                    const std::int64_t cur_step = (unix_ms_now() / 1000) / 30;
+                    for (std::int64_t delta : {-1LL, 0LL, 1LL}) {
+                        const std::int64_t cand_step = cur_step + delta;
+                        if (cand_step <= last_step) continue;
+                        const std::uint32_t expected = (totp_alg == "SHA512")
+                            ? crypto::totp_compute_sha512(*seed, cand_step * 30)
+                            : crypto::totp_compute(*seed, cand_step * 30);
+                        if (std::format("{:06}", expected) == attempt.code) {
+                            verified = true;
+                            next_step = cand_step;
+                            break;
+                        }
+                    }
+                    sec::secure_zero(*seed);
+                }
+            } else if (auto rc_dig = parse_recovery_code_digest(attempt.recovery_code)) {
+                verified = (db.execute_args("DELETE FROM public.mfa_recovery_code WHERE user_id = $1 AND digest = $2", uid, *rc_dig) == 1);
+            }
+
+            if (!verified) {
+                const std::int32_t next_fails = failed_count + 1;
+                const std::array<pg::PgParam, 3> fail_p = {
+                    pg::PgParam::uuid(uid),
+                    pg::PgParam::i64(next_step),
+                    pg::PgParam::i32(next_fails),
+                };
+                const std::array<pg::PgPipelineItem, 1> fail_pipe = {{
+                    {
+                        "UPDATE public.mfa_totp SET last_step = $2, failed_count = $3, "
+                        "retry_after = CASE WHEN $3 >= 5 THEN pg_catalog.clock_timestamp() + interval '5 minutes' ELSE pg_catalog.clock_timestamp() END "
+                        "WHERE user_id = $1",
+                        fail_p, {}, true,
+                    },
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(fail_pipe);
+                return;
+            }
+
+            const std::span<const std::uint8_t> cred_id(scope.data() + 48, scope.size() - 48);
             auto [stok, sdig] = crypto::generate_token_hex_sha384();
             sess_tok = std::move(stok);
-            auto exp_c = db.scalar("SELECT date_trunc('milliseconds', pg_catalog.clock_timestamp() + interval '8 hours')");
-            if (exp_c) access_exp_ms = exp_c->as_unix_ms();
-            std::optional<std::int64_t> sign_in_id;
-            if (is_admin_acct) {
-                auto si_c = db.scalar_args(
-                    "INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at) "
-                    "VALUES ($1, date_trunc('milliseconds', pg_catalog.clock_timestamp()), $2) RETURNING id",
-                    uid, pg::PgTimestamptz{access_exp_ms});
-                if (si_c) sign_in_id = si_c->as_i64();
-            }
-            db.execute_args(
-                "INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, device_pq_id, totp_verified_at, sign_in_id) "
-                "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp(), $7)",
-                sdig, uid, ugen, pg::PgTimestamptz{access_exp_ms}, cred_id,
+
+            const std::array<pg::PgParam, 2> totp_ok_p = {
+                pg::PgParam::uuid(uid),
+                pg::PgParam::i64(next_step),
+            };
+            const std::array<pg::PgParam, 5> sess_p = {
+                pg::PgParam::bytea_view(sdig),
+                pg::PgParam::uuid(uid),
+                pg::PgParam::i64(ugen),
+                pg::PgParam::bytea_view(cred_id),
                 bound_dev_id ? pg::PgParam::uuid(*bound_dev_id) : pg::PgParam::null(pg::oid::Uuid),
-                sign_in_id ? pg::PgParam::i64(*sign_in_id) : pg::PgParam::null(pg::oid::Int8));
+            };
+            std::array<pg::PgPipelineItem, 4> fin_pipe{};
+            std::size_t nfin = 0;
+            fin_pipe[nfin++] = {
+                "UPDATE public.mfa_totp SET last_step = $2, failed_count = 0, retry_after = pg_catalog.clock_timestamp() WHERE user_id = $1",
+                totp_ok_p, {}, true,
+            };
+            fin_pipe[nfin++] = {
+                "DELETE FROM public.mfa_flow WHERE digest = $1 AND kind = 3",
+                fp, {}, true,
+            };
+            fin_pipe[nfin++] = {
+                is_admin_acct
+                    ? "WITH ts AS ("
+                      "  SELECT date_trunc('milliseconds', pg_catalog.clock_timestamp()) AS started_at,"
+                      "         date_trunc('milliseconds', pg_catalog.clock_timestamp() + interval '8 hours') AS expires_at"
+                      "), si AS ("
+                      "  INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at)"
+                      "  SELECT $2, ts.started_at, ts.expires_at FROM ts RETURNING id, expires_at"
+                      ") "
+                      "INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, device_pq_id, totp_verified_at, sign_in_id) "
+                      "SELECT $1, $2, $3, si.expires_at, $4, $5, pg_catalog.clock_timestamp(), si.id FROM si RETURNING expires_at"
+                    : "INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, device_pq_id, totp_verified_at, sign_in_id) "
+                      "VALUES ($1, $2, $3, date_trunc('milliseconds', pg_catalog.clock_timestamp() + interval '8 hours'), $4, $5, pg_catalog.clock_timestamp(), NULL) "
+                      "RETURNING expires_at",
+                sess_p,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() > 0 && !rv.is_null(0)) access_exp_ms = rv.as_unix_ms(0);
+                },
+                true,
+            };
+            std::array<std::uint8_t, 48> rdig{};
+            Uuid fam{};
+            std::array<pg::PgParam, 3> ref_p{};
             if (persistent) {
-                auto [rtok, rdig] = crypto::generate_token_hex_sha384();
+                auto [rtok, rdig_val] = crypto::generate_token_hex_sha384();
                 refresh_tok = std::move(rtok);
-                Uuid fam = crypto::make_uuid_v4();
-                auto ic = db.scalar_args("INSERT INTO public.site_session_refresh "
+                rdig = rdig_val;
+                fam = crypto::make_uuid_v4();
+                refresh_exp_ms = unix_ms_now() + 30LL * 24 * 3600 * 1000;
+                ref_p = {pg::PgParam::uuid(fam), pg::PgParam::bytea_view(sdig), pg::PgParam::bytea_view(rdig)};
+                fin_pipe[nfin++] = {
+                    "INSERT INTO public.site_session_refresh "
                     "(family_id, access_digest, refresh_digest, generation, idle_expires_at, absolute_expires_at, rotated_at) "
                     "VALUES ($1, $2, $3, 0, statement_timestamp() + interval '720 hours', "
                     "        statement_timestamp() + interval '2160 hours', statement_timestamp()) RETURNING idle_expires_at",
-                    fam, sdig, rdig);
-                refresh_exp_ms = ic ? ic->as_unix_ms() : (unix_ms_now() + 30LL * 24 * 3600 * 1000);
+                    ref_p,
+                    [&](const pg::PgRowView& rv) {
+                        if (rv.size() > 0 && !rv.is_null(0)) refresh_exp_ms = rv.as_unix_ms(0);
+                    },
+                    true,
+                };
             }
+            runtime.lease.require_current();
+            tx.commit_fused_discard(std::span<const pg::PgPipelineItem>(fin_pipe.data(), nfin));
+            if (is_admin_acct) active_admin_sdig = sdig;
             ok = true;
         });
+        if (active_admin_sdig && runtime.admin_session_digests) {
+            runtime.admin_session_digests->mark_active(*active_admin_sdig);
+        }
         if (!ok) throw BusinessError(Rejection::Unauthorized, "MFA verification failed or expired.");
 
         auto resp = http::Response::aeds_owned(
@@ -596,21 +725,38 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             std::optional<std::array<std::uint8_t, 48>> old_access_to_evict;
 
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                auto found = db.query_args("SELECT f.family_id, s.user_id FROM public.site_session_refresh f "
+            bool found_family = false;
+            Uuid fam_id{};
+            Uuid uid{};
+            const std::array<pg::PgParam, 1> p_find = {pg::PgParam::bytea_view(*rdig)};
+            const std::array<pg::PgPipelineItem, 1> find_prelude = {{
+                {
+                    "SELECT f.family_id, s.user_id FROM public.site_session_refresh f "
                     "JOIN public.user_session s ON s.digest = f.access_digest "
                     "WHERE f.family_id = COALESCE("
                     "  (SELECT family_id FROM public.site_session_refresh WHERE refresh_digest = $1),"
                     "  (SELECT family_id FROM public.site_session_refresh_tombstone WHERE refresh_digest = $1 AND expires_at > pg_catalog.clock_timestamp()))",
-                    *rdig);
-                if (found.empty()) return;
-                Uuid fam_id = found[0][0].as_uuid();
-                Uuid uid = found[0][1].as_uuid();
+                    p_find,
+                    [&](const pg::PgRowView& r) {
+                        if (r.size() >= 2 && !found_family) {
+                            found_family = true;
+                            fam_id = r.as_uuid(0);
+                            uid = r.as_uuid(1);
+                        }
+                    },
+                    false,
+                },
+            }};
+            // Collapse 6 PG RTTs into 3 RTTs (prelude family lookup -> lock pipe -> fused rotation + COMMIT)
+            // and skip all 11 admin step-up DELETEs for reader sessions (sign_in_id IS NULL).
+            runtime.lease.run_protected_tx_with_prelude_on(conn.get(), find_prelude, [&](pg::PgConnection& db, pg::PgTransaction& tx) {
+                if (!found_family) return;
 
                 // Lock blog_user strictly before user_session & site_session_refresh in 1 pipelined RTT.
                 bool user_enabled = false;
                 bool frow_found = false;
                 bool frow_valid = false;
+                bool has_admin_sign_in = false;
                 std::vector<std::uint8_t> cur_access;
                 std::vector<std::uint8_t> cur_refresh;
                 std::vector<std::uint8_t> prev_access;
@@ -628,7 +774,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                         {
                             "SELECT f.access_digest, f.refresh_digest, f.previous_access_digest, f.generation, "
                             "       (f.idle_expires_at > pg_catalog.clock_timestamp() AND f.absolute_expires_at > pg_catalog.clock_timestamp() AND s.generation = u.generation), "
-                            "       (f.rotated_at >= pg_catalog.clock_timestamp() - interval '5 seconds'), s.generation "
+                            "       (f.rotated_at >= pg_catalog.clock_timestamp() - interval '5 seconds'), s.generation, (s.sign_in_id IS NOT NULL) "
                             "FROM public.site_session_refresh f "
                             "JOIN public.user_session s ON s.digest = f.access_digest "
                             "JOIN public.blog_user u ON u.id = s.user_id "
@@ -643,6 +789,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                                 fam_gen = r.as_i64(3);
                                 recent = r.as_bool(5);
                                 acct_gen = r.as_i64(6);
+                                has_admin_sign_in = !r.is_null(7) && r.as_bool(7);
                             }
                         },
                     }};
@@ -658,76 +805,84 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                     auto [na, na_dig] = crypto::generate_token_hex_sha384();
                     auto [nr, nr_dig] = crypto::generate_token_hex_sha384();
 
-                    // Pipeline A (1 RTT): tombstone insert + refresh rotation + all 11 admin step-up deletes.
+                    // Single commit RTT: atomic CTE (refresh rotation + gated tombstone) -> optional 11 admin step-up deletes
+                    // (admin sessions only) -> separate user_session rotation (+ admin_sign_in extension CTE so ON UPDATE CASCADE
+                    // runs cleanly) -> bounded tombstone prune -> fused COMMIT!
                     bool got_idle = false;
+                    bool got_acc = false;
                     {
-                        const std::array<pg::PgParam, 3> p_tomb = {
-                            pg::PgParam::bytea_view(cur_refresh), pg::PgParam::uuid(fam_id), pg::PgParam::i64(fam_gen)};
                         const std::array<pg::PgParam, 5> p_ref = {
                             pg::PgParam::uuid(fam_id), pg::PgParam::bytea_view(nr_dig),
                             pg::PgParam::bytea_view(cur_access), pg::PgParam::bytea_view(cur_refresh),
                             pg::PgParam::i64(fam_gen)};
                         const std::array<pg::PgParam, 1> p_sd = {pg::PgParam::bytea_view(cur_access)};
-                        const std::array<pg::PgPipelineItem, 13> rot_pipe = {{
-                            {
-                                "INSERT INTO public.site_session_refresh_tombstone (refresh_digest, family_id, generation, used_at, expires_at) "
-                                "VALUES ($1, $2, $3, statement_timestamp(), statement_timestamp() + interval '720 hours')",
-                                p_tomb, {}, true
-                            },
-                            {
-                                "UPDATE public.site_session_refresh SET refresh_digest = $2, previous_access_digest = $3, "
-                                "generation = generation + 1, idle_expires_at = LEAST(absolute_expires_at, statement_timestamp() + interval '720 hours'), "
-                                "rotated_at = statement_timestamp() "
-                                "WHERE family_id = $1 AND refresh_digest = $4 AND generation = $5 AND idle_expires_at > pg_catalog.clock_timestamp() "
-                                "RETURNING idle_expires_at",
-                                p_ref, [&](const pg::PgRowView& r) { got_idle = true; next_idle_exp = r.as_unix_ms(0); }
-                            },
-                            {"DELETE FROM public.admin_step_up WHERE session_digest = $1", p_sd, {}, true},
-                            {"DELETE FROM public.admin_site_page_step_up WHERE session_digest = $1", p_sd, {}, true},
-                            {"DELETE FROM public.admin_article_rollback_step_up WHERE session_digest = $1", p_sd, {}, true},
-                            {"DELETE FROM public.admin_appearance_step_up WHERE session_digest = $1", p_sd, {}, true},
-                            {"DELETE FROM public.comment_appeal_admin_step_up WHERE session_digest = $1", p_sd, {}, true},
-                            {"DELETE FROM public.admin_comment_batch_step_up WHERE session_digest = $1", p_sd, {}, true},
-                            {"DELETE FROM public.admin_root_comment_pow_step_up WHERE session_digest = $1", p_sd, {}, true},
-                            {"DELETE FROM public.admin_article_trash_step_up WHERE session_digest = $1", p_sd, {}, true},
-                            {"DELETE FROM public.admin_reader_governance_step_up WHERE session_digest = $1", p_sd, {}, true},
-                            {"DELETE FROM public.admin_site_config_step_up WHERE session_digest = $1", p_sd, {}, true},
-                            {"DELETE FROM public.admin_handle_step_up WHERE session_digest = $1", p_sd, {}, true},
-                        }};
-                        db.execute_pipeline_discard(rot_pipe);
-                    }
-                    if (!got_idle) throw BusinessError(Rejection::Unauthorized, "The site session is no longer available.");
-
-                    // Pipeline B (1 RTT): user_session rotation (+ admin_sign_in extension CTE) + bounded tombstone prune.
-                    // Kept in a separate statement after UPDATE site_session_refresh so ON UPDATE CASCADE runs cleanly.
-                    bool got_acc = false;
-                    {
-                        const std::array<pg::PgParam, 4> p_acc = {
+                        const std::array<pg::PgParam, 6> p_acc = {
                             pg::PgParam::bytea_view(cur_access), pg::PgParam::bytea_view(na_dig),
-                            pg::PgParam::timestamptz_ms(next_idle_exp), pg::PgParam::i64(acct_gen)};
-                        const std::array<pg::PgPipelineItem, 2> fin_pipe = {{
-                            {
-                                "WITH upd_sess AS ("
-                                "  UPDATE public.user_session SET digest = $2, expires_at = LEAST($3, statement_timestamp() + interval '8 hours') "
-                                "  WHERE digest = $1 AND generation = $4 RETURNING user_id, expires_at, sign_in_id"
-                                "), upd_admin AS ("
-                                "  UPDATE public.admin_sign_in a SET expires_at = GREATEST(a.expires_at, s.expires_at) "
-                                "  FROM upd_sess s "
-                                "  WHERE s.sign_in_id IS NOT NULL AND a.principal_id = s.user_id AND a.id = s.sign_in_id AND a.ended_at IS NULL"
-                                ") SELECT expires_at FROM upd_sess",
-                                p_acc, [&](const pg::PgRowView& r) { got_acc = true; next_access_exp = r.as_unix_ms(0); }
-                            },
-                            {
-                                "WITH expired AS ("
-                                "  SELECT refresh_digest FROM public.site_session_refresh_tombstone "
-                                "  WHERE expires_at <= pg_catalog.clock_timestamp() ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED"
-                                ") DELETE FROM public.site_session_refresh_tombstone t USING expired WHERE t.refresh_digest = expired.refresh_digest",
-                                {}, {}, true
-                            },
-                        }};
-                        db.execute_pipeline_discard(fin_pipe);
+                            pg::PgParam::i64(acct_gen), pg::PgParam::uuid(fam_id),
+                            pg::PgParam::bytea_view(nr_dig), pg::PgParam::i64(fam_gen + 1)};
+                        std::array<pg::PgPipelineItem, 14> fin_pipe{};
+                        std::size_t nfin = 0;
+                        fin_pipe[nfin++] = {
+                            "WITH rot AS ("
+                            "  UPDATE public.site_session_refresh SET refresh_digest = $2, previous_access_digest = $3, "
+                            "  generation = generation + 1, idle_expires_at = LEAST(absolute_expires_at, statement_timestamp() + interval '720 hours'), "
+                            "  rotated_at = statement_timestamp() "
+                            "  WHERE family_id = $1 AND refresh_digest = $4 AND generation = $5 AND idle_expires_at > pg_catalog.clock_timestamp() "
+                            "  RETURNING idle_expires_at"
+                            "), tomb AS ("
+                            "  INSERT INTO public.site_session_refresh_tombstone (refresh_digest, family_id, generation, used_at, expires_at) "
+                            "  SELECT $4, $1, $5, statement_timestamp(), statement_timestamp() + interval '720 hours' FROM rot"
+                            ") SELECT idle_expires_at FROM rot",
+                            p_ref,
+                            [&](const pg::PgRowView& r) { got_idle = true; next_idle_exp = r.as_unix_ms(0); },
+                            false,
+                        };
+                        if (has_admin_sign_in) {
+                            static constexpr std::array<std::string_view, 11> kAdminStepUpDeletes = {
+                                "DELETE FROM public.admin_step_up WHERE session_digest = $1",
+                                "DELETE FROM public.admin_site_page_step_up WHERE session_digest = $1",
+                                "DELETE FROM public.admin_article_rollback_step_up WHERE session_digest = $1",
+                                "DELETE FROM public.admin_appearance_step_up WHERE session_digest = $1",
+                                "DELETE FROM public.comment_appeal_admin_step_up WHERE session_digest = $1",
+                                "DELETE FROM public.admin_comment_batch_step_up WHERE session_digest = $1",
+                                "DELETE FROM public.admin_root_comment_pow_step_up WHERE session_digest = $1",
+                                "DELETE FROM public.admin_article_trash_step_up WHERE session_digest = $1",
+                                "DELETE FROM public.admin_reader_governance_step_up WHERE session_digest = $1",
+                                "DELETE FROM public.admin_site_config_step_up WHERE session_digest = $1",
+                                "DELETE FROM public.admin_handle_step_up WHERE session_digest = $1",
+                            };
+                            for (const auto sql : kAdminStepUpDeletes) {
+                                fin_pipe[nfin++] = {sql, p_sd, {}, true};
+                            }
+                        }
+                        fin_pipe[nfin++] = {
+                            "WITH ref AS ("
+                            "  SELECT idle_expires_at FROM public.site_session_refresh "
+                            "  WHERE family_id = $4 AND refresh_digest = $5 AND generation = $6"
+                            "), upd_sess AS ("
+                            "  UPDATE public.user_session SET digest = $2, "
+                            "         expires_at = LEAST((SELECT idle_expires_at FROM ref), statement_timestamp() + interval '8 hours') "
+                            "  WHERE digest = $1 AND generation = $3 AND EXISTS (SELECT 1 FROM ref) RETURNING user_id, expires_at, sign_in_id"
+                            "), upd_admin AS ("
+                            "  UPDATE public.admin_sign_in a SET expires_at = GREATEST(a.expires_at, s.expires_at) "
+                            "  FROM upd_sess s "
+                            "  WHERE s.sign_in_id IS NOT NULL AND a.principal_id = s.user_id AND a.id = s.sign_in_id AND a.ended_at IS NULL"
+                            ") SELECT expires_at FROM upd_sess",
+                            p_acc,
+                            [&](const pg::PgRowView& r) { got_acc = true; next_access_exp = r.as_unix_ms(0); },
+                            false,
+                        };
+                        fin_pipe[nfin++] = {
+                            "WITH expired AS ("
+                            "  SELECT refresh_digest FROM public.site_session_refresh_tombstone "
+                            "  WHERE expires_at <= pg_catalog.clock_timestamp() ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED"
+                            ") DELETE FROM public.site_session_refresh_tombstone t USING expired WHERE t.refresh_digest = expired.refresh_digest",
+                            {}, {}, true,
+                        };
+                        runtime.lease.require_current();
+                        tx.commit_fused_discard(std::span<const pg::PgPipelineItem>(fin_pipe.data(), nfin));
                     }
-                    if (!got_acc) throw BusinessError(Rejection::Unauthorized, "The site session is no longer available.");
+                    if (!got_idle || !got_acc) throw BusinessError(Rejection::Unauthorized, "The site session is no longer available.");
 
                     next_access = std::move(na);
                     next_refresh = std::move(nr);
@@ -757,14 +912,20 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                     status = RStatus::Contention;
                     return;
                 }
-                // Replay outside contention window -> compromise detected -> revoke entire family!
-                db.execute_args(
-                    "WITH retired AS (DELETE FROM public.user_session WHERE digest = $1 RETURNING user_id, sign_in_id) "
-                    "UPDATE public.admin_sign_in si "
-                    "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
-                    "FROM retired WHERE retired.sign_in_id IS NOT NULL "
-                    "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
-                    cur_access);
+                // Replay outside contention window -> compromise detected -> revoke entire family in 1 commit RTT!
+                const std::array<pg::PgParam, 1> p_rev = {pg::PgParam::bytea_view(cur_access)};
+                const std::array<pg::PgPipelineItem, 1> rev_pipe = {{
+                    {
+                        "WITH retired AS (DELETE FROM public.user_session WHERE digest = $1 RETURNING user_id, sign_in_id) "
+                        "UPDATE public.admin_sign_in si "
+                        "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
+                        "FROM retired WHERE retired.sign_in_id IS NOT NULL "
+                        "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
+                        p_rev, {}, true,
+                    },
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(rev_pipe);
                 if (cur_access.size() == 48) {
                     std::array<std::uint8_t, 48> ev{};
                     std::memcpy(ev.data(), cur_access.data(), 48);

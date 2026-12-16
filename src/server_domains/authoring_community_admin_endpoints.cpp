@@ -3,6 +3,7 @@ module fsus.server.domains;
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.secure_mem;
 import fsus.crypto;
 import fsus.json;
 import fsus.zip;
@@ -1618,59 +1619,109 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft draft{};
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto prev = db.query_args(
+        bool found_existing = false;
+        std::vector<std::uint8_t> existing_fp;
+        wire::Draft existing_draft{};
+        bool found_article = false;
+        std::int64_t cur_rev = 0;
+        std::string art_title;
+        std::string art_body;
+        bool art_published = false;
+
+        const std::array<pg::PgParam, 2> idemp_p = {
+            pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.command_id),
+        };
+        const std::array<pg::PgParam, 2> art_p = {
+            pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(admin.uuid),
+        };
+        const std::array<pg::PgPipelineItem, 2> prelude = {{
+            {
                 "SELECT fingerprint, article_id, revision, title, body, published "
                 "FROM public.article_command WHERE actor_id = $1 AND command_id = $2",
-                admin.uuid, cmd.command_id);
-            if (!prev.empty()) {
-                auto prev_fp = prev[0][0].as_bytes();
-                if (!crypto::fixed_time_equals(prev_fp, fp)) {
-                    throw BusinessError(Rejection::Conflict, "Command ID reused with different backdrop payload.");
-                }
-                draft = wire::Draft{
-                    prev[0][1].as_i32(), prev[0][2].as_i64(), prev[0][3].as_str(), prev[0][4].as_str(), prev[0][5].as_bool()
-                };
-                return;
-            }
-
-            auto arows = db.query_args(
+                idemp_p,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 6) {
+                        found_existing = true;
+                        existing_fp = rv.as_bytes(0);
+                        existing_draft = wire::Draft{
+                            rv.as_i32(1), rv.as_i64(2), rv.as_str(3), rv.as_str(4), rv.as_bool(5),
+                        };
+                    }
+                },
+                false,
+            },
+            {
                 "SELECT revision, title, body, (published_revision IS NOT NULL) FROM public.article "
                 "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
-                cmd.article_id, admin.uuid);
-            if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
-            const std::int64_t cur_rev = arows[0][0].as_i64();
+                art_p,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 4) {
+                        found_article = true;
+                        cur_rev = rv.as_i64(0);
+                        art_title = rv.as_str(1);
+                        art_body = rv.as_str(2);
+                        art_published = rv.as_bool(3);
+                    }
+                },
+                false,
+            },
+        }};
+
+        // Collapse 10 sequential PG RTTs into 2 RTTs and skip redundant copy+delete of article_revision_backdrop.
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), prelude, [&](pg::PgConnection&, pg::PgTransaction& tx) {
+            if (found_existing) {
+                if (!crypto::fixed_time_equals(existing_fp, fp)) {
+                    throw BusinessError(Rejection::Conflict, "Command ID reused with different backdrop payload.");
+                }
+                draft = std::move(existing_draft);
+                return;
+            }
+            if (!found_article) throw BusinessError(Rejection::NotFound, "Draft not found.");
             if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
             const std::int64_t next_rev = cur_rev + 1;
-            const std::string title = arows[0][1].as_str();
-            const std::string body = arows[0][2].as_str();
-            const bool published = arows[0][3].as_bool();
 
-            db.execute_args(
-                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                cmd.article_id, next_rev, title, body);
-            copy_revision_metadata(db, cmd.article_id, cur_rev, next_rev);
-            db.execute_args(
-                "DELETE FROM public.article_revision_backdrop WHERE article_id = $1 AND revision = $2",
-                cmd.article_id, next_rev);
+            using P = pg::PgParam;
+            const std::array<P, 3> copy_p = {
+                P::i32(cmd.article_id), P::i64(cur_rev), P::i64(next_rev),
+            };
+            std::array<std::uint8_t, 48> pack_sha{};
+            std::array<P, 6> bd_p{};
+            const std::array<P, 8> fin_p = {
+                P::i32(cmd.article_id), P::i64(next_rev), P::uuid(admin.uuid), P::uuid(cmd.command_id),
+                P::bytea_view(fp), P::text_view(art_title), P::text_view(art_body), P::boolean(art_published),
+            };
+            std::array<pg::PgPipelineItem, 8> save_pipe{};
+            std::size_t nsave = 0;
+            save_pipe[nsave++] = {CopyRevisionWithSummarySql, copy_p, {}, true};
+            save_pipe[nsave++] = {CopyRevisionCategorySql, copy_p, {}, true};
+            save_pipe[nsave++] = {CopyRevisionTagsSql, copy_p, {}, true};
+            save_pipe[nsave++] = {CopyRevisionRightsSql, copy_p, {}, true};
+            save_pipe[nsave++] = {CopyRevisionMediaSql, copy_p, {}, true};
+            save_pipe[nsave++] = {CopyRevisionCoverSql, copy_p, {}, true};
             if (cmd.enabled) {
-                const auto pack_sha = crypto::Sha384::hash(cmd.baked_pack);
-                db.execute_args(
+                pack_sha = crypto::Sha384::hash(cmd.baked_pack);
+                bd_p = {
+                    P::i32(cmd.article_id), P::i64(next_rev), P::i32(cmd.schema_version),
+                    P::text_view(cmd.source_json), P::bytea_view(cmd.baked_pack), P::bytea_view(pack_sha),
+                };
+                save_pipe[nsave++] = {
                     "INSERT INTO public.article_revision_backdrop "
                     "(article_id, revision, schema_version, source_json, baked_pack, baked_sha384) "
                     "VALUES ($1, $2, $3, $4::jsonb, $5, $6)",
-                    cmd.article_id, next_rev, cmd.schema_version, cmd.source_json, cmd.baked_pack, pack_sha);
+                    bd_p, {}, true,
+                };
             }
-            db.execute_args(
-                "UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1",
-                cmd.article_id, next_rev);
-            db.execute_args(
-                "INSERT INTO public.article_command "
+            save_pipe[nsave++] = {
+                "WITH upd AS ("
+                "  UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1"
+                ") INSERT INTO public.article_command "
                 "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                admin.uuid, cmd.command_id, fp, cmd.article_id, next_rev, title, body, published);
-            draft = wire::Draft{cmd.article_id, next_rev, title, body, published};
+                "VALUES ($3, $4, $5, $1, $2, $6, $7, $8)",
+                fin_p, {}, true,
+            };
+            runtime.lease.require_current();
+            tx.commit_fused_discard(std::span<const pg::PgPipelineItem>(save_pipe.data(), nsave));
+            draft = wire::Draft{cmd.article_id, next_rev, std::move(art_title), std::move(art_body), art_published};
         });
         return aeds_no_store(draft);
     }, {RatePolicy::Command});
@@ -3032,44 +3083,155 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         contracts::InboxDetailWireItem detail{};
         bool created_new = false;
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto existing = db.query_args("SELECT fingerprint, conversation_id FROM public.inbox_command "
+        bool found_existing = false;
+        std::vector<std::uint8_t> existing_fp;
+        std::int64_t existing_conv_id = 0;
+        const std::array<pg::PgParam, 2> idemp_p = {
+            pg::PgParam::uuid(actor.uuid), pg::PgParam::text_view(mut_id),
+        };
+        const std::array<pg::PgPipelineItem, 1> pre_pipe = {{
+            {
+                "SELECT fingerprint, conversation_id FROM public.inbox_command "
                 "WHERE account_id = $1 AND NOT is_service AND command_id = $2",
-                actor.uuid, mut_id);
-            if (!existing.empty()) {
-                if (!crypto::fixed_time_equals(existing[0][0].as_bytes(), fp)) {
+                idemp_p,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 2) {
+                        found_existing = true;
+                        existing_fp = rv.as_bytes(0);
+                        existing_conv_id = rv.as_i64(1);
+                    }
+                },
+                false,
+            },
+        }};
+
+        // Collapse 9-10 sequential PG RTTs into 2 RTTs (prelude idempotency check -> fused CTE insert + conversation update + COMMIT).
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), pre_pipe, [&](pg::PgConnection& db, pg::PgTransaction& tx) {
+            if (found_existing) {
+                if (!crypto::fixed_time_equals(existing_fp, fp)) {
                     throw BusinessError(Rejection::Conflict, "Idempotency key reused with different message.");
                 }
-                detail = load_inbox_detail(db, existing[0][1].as_i64(), false);
+                detail = load_inbox_detail(db, existing_conv_id, false);
                 detail.replayed = true;
                 return;
             }
 
-            if (req.header(wire::headers::PowProof).has_value()) {
-                runtime.verify_and_consume_scoped_pow( db, req, std::format("inbox-create:{}", actor.uuid.to_string()));
+            const bool has_pow = req.header(wire::headers::PowProof).has_value();
+            std::array<std::uint8_t, 48> pow_dig{};
+            if (has_pow) {
+                pow_dig = runtime.verify_scoped_pow_digest(req, std::format("inbox-create:{}", actor.uuid.to_string()));
             }
 
-            auto cid_cell = db.scalar_args("INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
-                "VALUES ($1, $2, 0, false, pg_catalog.clock_timestamp()) RETURNING id",
-                actor.uuid, subject);
-            std::int64_t conv_id = cid_cell ? cid_cell->as_i64() : 1;
+            std::int64_t conv_id = 0;
+            std::int64_t msg_id = 0;
+            std::int64_t sent_ms = 0;
+            auto on_created = [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 3) {
+                    conv_id = rv.as_i64(0);
+                    msg_id = rv.as_i64(1);
+                    sent_ms = rv.as_unix_ms(2);
+                }
+            };
+            static constexpr std::string_view kUpdateConvSql =
+                "UPDATE public.inbox_conversation c "
+                "SET last_message_id = ic.message_id, read_through = ic.message_id, last_message_at = m.sent_at "
+                "FROM public.inbox_command ic "
+                "JOIN public.inbox_message m ON m.conversation_id = ic.conversation_id AND m.id = ic.message_id "
+                "WHERE ic.account_id = $1 AND NOT ic.is_service AND ic.command_id = $2 AND c.id = ic.conversation_id";
 
-            auto mid_cell = db.scalar_args("INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
-                "VALUES ($1, 0, false, $2, pg_catalog.clock_timestamp()) RETURNING id",
-                conv_id, body);
-            std::int64_t msg_id = mid_cell ? mid_cell->as_i64() : 1;
+            if (has_pow) {
+                const std::array<pg::PgParam, 6> ins_p = {
+                    pg::PgParam::bytea_view(pow_dig),
+                    pg::PgParam::uuid(actor.uuid),
+                    pg::PgParam::text_view(subject),
+                    pg::PgParam::text_view(body),
+                    pg::PgParam::text_view(mut_id),
+                    pg::PgParam::bytea_view(fp),
+                };
+                const std::array<pg::PgPipelineItem, 2> fin_pipe = {{
+                    {
+                        "WITH pow_ok AS ("
+                        "  INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
+                        "  VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') "
+                        "  ON CONFLICT DO NOTHING RETURNING 1 AS ok"
+                        "), conv AS ("
+                        "  INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
+                        "  SELECT $2, $3, 0, false, pg_catalog.clock_timestamp() FROM pow_ok RETURNING id"
+                        "), msg AS ("
+                        "  INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+                        "  SELECT conv.id, 0, false, $4, pg_catalog.clock_timestamp() FROM conv RETURNING conversation_id, id, sent_at"
+                        "), cmd AS ("
+                        "  INSERT INTO public.inbox_command (account_id, is_service, command_id, fingerprint, conversation_id, message_id) "
+                        "  SELECT $2, false, $5, $6, msg.conversation_id, msg.id FROM msg"
+                        "), deliv AS ("
+                        "  INSERT INTO public.inbox_delivery (account_id, last_sequence) "
+                        "  SELECT $2, 1 FROM msg "
+                        "  ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 "
+                        "  RETURNING last_sequence"
+                        "), ev AS ("
+                        "  INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
+                        "  SELECT $2, deliv.last_sequence, 12::smallint, msg.conversation_id, msg.id, msg.sent_at FROM msg CROSS JOIN deliv"
+                        "), wake AS ("
+                        "  SELECT pg_catalog.pg_notify('fsus_inbox_wake', 'admins') FROM msg"
+                        ") SELECT msg.conversation_id, msg.id, msg.sent_at FROM msg",
+                        ins_p, on_created, false,
+                    },
+                    {kUpdateConvSql, idemp_p, {}, true},
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(fin_pipe);
+                if (conv_id == 0) {
+                    throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
+                }
+            } else {
+                const std::array<pg::PgParam, 5> ins_p = {
+                    pg::PgParam::uuid(actor.uuid),
+                    pg::PgParam::text_view(subject),
+                    pg::PgParam::text_view(body),
+                    pg::PgParam::text_view(mut_id),
+                    pg::PgParam::bytea_view(fp),
+                };
+                const std::array<pg::PgPipelineItem, 2> fin_pipe = {{
+                    {
+                        "WITH conv AS ("
+                        "  INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
+                        "  VALUES ($1, $2, 0, false, pg_catalog.clock_timestamp()) RETURNING id"
+                        "), msg AS ("
+                        "  INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+                        "  SELECT conv.id, 0, false, $3, pg_catalog.clock_timestamp() FROM conv RETURNING conversation_id, id, sent_at"
+                        "), cmd AS ("
+                        "  INSERT INTO public.inbox_command (account_id, is_service, command_id, fingerprint, conversation_id, message_id) "
+                        "  SELECT $1, false, $4, $5, msg.conversation_id, msg.id FROM msg"
+                        "), deliv AS ("
+                        "  INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
+                        "  ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 "
+                        "  RETURNING last_sequence"
+                        "), ev AS ("
+                        "  INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
+                        "  SELECT $1, deliv.last_sequence, 12::smallint, msg.conversation_id, msg.id, msg.sent_at FROM msg CROSS JOIN deliv"
+                        "), wake AS ("
+                        "  SELECT pg_catalog.pg_notify('fsus_inbox_wake', 'admins') FROM msg"
+                        ") SELECT msg.conversation_id, msg.id, msg.sent_at FROM msg",
+                        ins_p, on_created, false,
+                    },
+                    {kUpdateConvSql, idemp_p, {}, true},
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(fin_pipe);
+            }
 
-            db.execute_args("UPDATE public.inbox_conversation SET last_message_id = $1, read_through = $1, "
-                "last_message_at = pg_catalog.clock_timestamp() WHERE id = $2",
-                msg_id, conv_id);
-
-            db.execute_args("INSERT INTO public.inbox_command (account_id, is_service, command_id, fingerprint, conversation_id, message_id) "
-                "VALUES ($1, false, $2, $3, $4, $5)",
-                actor.uuid, mut_id, fp, conv_id, msg_id);
-
-            (void)append_inbox_event(db, actor.uuid, 12, conv_id, msg_id);
-            db.execute("SELECT pg_catalog.pg_notify('fsus_inbox_wake', 'admins')");
-            detail = load_inbox_detail(db, conv_id, false);
+            detail.id = conv_id;
+            detail.subject = subject;
+            detail.status = 0;
+            detail.is_system = false;
+            detail.previous_read = msg_id;
+            detail.read_snapshot = msg_id;
+            detail.last_message_at_ms = sent_ms;
+            detail.can_reply = true;
+            detail.unread_count = 0;
+            detail.messages.push_back(contracts::InboxMessageWireItem{
+                msg_id, conv_id, 0, sent_ms, body, actor.handle_or_name, false,
+            });
             created_new = true;
         });
 
@@ -3115,50 +3277,167 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto actor = runtime.require_reader(conn.get(), req);
         contracts::InboxMessageWireItem out_msg{};
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto existing = db.query_args("SELECT ic.fingerprint, m.id, m.body, m.sent_at FROM public.inbox_command ic "
+        bool found_existing = false;
+        std::vector<std::uint8_t> existing_fp;
+        std::int64_t existing_msg_id = 0;
+        std::string existing_body;
+        std::int64_t existing_sent_ms = 0;
+        bool conv_found = false;
+        std::int32_t conv_status = 0;
+        bool conv_is_system = false;
+
+        const std::array<pg::PgParam, 2> idemp_p = {
+            pg::PgParam::uuid(actor.uuid), pg::PgParam::text_view(mut_id),
+        };
+        const std::array<pg::PgParam, 2> conv_p = {
+            pg::PgParam::i64(*conv_id), pg::PgParam::uuid(actor.uuid),
+        };
+        const std::array<pg::PgPipelineItem, 2> pre_pipe = {{
+            {
+                "SELECT ic.fingerprint, m.id, m.body, m.sent_at FROM public.inbox_command ic "
                 "JOIN public.inbox_message m ON m.conversation_id = ic.conversation_id AND m.id = ic.message_id "
                 "WHERE ic.account_id = $1 AND NOT ic.is_service AND ic.command_id = $2",
-                actor.uuid, mut_id);
-            if (!existing.empty()) {
-                if (!crypto::fixed_time_equals(existing[0][0].as_bytes(), fp)) {
+                idemp_p,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 4) {
+                        found_existing = true;
+                        existing_fp = rv.as_bytes(0);
+                        existing_msg_id = rv.as_i64(1);
+                        existing_body = rv.as_str(2);
+                        existing_sent_ms = rv.as_unix_ms(3);
+                    }
+                },
+                false,
+            },
+            {
+                "SELECT status, is_system FROM public.inbox_conversation WHERE id = $1 AND account_id = $2 FOR UPDATE",
+                conv_p,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 2) {
+                        conv_found = true;
+                        conv_status = rv.as_i32(0);
+                        conv_is_system = rv.as_bool(1);
+                    }
+                },
+                false,
+            },
+        }};
+
+        // Collapse 9 sequential PG RTTs into 2 RTTs (prelude idempotency+lock -> fused reply CTE + COMMIT).
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), pre_pipe, [&](pg::PgConnection&, pg::PgTransaction& tx) {
+            if (found_existing) {
+                if (!crypto::fixed_time_equals(existing_fp, fp)) {
                     throw BusinessError(Rejection::Conflict, "Idempotency key reused with different reply.");
                 }
                 out_msg = contracts::InboxMessageWireItem{
-                    existing[0][1].as_i64(), *conv_id, 0, existing[0][3].as_unix_ms(),
-                    existing[0][2].as_str(), actor.handle_or_name, true
+                    existing_msg_id, *conv_id, 0, existing_sent_ms,
+                    std::move(existing_body), actor.handle_or_name, true
                 };
                 return;
             }
-
-            auto crows = db.query_args("SELECT status, is_system FROM public.inbox_conversation WHERE id = $1 AND account_id = $2 FOR UPDATE",
-                *conv_id, actor.uuid);
-            if (crows.empty()) throw BusinessError(Rejection::NotFound, "Conversation not found.");
-            if (crows[0][1].as_bool() || crows[0][0].as_i32() == 2) {
+            if (!conv_found) throw BusinessError(Rejection::NotFound, "Conversation not found.");
+            if (conv_is_system || conv_status == 2) {
                 throw BusinessError(Rejection::Forbidden, "Conversation is closed for replies.");
             }
 
-            if (req.header(wire::headers::PowProof).has_value()) {
-                runtime.verify_and_consume_scoped_pow( db, req, std::format("inbox-reply:{}:{}", actor.uuid.to_string(), *conv_id));
+            const bool has_pow = req.header(wire::headers::PowProof).has_value();
+            std::array<std::uint8_t, 48> pow_dig{};
+            if (has_pow) {
+                pow_dig = runtime.verify_scoped_pow_digest(req, std::format("inbox-reply:{}:{}", actor.uuid.to_string(), *conv_id));
             }
 
-            auto mrows = db.query_args("INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
-                "VALUES ($1, 0, false, $2, pg_catalog.clock_timestamp()) RETURNING id, sent_at",
-                *conv_id, body);
-            std::int64_t msg_id = mrows[0][0].as_i64();
+            std::int64_t msg_id = 0;
+            std::int64_t sent_ms = 0;
+            auto on_msg = [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 2) {
+                    msg_id = rv.as_i64(0);
+                    sent_ms = rv.as_unix_ms(1);
+                }
+            };
+            static constexpr std::string_view kUpdateReplyConvSql =
+                "UPDATE public.inbox_conversation c "
+                "SET last_message_id = ic.message_id, read_through = ic.message_id, last_message_at = m.sent_at "
+                "FROM public.inbox_command ic "
+                "JOIN public.inbox_message m ON m.conversation_id = ic.conversation_id AND m.id = ic.message_id "
+                "WHERE ic.account_id = $1 AND NOT ic.is_service AND ic.command_id = $2 AND c.id = ic.conversation_id";
 
-            db.execute_args("UPDATE public.inbox_conversation SET last_message_id = $1, read_through = $1, "
-                "last_message_at = pg_catalog.clock_timestamp() WHERE id = $2",
-                msg_id, *conv_id);
+            if (has_pow) {
+                const std::array<pg::PgParam, 6> p_rep = {
+                    pg::PgParam::bytea_view(pow_dig),
+                    pg::PgParam::i64(*conv_id),
+                    pg::PgParam::text_view(body),
+                    pg::PgParam::uuid(actor.uuid),
+                    pg::PgParam::text_view(mut_id),
+                    pg::PgParam::bytea_view(fp),
+                };
+                const std::array<pg::PgPipelineItem, 2> fin_pipe = {{
+                    {
+                        "WITH pow_ok AS ("
+                        "  INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
+                        "  VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') "
+                        "  ON CONFLICT DO NOTHING RETURNING 1 AS ok"
+                        "), msg AS ("
+                        "  INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+                        "  SELECT $2, 0, false, $3, pg_catalog.clock_timestamp() FROM pow_ok RETURNING id, sent_at"
+                        "), cmd AS ("
+                        "  INSERT INTO public.inbox_command (account_id, is_service, command_id, fingerprint, conversation_id, message_id) "
+                        "  SELECT $4, false, $5, $6, $2, msg.id FROM msg"
+                        "), deliv AS ("
+                        "  INSERT INTO public.inbox_delivery (account_id, last_sequence) "
+                        "  SELECT $4, 1 FROM msg "
+                        "  ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 "
+                        "  RETURNING last_sequence"
+                        "), ev AS ("
+                        "  INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
+                        "  SELECT $4, deliv.last_sequence, 13::smallint, $2, msg.id, msg.sent_at FROM msg CROSS JOIN deliv"
+                        "), wake AS ("
+                        "  SELECT pg_catalog.pg_notify('fsus_inbox_wake', 'admins') FROM msg"
+                        ") SELECT msg.id, msg.sent_at FROM msg",
+                        p_rep, on_msg, false,
+                    },
+                    {kUpdateReplyConvSql, idemp_p, {}, true},
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(fin_pipe);
+                if (msg_id == 0) {
+                    throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
+                }
+            } else {
+                const std::array<pg::PgParam, 5> p_rep = {
+                    pg::PgParam::i64(*conv_id),
+                    pg::PgParam::text_view(body),
+                    pg::PgParam::uuid(actor.uuid),
+                    pg::PgParam::text_view(mut_id),
+                    pg::PgParam::bytea_view(fp),
+                };
+                const std::array<pg::PgPipelineItem, 2> fin_pipe = {{
+                    {
+                        "WITH msg AS ("
+                        "  INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+                        "  VALUES ($1, 0, false, $2, pg_catalog.clock_timestamp()) RETURNING id, sent_at"
+                        "), cmd AS ("
+                        "  INSERT INTO public.inbox_command (account_id, is_service, command_id, fingerprint, conversation_id, message_id) "
+                        "  SELECT $3, false, $4, $5, $1, msg.id FROM msg"
+                        "), deliv AS ("
+                        "  INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($3, 1) "
+                        "  ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 "
+                        "  RETURNING last_sequence"
+                        "), ev AS ("
+                        "  INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
+                        "  SELECT $3, deliv.last_sequence, 13::smallint, $1, msg.id, msg.sent_at FROM msg CROSS JOIN deliv"
+                        "), wake AS ("
+                        "  SELECT pg_catalog.pg_notify('fsus_inbox_wake', 'admins') FROM msg"
+                        ") SELECT msg.id, msg.sent_at FROM msg",
+                        p_rep, on_msg, false,
+                    },
+                    {kUpdateReplyConvSql, idemp_p, {}, true},
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(fin_pipe);
+            }
 
-            db.execute_args("INSERT INTO public.inbox_command (account_id, is_service, command_id, fingerprint, conversation_id, message_id) "
-                "VALUES ($1, false, $2, $3, $4, $5)",
-                actor.uuid, mut_id, fp, *conv_id, msg_id);
-
-            (void)append_inbox_event(db, actor.uuid, 13, *conv_id, msg_id);
-            db.execute("SELECT pg_catalog.pg_notify('fsus_inbox_wake', 'admins')");
             out_msg = contracts::InboxMessageWireItem{
-                msg_id, *conv_id, 0, mrows[0][1].as_unix_ms(), body, actor.handle_or_name, false
+                msg_id, *conv_id, 0, sent_ms, body, actor.handle_or_name, false
             };
         });
 
@@ -3398,52 +3677,204 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, true);
-        bool need_proof = false;
+        auto proof_hdr = req.header(wire::headers::MfaProof);
+        auto proof_raw = (proof_hdr && !proof_hdr->empty()) ? base64url_decode(*proof_hdr) : std::nullopt;
+        if (!proof_raw || proof_raw->size() != 32) {
+            return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+        }
+        const auto proof_dig = crypto::Sha384::hash(*proof_raw);
+        sec::secure_zero(*proof_raw);
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            if (!runtime.consume_admin_step_up_proof(db, admin, AdminStepUpAction::ModerateComment,
-                                                     req.header(wire::headers::MfaProof), stepup_fp)) {
+        bool need_proof = false;
+        bool proof_consumed = false;
+        bool claim_found = false;
+        std::vector<std::uint8_t> stored_claim_dig;
+        std::int64_t stored_claim_gen = 0;
+        std::int64_t stored_claim_ver = 0;
+        bool comment_found = false;
+        std::int32_t comment_status = -1;
+        std::int64_t comment_ver = 0;
+        std::optional<Uuid> reply_notice_recipient;
+        std::string reply_notice_subj;
+        std::string reply_notice_body;
+
+        const std::array<pg::PgParam, 6> p_proof = {
+            pg::PgParam::bytea_view(proof_dig),
+            pg::PgParam::uuid(admin.uuid),
+            pg::PgParam::bytea_view(admin.token_digest),
+            pg::PgParam::i64(admin.generation),
+            pg::PgParam::i32(static_cast<std::int32_t>(AdminStepUpAction::ModerateComment)),
+            pg::PgParam::bytea_view(stepup_fp),
+        };
+        const std::array<pg::PgParam, 3> p_claim = {
+            pg::PgParam::i32(dec.article_id), pg::PgParam::i64(dec.comment_id), pg::PgParam::uuid(admin.uuid),
+        };
+        const std::array<pg::PgParam, 2> p_cmt = {
+            pg::PgParam::i32(dec.article_id), pg::PgParam::i64(dec.comment_id),
+        };
+        std::array<pg::PgPipelineItem, 4> pre_pipe{};
+        std::size_t npre = 0;
+        pre_pipe[npre++] = {
+            "DELETE FROM public.admin_step_up WHERE digest = $1 AND principal_id = $2 AND session_digest = $3 "
+            "AND generation = $4 AND kind = 2 AND action = $5 AND body_digest = $6 "
+            "AND expires_at > pg_catalog.clock_timestamp() RETURNING 1",
+            p_proof,
+            [&](const pg::PgRowView&) { proof_consumed = true; },
+            false,
+        };
+        pre_pipe[npre++] = {
+            "SELECT claim_digest, claim_generation, claim_version "
+            "FROM public.admin_comment_claim "
+            "WHERE article_id = $1 AND comment_id = $2 AND principal_id = $3 "
+            "  AND expires_at > pg_catalog.clock_timestamp() FOR UPDATE",
+            p_claim,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 3) {
+                    claim_found = true;
+                    stored_claim_dig = rv.as_bytes(0);
+                    stored_claim_gen = rv.as_i64(1);
+                    stored_claim_ver = rv.as_i64(2);
+                }
+            },
+            false,
+        };
+        pre_pipe[npre++] = {
+            "SELECT moderation_status, moderation_version FROM public.comment "
+            "WHERE article_id = $1 AND id = $2 FOR UPDATE",
+            p_cmt,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 2) {
+                    comment_found = true;
+                    comment_status = rv.as_i32(0);
+                    comment_ver = rv.as_i64(1);
+                }
+            },
+            false,
+        };
+        if (dec.decision == 1) {
+            pre_pipe[npre++] = {
+                "SELECT p_own.user_id, c.display_name, LEFT(c.body, 300), a.title, c_own.user_id "
+                "FROM public.comment c "
+                "JOIN public.comment_account_owner c_own ON c_own.article_id = c.article_id AND c_own.comment_id = c.id "
+                "JOIN public.comment_account_owner p_own ON p_own.article_id = c.article_id AND p_own.comment_id = c.parent_id "
+                "JOIN public.article a ON a.id = c.article_id "
+                "WHERE c.article_id = $1 AND c.id = $2 AND c.parent_id IS NOT NULL",
+                p_cmt,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 5 && !reply_notice_recipient.has_value()) {
+                        const Uuid rec = rv.as_uuid(0);
+                        const Uuid auth = rv.as_uuid(4);
+                        if (rec != auth) {
+                            reply_notice_recipient = rec;
+                            reply_notice_subj = std::format("New reply on: {}", rv.as_str(3).substr(0, 120));
+                            reply_notice_body = std::format("{} replied to your comment:\n\n{}", rv.as_str(1), rv.as_str(2));
+                        }
+                    }
+                },
+                false,
+            };
+        }
+
+        // Collapse 7-10 sequential PG RTTs into 2 RTTs (prelude proof+claim+comment+notice lookup -> fused write+notice+COMMIT).
+        runtime.lease.run_protected_tx_with_prelude_on(
+            conn.get(), std::span<const pg::PgPipelineItem>(pre_pipe.data(), npre),
+            [&](pg::PgConnection&, pg::PgTransaction& tx) {
+            if (!proof_consumed) {
                 need_proof = true;
                 return;
             }
-
-            auto clrows = db.query_args("SELECT claim_digest, claim_generation, claim_version, claimed_comment_version "
-                "FROM public.admin_comment_claim "
-                "WHERE article_id = $1 AND comment_id = $2 AND principal_id = $3 "
-                "  AND expires_at > pg_catalog.clock_timestamp() FOR UPDATE",
-                dec.article_id, dec.comment_id, admin.uuid);
-            if (clrows.empty() || !crypto::fixed_time_equals(clrows[0][0].as_bytes(), claim_dig) ||
-                clrows[0][1].as_i64() != dec.claim_generation || clrows[0][2].as_i64() != dec.claim_version) {
+            if (!claim_found || !crypto::fixed_time_equals(stored_claim_dig, claim_dig) ||
+                stored_claim_gen != dec.claim_generation || stored_claim_ver != dec.claim_version) {
                 throw BusinessError(Rejection::Conflict, "Moderation claim expired or superseded.");
             }
-
-            auto updated = db.execute_args("UPDATE public.comment SET moderation_status = $1, moderation_version = moderation_version + 1 "
-                "WHERE article_id = $2 AND id = $3 AND moderation_status = 0 AND moderation_version = $4",
-                static_cast<std::int16_t>(dec.decision), dec.article_id, dec.comment_id, dec.comment_version);
-            if (updated == 0) {
+            if (!comment_found || comment_status != 0 || comment_ver != dec.comment_version) {
                 throw BusinessError(Rejection::Conflict, "Comment moderation state changed concurrently.");
             }
 
-            db.execute_args("INSERT INTO public.admin_comment_moderation "
+            const std::int64_t next_ver = dec.comment_version + 1;
+            const std::array<pg::PgParam, 4> p_upd = {
+                pg::PgParam::i16(static_cast<std::int16_t>(dec.decision)),
+                pg::PgParam::i32(dec.article_id),
+                pg::PgParam::i64(dec.comment_id),
+                pg::PgParam::i64(dec.comment_version),
+            };
+            const std::array<pg::PgParam, 6> p_mod = {
+                pg::PgParam::i32(dec.article_id),
+                pg::PgParam::i64(dec.comment_id),
+                pg::PgParam::uuid(admin.uuid),
+                pg::PgParam::i16(static_cast<std::int16_t>(dec.decision)),
+                pg::PgParam::text_view(dec.reason),
+                pg::PgParam::i64(next_ver),
+            };
+            std::string rec_str;
+            std::array<pg::PgParam, 7> p_notice{};
+            std::array<pg::PgPipelineItem, 5> fin_pipe{};
+            std::size_t nfin = 0;
+            fin_pipe[nfin++] = {
+                "UPDATE public.comment SET moderation_status = $1, moderation_version = moderation_version + 1 "
+                "WHERE article_id = $2 AND id = $3 AND moderation_status = 0 AND moderation_version = $4",
+                p_upd, {}, true,
+            };
+            fin_pipe[nfin++] = {
+                "INSERT INTO public.admin_comment_moderation "
                 "(article_id, comment_id, principal_id, previous_status, next_status, reason, happened_at, comment_version) "
                 "VALUES ($1, $2, $3, 0, $4, $5, pg_catalog.clock_timestamp(), $6)",
-                dec.article_id,
-                dec.comment_id,
-                admin.uuid,
-                static_cast<std::int16_t>(dec.decision),
-                dec.reason,
-                dec.comment_version + 1);
-
-            db.execute_args("DELETE FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2",
-                dec.article_id, dec.comment_id);
-
-            if (dec.decision == 1) {
-                deliver_approved_reply_notice(runtime, db, dec.article_id, dec.comment_id, dec.comment_version + 1);
+                p_mod, {}, true,
+            };
+            fin_pipe[nfin++] = {
+                "DELETE FROM public.admin_comment_claim WHERE article_id = $1 AND comment_id = $2",
+                p_cmt, {}, true,
+            };
+            if (reply_notice_recipient.has_value()) {
+                rec_str = reply_notice_recipient->to_string();
+                p_notice = {
+                    pg::PgParam::uuid(*reply_notice_recipient),
+                    pg::PgParam::text_view(reply_notice_subj),
+                    pg::PgParam::text_view(reply_notice_body),
+                    pg::PgParam::i32(dec.article_id),
+                    pg::PgParam::i64(dec.comment_id),
+                    pg::PgParam::i64(next_ver),
+                    pg::PgParam::text_view(rec_str),
+                };
+                fin_pipe[nfin++] = {
+                    "WITH conv AS ("
+                    "  INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
+                    "  VALUES ($1, $2, 2, true, pg_catalog.clock_timestamp()) RETURNING id"
+                    "), msg AS ("
+                    "  INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+                    "  SELECT conv.id, 2, false, $3, pg_catalog.clock_timestamp() FROM conv RETURNING conversation_id, id"
+                    "), notice AS ("
+                    "  INSERT INTO public.comment_reply_notice "
+                    "    (article_id, reply_id, recipient_id, conversation_id, message_id, moderation_version, delivered_at) "
+                    "  SELECT $4, $5, $1, msg.conversation_id, msg.id, $6, pg_catalog.clock_timestamp() FROM msg "
+                    "  ON CONFLICT DO NOTHING"
+                    "), deliv AS ("
+                    "  INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
+                    "  ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 "
+                    "  RETURNING last_sequence"
+                    "), ev AS ("
+                    "  INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
+                    "  SELECT $1, deliv.last_sequence, 12::smallint, msg.conversation_id, msg.id, pg_catalog.clock_timestamp() "
+                    "  FROM msg CROSS JOIN deliv"
+                    ") SELECT pg_catalog.pg_notify('fsus_v2_inbox', $7)",
+                    p_notice, {}, true,
+                };
+                fin_pipe[nfin++] = {
+                    "UPDATE public.inbox_conversation c SET last_message_id = n.message_id "
+                    "FROM public.comment_reply_notice n "
+                    "WHERE n.article_id = $1 AND n.reply_id = $2 AND c.id = n.conversation_id AND c.last_message_id IS NULL",
+                    p_cmt, {}, true,
+                };
             }
+            runtime.lease.require_current();
+            tx.commit_fused_discard(std::span<const pg::PgPipelineItem>(fin_pipe.data(), nfin));
         });
 
         if (need_proof) {
             return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+        }
+        if (reply_notice_recipient.has_value()) {
+            runtime.inbox_hub.notify_reader(*reply_notice_recipient, wire::Aeds::empty_success_frame_view());
         }
         return aeds_empty_no_store(admin.permission_session);
     }, {RatePolicy::Command, true});
@@ -3462,34 +3893,130 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         contracts::InboxMessageWireItem out_msg{};
         Uuid reader_uuid{};
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            if (req.header(wire::headers::PowProof).has_value()) {
-                runtime.verify_and_consume_scoped_pow( db, req, std::format("admin-inbox-reply:{}:{}", admin.uuid.to_string(), *conv_id));
-            }
-            auto crows = db.query_args("SELECT account_id FROM public.inbox_conversation WHERE id = $1 FOR UPDATE", *conv_id);
-            if (crows.empty()) throw BusinessError(Rejection::NotFound, "Conversation not found.");
-            reader_uuid = crows[0][0].as_uuid();
+        const bool has_pow = req.header(wire::headers::PowProof).has_value();
+        std::array<std::uint8_t, 48> pow_dig{};
+        if (has_pow) {
+            pow_dig = runtime.verify_scoped_pow_digest(req, std::format("admin-inbox-reply:{}:{}", admin.uuid.to_string(), *conv_id));
+        }
 
-            auto mrows = db.query_args("INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
-                "VALUES ($1, 1, false, $2, pg_catalog.clock_timestamp()) RETURNING id, sent_at",
-                *conv_id, body);
-            std::int64_t msg_id = mrows[0][0].as_i64();
-
-            db.execute_args("UPDATE public.inbox_conversation SET last_message_id = $1, status = 1, "
-                "last_message_at = pg_catalog.clock_timestamp() WHERE id = $2",
-                msg_id, *conv_id);
-
-            db.execute_args("INSERT INTO public.inbox_admin_reply "
-                "(principal_id, command_id, fingerprint, session_reference, conversation_id, message_id) "
-                "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-                admin.uuid, mut_id, fp, admin.token_digest, *conv_id, msg_id);
-
-            (void)append_inbox_event(db, reader_uuid, 13, *conv_id, msg_id);
+        bool conv_found = false;
+        const std::array<pg::PgParam, 1> p_conv = {pg::PgParam::i64(*conv_id)};
+        const std::array<pg::PgPipelineItem, 1> pre_pipe = {{
             {
-                db.execute_args("SELECT pg_catalog.pg_notify('fsus_inbox_wake', $1)", reader_uuid.to_string());
+                "SELECT account_id FROM public.inbox_conversation WHERE id = $1 FOR UPDATE",
+                p_conv,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 1) {
+                        conv_found = true;
+                        reader_uuid = rv.as_uuid(0);
+                    }
+                },
+                false,
+            },
+        }};
+
+        // Collapse 8 sequential PG RTTs into 2 RTTs (prelude conversation lock -> fused admin reply CTE + COMMIT).
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), pre_pipe, [&](pg::PgConnection&, pg::PgTransaction& tx) {
+            if (!conv_found) throw BusinessError(Rejection::NotFound, "Conversation not found.");
+            const std::string reader_str = reader_uuid.to_string();
+            std::int64_t msg_id = 0;
+            std::int64_t sent_ms = 0;
+            auto on_msg = [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 2) {
+                    msg_id = rv.as_i64(0);
+                    sent_ms = rv.as_unix_ms(1);
+                }
+            };
+            static constexpr std::string_view kUpdConvSql =
+                "UPDATE public.inbox_conversation c "
+                "SET last_message_id = m.id, status = 1, last_message_at = m.sent_at "
+                "FROM (SELECT id, sent_at FROM public.inbox_message WHERE conversation_id = $1 AND sender = 1 ORDER BY id DESC LIMIT 1) m "
+                "WHERE c.id = $1 AND m.id > COALESCE(c.last_message_id, 0)";
+
+            if (has_pow) {
+                const std::array<pg::PgParam, 9> p_rep = {
+                    pg::PgParam::bytea_view(pow_dig),
+                    pg::PgParam::i64(*conv_id),
+                    pg::PgParam::text_view(body),
+                    pg::PgParam::uuid(admin.uuid),
+                    pg::PgParam::text_view(mut_id),
+                    pg::PgParam::bytea_view(fp),
+                    pg::PgParam::bytea_view(admin.token_digest),
+                    pg::PgParam::uuid(reader_uuid),
+                    pg::PgParam::text_view(reader_str),
+                };
+                const std::array<pg::PgPipelineItem, 2> fin_pipe = {{
+                    {
+                        "WITH pow_ok AS ("
+                        "  INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
+                        "  VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') "
+                        "  ON CONFLICT DO NOTHING RETURNING 1 AS ok"
+                        "), msg AS ("
+                        "  INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+                        "  SELECT $2, 1, false, $3, pg_catalog.clock_timestamp() FROM pow_ok RETURNING id, sent_at"
+                        "), adm AS ("
+                        "  INSERT INTO public.inbox_admin_reply "
+                        "    (principal_id, command_id, fingerprint, session_reference, conversation_id, message_id) "
+                        "  SELECT $4, $5, $6, $7, $2, msg.id FROM msg ON CONFLICT DO NOTHING"
+                        "), deliv AS ("
+                        "  INSERT INTO public.inbox_delivery (account_id, last_sequence) "
+                        "  SELECT $8, 1 FROM msg "
+                        "  ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 "
+                        "  RETURNING last_sequence"
+                        "), ev AS ("
+                        "  INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
+                        "  SELECT $8, deliv.last_sequence, 13::smallint, $2, msg.id, msg.sent_at FROM msg CROSS JOIN deliv"
+                        "), wake AS ("
+                        "  SELECT pg_catalog.pg_notify('fsus_inbox_wake', $9) FROM msg"
+                        ") SELECT msg.id, msg.sent_at FROM msg",
+                        p_rep, on_msg, false,
+                    },
+                    {kUpdConvSql, p_conv, {}, true},
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(fin_pipe);
+                if (msg_id == 0) {
+                    throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
+                }
+            } else {
+                const std::array<pg::PgParam, 8> p_rep = {
+                    pg::PgParam::i64(*conv_id),
+                    pg::PgParam::text_view(body),
+                    pg::PgParam::uuid(admin.uuid),
+                    pg::PgParam::text_view(mut_id),
+                    pg::PgParam::bytea_view(fp),
+                    pg::PgParam::bytea_view(admin.token_digest),
+                    pg::PgParam::uuid(reader_uuid),
+                    pg::PgParam::text_view(reader_str),
+                };
+                const std::array<pg::PgPipelineItem, 2> fin_pipe = {{
+                    {
+                        "WITH msg AS ("
+                        "  INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+                        "  VALUES ($1, 1, false, $2, pg_catalog.clock_timestamp()) RETURNING id, sent_at"
+                        "), adm AS ("
+                        "  INSERT INTO public.inbox_admin_reply "
+                        "    (principal_id, command_id, fingerprint, session_reference, conversation_id, message_id) "
+                        "  SELECT $3, $4, $5, $6, $1, msg.id FROM msg ON CONFLICT DO NOTHING"
+                        "), deliv AS ("
+                        "  INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($7, 1) "
+                        "  ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 "
+                        "  RETURNING last_sequence"
+                        "), ev AS ("
+                        "  INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
+                        "  SELECT $7, deliv.last_sequence, 13::smallint, $1, msg.id, msg.sent_at FROM msg CROSS JOIN deliv"
+                        "), wake AS ("
+                        "  SELECT pg_catalog.pg_notify('fsus_inbox_wake', $8) FROM msg"
+                        ") SELECT msg.id, msg.sent_at FROM msg",
+                        p_rep, on_msg, false,
+                    },
+                    {kUpdConvSql, p_conv, {}, true},
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(fin_pipe);
             }
             out_msg = contracts::InboxMessageWireItem{
-                msg_id, *conv_id, 1, mrows[0][1].as_unix_ms(), body, "FsusBlog", false
+                msg_id, *conv_id, 1, sent_ms, body, "FsusBlog", false
             };
         });
 
@@ -3509,31 +4036,76 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::int32_t prev_status = 0;
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            if (req.header(wire::headers::PowProof).has_value()) {
-                runtime.verify_and_consume_scoped_pow( db, req, std::format("admin-inbox-status:{}:{}", admin.uuid.to_string(), *conv_id));
+        const bool has_pow = req.header(wire::headers::PowProof).has_value();
+        std::array<std::uint8_t, 48> pow_dig{};
+        if (has_pow) {
+            pow_dig = runtime.verify_scoped_pow_digest(req, std::format("admin-inbox-status:{}:{}", admin.uuid.to_string(), *conv_id));
+        }
+
+        bool pow_consumed = !has_pow;
+        bool conv_found = false;
+        std::string conv_xmin;
+        const std::array<pg::PgParam, 1> p_pow = {pg::PgParam::bytea_view(pow_dig)};
+        const std::array<pg::PgParam, 1> p_conv = {pg::PgParam::i64(*conv_id)};
+        std::array<pg::PgPipelineItem, 2> pre_pipe{};
+        std::size_t npre = 0;
+        if (has_pow) {
+            pre_pipe[npre++] = {
+                "INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
+                "VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING RETURNING 1",
+                p_pow,
+                [&](const pg::PgRowView&) { pow_consumed = true; },
+                false,
+            };
+        }
+        pre_pipe[npre++] = {
+            "SELECT status, xmin::text FROM public.inbox_conversation WHERE id = $1 FOR UPDATE",
+            p_conv,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 2) {
+                    conv_found = true;
+                    prev_status = rv.as_i32(0);
+                    conv_xmin = rv.as_str(1);
+                }
+            },
+            false,
+        };
+
+        // Collapse 5-6 sequential PG RTTs into 2 RTTs (prelude PoW+lock -> fused status update + audit + COMMIT).
+        runtime.lease.run_protected_tx_with_prelude_on(
+            conn.get(), std::span<const pg::PgPipelineItem>(pre_pipe.data(), npre),
+            [&](pg::PgConnection&, pg::PgTransaction& tx) {
+            if (!pow_consumed) {
+                throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
             }
-            auto crows = db.query_args("SELECT status, xmin::text FROM public.inbox_conversation WHERE id = $1 FOR UPDATE",
-                *conv_id);
-            if (crows.empty()) throw BusinessError(Rejection::NotFound, "Conversation not found.");
-            if (auto exp_ver = req.header(wire::headers::AdminInboxVersion); exp_ver && !exp_ver->empty() && crows[0][1].as_str() != *exp_ver) {
+            if (!conv_found) throw BusinessError(Rejection::NotFound, "Conversation not found.");
+            if (auto exp_ver = req.header(wire::headers::AdminInboxVersion); exp_ver && !exp_ver->empty() && conv_xmin != *exp_ver) {
                 throw BusinessError(Rejection::Conflict, "Conversation state changed concurrently.");
             }
-            prev_status = crows[0][0].as_i32();
             if (prev_status == next_status) return;
 
-            db.execute_args("UPDATE public.inbox_conversation SET status = $1 WHERE id = $2",
-                static_cast<std::int16_t>(next_status), *conv_id);
-
-            db.execute_args("INSERT INTO public.inbox_admin_status "
-                "(conversation_id, principal_id, session_reference, previous_status, current_status, reason, happened_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp())",
-                *conv_id,
-                admin.uuid,
-                admin.token_digest,
-                static_cast<std::int16_t>(prev_status),
-                static_cast<std::int16_t>(next_status),
-                reason);
+            const std::array<pg::PgParam, 2> p_upd = {
+                pg::PgParam::i16(static_cast<std::int16_t>(next_status)), pg::PgParam::i64(*conv_id),
+            };
+            const std::array<pg::PgParam, 6> p_aud = {
+                pg::PgParam::i64(*conv_id),
+                pg::PgParam::uuid(admin.uuid),
+                pg::PgParam::bytea_view(admin.token_digest),
+                pg::PgParam::i16(static_cast<std::int16_t>(prev_status)),
+                pg::PgParam::i16(static_cast<std::int16_t>(next_status)),
+                pg::PgParam::text_view(reason),
+            };
+            const std::array<pg::PgPipelineItem, 2> fin_pipe = {{
+                {"UPDATE public.inbox_conversation SET status = $1 WHERE id = $2", p_upd, {}, true},
+                {
+                    "INSERT INTO public.inbox_admin_status "
+                    "(conversation_id, principal_id, session_reference, previous_status, current_status, reason, happened_at) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp())",
+                    p_aud, {}, true,
+                },
+            }};
+            runtime.lease.require_current();
+            tx.commit_fused_discard(fin_pipe);
         });
 
         auto resp = http::Response::aeds_owned(
