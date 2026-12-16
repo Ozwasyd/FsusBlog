@@ -15,6 +15,12 @@ import fsus.secure_mem;
 import fsus.crypto;
 import fsus.drbg;
 
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
+extern "C" void fsus_polyval_16way_arm64(
+    std::uint8_t s_inout[16], const std::uint8_t* hp16_hxp8,
+    const std::uint8_t* data, std::size_t n_chunks_256) noexcept;
+#endif
+
 namespace fsus::pqc {
 
 namespace {
@@ -271,11 +277,17 @@ void polyval_mul_scalar(std::uint8_t s[16], const std::uint8_t h[16]) noexcept {
 
 #endif
 
-// Lazy 8-way batched POLYVAL state (skips H^2..H^8 precompute on short messages < 128 B!)
+// Lazy 8/16-way batched POLYVAL state (skips power precompute on short messages < 128 B!)
 struct PolyvalState {
     alignas(16) std::array<std::uint8_t, 16> s{};
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
+    // [0..255] = H^1..H^16, [256..383] = packed Karatsuba Hxp[0..7] ({H^(2p+1)x, H^(2p+2)x})
+    alignas(16) std::array<std::uint8_t, 384> powers{};
+    bool powers16_ready = false;
+#else
     // The stitched implementation consumes one contiguous 128-byte span.
     alignas(16) std::array<std::uint8_t, 128> powers{};
+#endif
     bool powers_ready = false;
 
     std::uint8_t* power(unsigned exponent) noexcept {
@@ -286,6 +298,9 @@ struct PolyvalState {
         s.fill(0);
         std::memcpy(power(1), key.data(), 16);
         powers_ready = false;
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
+        powers16_ready = false;
+#endif
     }
 
     bool ensure_powers8() noexcept {
@@ -306,6 +321,15 @@ struct PolyvalState {
         vst1q_u8(power(6), h6);
         vst1q_u8(power(7), h7);
         vst1q_u8(power(8), h8);
+        auto pack_hxp = [](uint8x16_t a, uint8x16_t b, std::uint8_t* dst) noexcept {
+            const uint64x2_t ua = vreinterpretq_u64_u8(a);
+            const uint64x2_t ub = vreinterpretq_u64_u8(b);
+            vst1q_u64(reinterpret_cast<std::uint64_t*>(dst), veorq_u64(vuzp1q_u64(ua, ub), vuzp2q_u64(ua, ub)));
+        };
+        pack_hxp(h1, h2, powers.data() + 256);
+        pack_hxp(h3, h4, powers.data() + 272);
+        pack_hxp(h5, h6, powers.data() + 288);
+        pack_hxp(h7, h8, powers.data() + 304);
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
         __m128i h1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(power(1)));
         __m128i h2 = polyval_mul_pclmul(h1, h1);
@@ -331,6 +355,28 @@ struct PolyvalState {
         return true;
     }
 
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
+    bool ensure_powers16() noexcept {
+        if (powers16_ready) return true;
+        if (!ensure_powers8()) return false;
+        const uint8x16_t h8 = vld1q_u8(power(8));
+        auto pack_hxp = [](uint8x16_t a, uint8x16_t b, std::uint8_t* dst) noexcept {
+            const uint64x2_t ua = vreinterpretq_u64_u8(a);
+            const uint64x2_t ub = vreinterpretq_u64_u8(b);
+            vst1q_u64(reinterpret_cast<std::uint64_t*>(dst), veorq_u64(vuzp1q_u64(ua, ub), vuzp2q_u64(ua, ub)));
+        };
+        for (unsigned k = 0; k < 8; k += 2) {
+            const uint8x16_t ha = polyval_mul_neon(vld1q_u8(power(k + 1)), h8);
+            const uint8x16_t hb = polyval_mul_neon(vld1q_u8(power(k + 2)), h8);
+            vst1q_u8(power(k + 9), ha);
+            vst1q_u8(power(k + 10), hb);
+            pack_hxp(ha, hb, powers.data() + 320 + (k / 2) * 16);
+        }
+        powers16_ready = true;
+        return true;
+    }
+#endif
+
     void update_block(const std::uint8_t blk[16]) noexcept {
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
         uint8x16_t cur = veorq_u8(vld1q_u8(s.data()), vld1q_u8(blk));
@@ -351,28 +397,31 @@ struct PolyvalState {
     void update_padded(std::span<const std::uint8_t> data) noexcept {
         std::size_t off = 0;
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
-        auto pv_xor3 = [](uint64x2_t a, uint64x2_t b, uint64x2_t c) noexcept -> uint64x2_t {
-#if defined(__ARM_FEATURE_SHA3)
-            return veor3q_u64(a, b, c);
-#else
-            return veorq_u64(a, veorq_u64(b, c));
-#endif
-        };
-        if (data.size() >= 128) {
+        if (data.size() >= 256) {
+            ensure_powers16();
+            const std::size_t n256 = data.size() >> 8;
+            fsus_polyval_16way_arm64(s.data(), powers.data(), data.data(), n256);
+            off = n256 << 8;
+        }
+        if (data.size() - off >= 64 && (powers_ready || data.size() >= 128)) {
             ensure_powers8();
+            auto pv_xor3 = [](uint64x2_t a, uint64x2_t b, uint64x2_t c) noexcept -> uint64x2_t {
+#if defined(__ARM_FEATURE_SHA3)
+                return veor3q_u64(a, b, c);
+#else
+                return veorq_u64(a, veorq_u64(b, c));
+#endif
+            };
             uint8x16_t cur = vld1q_u8(s.data());
             poly64x2_t ph[8];
             for (int k = 0; k < 8; ++k) {
                 ph[k] = vreinterpretq_p64_u64(vld1q_u64(reinterpret_cast<const std::uint64_t*>(power(8 - k))));
             }
-            // Pack 2 Karatsuba XOR sums per poly64x2_t (zero GPR fmov bounces!).
             poly64x2_t hxp[4];
             for (int p = 0; p < 4; ++p) {
                 const uint64x2_t a = vreinterpretq_u64_p64(ph[2 * p]);
                 const uint64x2_t b = vreinterpretq_u64_p64(ph[2 * p + 1]);
-                const uint64x2_t lo_ab = vuzp1q_u64(a, b);
-                const uint64x2_t hi_ab = vuzp2q_u64(a, b);
-                hxp[p] = vreinterpretq_p64_u64(veorq_u64(lo_ab, hi_ab));
+                hxp[p] = vreinterpretq_p64_u64(veorq_u64(vuzp1q_u64(a, b), vuzp2q_u64(a, b)));
             }
             auto pv_pair = [](uint64x2_t u0, uint64x2_t u1, poly64x2_t ph0, poly64x2_t ph1, poly64x2_t hx01,
                               uint64x2_t& lo_o, uint64x2_t& hi_o, uint64x2_t& mid_o) noexcept {
@@ -390,57 +439,6 @@ struct PolyvalState {
                     vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(px01, 0), vgetq_lane_p64(hx01, 0))),
                     vreinterpretq_u64_p128(vmull_high_p64(px01, hx01)));
             };
-            // Lazy 16-way POLYVAL for >= 1024 B: halves Montgomery reductions (128 -> 64 per 16 KiB)!
-            if (data.size() >= 1024) {
-                const uint8x16_t h8 = vreinterpretq_u8_p64(ph[0]);
-                alignas(16) poly64x2_t ph_hi[8]; // H^16, H^15, ..., H^9
-                alignas(16) poly64x2_t hxp_hi[4];
-                for (int k = 0; k < 8; ++k) {
-                    ph_hi[k] = vreinterpretq_p64_u8(polyval_mul_neon(vreinterpretq_u8_p64(ph[k]), h8));
-                }
-                for (int p = 0; p < 4; ++p) {
-                    const uint64x2_t a = vreinterpretq_u64_p64(ph_hi[2 * p]);
-                    const uint64x2_t b = vreinterpretq_u64_p64(ph_hi[2 * p + 1]);
-                    hxp_hi[p] = vreinterpretq_p64_u64(veorq_u64(vuzp1q_u64(a, b), vuzp2q_u64(a, b)));
-                }
-                while (off + 256 <= data.size()) {
-                    const std::uint8_t* ptr = data.data() + off;
-                    uint64x2_t lo0, hi0, mid0, lo1, hi1, mid1, tlo, thi, tmid;
-                    // Blocks 14,15 (H^2, H^1) & 12,13 (H^4, H^3)
-                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 224)), vreinterpretq_u64_u8(vld1q_u8(ptr + 240)),
-                            ph[6], ph[7], hxp[3], lo0, hi0, mid0);
-                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 192)), vreinterpretq_u64_u8(vld1q_u8(ptr + 208)),
-                            ph[4], ph[5], hxp[2], lo1, hi1, mid1);
-                    // Blocks 10,11 (H^6, H^5) & 8,9 (H^8, H^7)
-                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 160)), vreinterpretq_u64_u8(vld1q_u8(ptr + 176)),
-                            ph[2], ph[3], hxp[1], tlo, thi, tmid);
-                    lo0 = veorq_u64(lo0, tlo); hi0 = veorq_u64(hi0, thi); mid0 = veorq_u64(mid0, tmid);
-                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 128)), vreinterpretq_u64_u8(vld1q_u8(ptr + 144)),
-                            ph[0], ph[1], hxp[0], tlo, thi, tmid);
-                    lo1 = veorq_u64(lo1, tlo); hi1 = veorq_u64(hi1, thi); mid1 = veorq_u64(mid1, tmid);
-                    // Blocks 6,7 (H^10, H^9) & 4,5 (H^12, H^11)
-                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 96)), vreinterpretq_u64_u8(vld1q_u8(ptr + 112)),
-                            ph_hi[6], ph_hi[7], hxp_hi[3], tlo, thi, tmid);
-                    lo0 = veorq_u64(lo0, tlo); hi0 = veorq_u64(hi0, thi); mid0 = veorq_u64(mid0, tmid);
-                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 64)), vreinterpretq_u64_u8(vld1q_u8(ptr + 80)),
-                            ph_hi[4], ph_hi[5], hxp_hi[2], tlo, thi, tmid);
-                    lo1 = veorq_u64(lo1, tlo); hi1 = veorq_u64(hi1, thi); mid1 = veorq_u64(mid1, tmid);
-                    // Blocks 2,3 (H^14, H^13) & 0,1 ((cur^b0)*H^16, b1*H^15)
-                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 32)), vreinterpretq_u64_u8(vld1q_u8(ptr + 48)),
-                            ph_hi[2], ph_hi[3], hxp_hi[1], tlo, thi, tmid);
-                    lo0 = veorq_u64(lo0, tlo); hi0 = veorq_u64(hi0, thi); mid0 = veorq_u64(mid0, tmid);
-                    pv_pair(vreinterpretq_u64_u8(veorq_u8(cur, vld1q_u8(ptr + 0))),
-                            vreinterpretq_u64_u8(vld1q_u8(ptr + 16)),
-                            ph_hi[0], ph_hi[1], hxp_hi[0], tlo, thi, tmid);
-                    lo0  = pv_xor3(lo0,  lo1,  tlo);
-                    hi0  = pv_xor3(hi0,  hi1,  thi);
-                    mid0 = pv_xor3(mid0, mid1, tmid);
-                    cur = polyval_reduce_neon(lo0, mid0, hi0);
-                    off += 256;
-                }
-                sec::secure_zero(ph_hi, sizeof(ph_hi));
-                sec::secure_zero(hxp_hi, sizeof(hxp_hi));
-            }
             while (off + 128 <= data.size()) {
                 const std::uint8_t* ptr = data.data() + off;
                 uint64x2_t lo0, hi0, mid0, lo1, hi1, mid1, tlo, thi, tmid;
@@ -639,6 +637,25 @@ bool Aes256GcmSivContext::open(
     pv.update_padded(aad);
     if (!ciphertext.empty()) {
         bool stitched_done = false;
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
+        if (ciphertext.size() >= 512 && pv.ensure_powers16()) {
+            stitched_done = enc_aes.xor_ctr_le32_polyval(
+                init_ctr,
+                ciphertext.data(),
+                dst_plaintext,
+                ciphertext.size(),
+                pv.powers,
+                pv.s);
+        } else if (ciphertext.size() >= 128 && pv.ensure_powers8()) {
+            stitched_done = enc_aes.xor_ctr_le32_polyval(
+                init_ctr,
+                ciphertext.data(),
+                dst_plaintext,
+                ciphertext.size(),
+                std::span<const std::uint8_t>(pv.powers.data(), 128),
+                pv.s);
+        }
+#else
         if (ciphertext.size() >= 128 && pv.ensure_powers8()) {
             stitched_done = enc_aes.xor_ctr_le32_polyval(
                 init_ctr,
@@ -648,6 +665,7 @@ bool Aes256GcmSivContext::open(
                 pv.powers,
                 pv.s);
         }
+#endif
         if (!stitched_done) {
             enc_aes.xor_ctr_le32(init_ctr, ciphertext.data(), dst_plaintext, ciphertext.size());
             pv.update_padded(std::span<const std::uint8_t>(dst_plaintext, ciphertext.size()));

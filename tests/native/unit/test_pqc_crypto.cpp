@@ -60,6 +60,27 @@ void test_aes_gcm_boundaries() {
         check(to_lower_hex(crypto::Sha256::hash(transcript)) == (aes256
             ? "53c5051766993997fcbc978432657b8f2d9d8cc5dd1499e3a369df84602c82ec"
             : "9fad1cc810850b5eada1b416e5d22c0643f78711eb1b9b6c81b8d6db32c78496"), "GCM ciphertext and authentication tags match the independent reference");
+
+        // Verify seal_parts (including HasFirstBlockOverride + 16-way + 128..255B tail + byte-15 wrap)
+        // and seal_with_trailer match single-buffer seal bit-for-bit.
+        for (std::size_t n : {192uz, 256uz, 384uz, 512uz, 640uz, 752uz, 768uz, 1200uz, 1452uz, 4112uz}) {
+            std::array<Byte, 12> nonce{};
+            nonce[11] = static_cast<Byte>(n & 0xFFu);
+            nonce[10] = static_cast<Byte>((n >> 8) & 0xFFu);
+            const auto auth = std::span(aad).first(13);
+            std::vector<Byte> pt(n), ref_ct(n), parts_ct(n), tr_ct(n);
+            for (std::size_t i = 0; i < n; ++i) pt[i] = static_cast<Byte>((i * 29 + n) & 0xFFu);
+            std::array<Byte, 16> ref_tag{}, parts_tag{}, tr_tag{};
+            ctx.seal(nonce, auth, pt, ref_ct.data(), ref_tag);
+            for (std::size_t p0_len : {1uz, 5uz, 11uz, 15uz, 16uz, 17uz}) {
+                ctx.seal_parts(nonce, auth, std::span(pt).first(p0_len), std::span(pt).subspan(p0_len), parts_ct.data(), parts_tag);
+                check(parts_tag == ref_tag && parts_ct == ref_ct, "GCM seal_parts matches single-buffer seal");
+            }
+            const std::array<std::span<const Byte>, 2> spans{
+                std::span(pt).first(7), std::span(pt).subspan(7, n - 8)};
+            ctx.seal_with_trailer(nonce, auth, spans, pt.back(), tr_ct.data(), tr_tag);
+            check(tr_tag == ref_tag && tr_ct == ref_ct, "GCM seal_with_trailer matches single-buffer seal");
+        }
     }
 }
 
