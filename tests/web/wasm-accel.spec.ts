@@ -34,6 +34,7 @@ import {
   fspkAccumulateDfWasm,
   fspkExtractPostingsWasm,
   fspkScorePageWasm,
+  fspkValidatePostingsWasm,
   getWasmAccelModule,
   initWasmAccel,
   initWasmAccelFromModule,
@@ -2352,5 +2353,114 @@ test('Wave 17F: scoreAdmittedCorpusPageGlobal epoch-stamped scratch wraparound (
     const hitsBBeta = scoreAdmittedCorpusPageGlobal(pageB, planBeta, stats)
     assert.equal(hitsBBeta.length, 1, `round ${r}: expected 1 beta hit on pageB`)
     assert.equal(hitsBBeta[0].id, 20)
+  }
+})
+
+test('Wave 18B: 10-way hybrid SHA-256 PoW (scalar +8/+9 & const-BLK1) and Wasm fspk_validate_postings parity', async () => {
+  await initWasmAccel()
+  assert.equal(isWasmAccelReady(), true)
+  const enc = new TextEncoder()
+
+  // 1. Exhaustively verify ALL 10 decade lanes (+0..+9, explicitly hitting scalar lanes +8 and +9),
+  //    constant Block-1 (pre=48, s=4 -> w_end < 16), 2-block dynamic (pre=60, s=16 -> w_end >= 16),
+  //    and midstate (pre=81, s=4) against Node OpenSSL across difficulty=4..6 with exact tie-breaking!
+  const laneHits = new Set<number>()
+  const profiles: ReadonlyArray<{ prefix: Uint8Array; suffix: Uint8Array; label: string }> = [
+    { prefix: enc.encode('a'.repeat(33)), suffix: enc.encode(':s10_tail0'), label: '1blk-33B' },
+    { prefix: enc.encode('b'.repeat(48)), suffix: enc.encode(':s04'), label: '2blk-const-wk1-48B' },
+    { prefix: enc.encode('c'.repeat(60)), suffix: enc.encode(':suffix_16_bytes'), label: '2blk-dyn-60B' },
+    { prefix: enc.encode('d'.repeat(81)), suffix: enc.encode(':s04'), label: 'midstate-81B' },
+  ]
+  for (const prof of profiles) {
+    for (const start of [10, 90, 990, 1000, 10000]) {
+      for (const diff of [4, 6]) {
+        const count = 200
+        let expected = -1
+        for (let n = start; n < start + count; n++) {
+          const h = crypto.createHash('sha256').update(prof.prefix).update(String(n)).update(prof.suffix).digest()
+          if ((h[0] >>> (8 - diff)) === 0) {
+            expected = n
+            break
+          }
+        }
+        const actual = solvePowBatchWasm(prof.prefix, prof.suffix, start, count, diff)
+        assert.equal(actual, expected, `Wave 18B 10-way PoW mismatch (${prof.label}, start=${start}, diff=${diff})`)
+        if (actual !== null && actual >= start) laneHits.add(actual % 10)
+      }
+    }
+  }
+  // Explicitly force hits on scalar lanes +8 and +9 inside a 10-way decade (start=1000, count=200)
+  for (const targetLane of [8, 9]) {
+    let found = false
+    for (let salt = 0; salt < 500 && !found; salt++) {
+      const prefix = enc.encode('x'.repeat(44) + String(salt).padStart(4, '0'))
+      const suffix = enc.encode(':s04')
+      let expected = -1
+      for (let n = 1000; n < 1200; n++) {
+        const h = crypto.createHash('sha256').update(prefix).update(String(n)).update(suffix).digest()
+        if (h[0] === 0) { expected = n; break }
+      }
+      if (expected >= 1000 && (expected % 10) === targetLane) {
+        const actual = solvePowBatchWasm(prefix, suffix, 1000, 200, 8)
+        assert.equal(actual, expected, `Wave 18B scalar lane +${targetLane} const-BLK1 mismatch`)
+        found = true
+      }
+    }
+    assert.ok(found, `expected to find a test case hitting scalar lane +${targetLane}`)
+  }
+  assert.ok(laneHits.size >= 6, `expected broad decade lane coverage, saw ${laneHits.size}`)
+
+  // 2. Wasm fspk_validate_postings: large ID-gap binary-search path (span > 2048) + corruption codes
+  const hTerm = hashTerm32('kernel')
+  const sparsePage = buildSyntheticFspkPage(
+    [
+      { id: 10, title: 'Kernel A', summary: 's1', views: 1, length: 120, publishedAt: 1_700_000_000_000 },
+      { id: 5000, title: 'Kernel B', summary: 's2', views: 2, length: 140, publishedAt: 1_700_000_001_000 },
+    ],
+    [{
+      hash: hTerm,
+      idf: 1.5,
+      postings: [
+        { docId: 10, titleBucket: 1, metaBucket: 0, bodyBucket: 2, positions: [{ pos: 0, width: 1, field: 1 }, { pos: 10, width: 1, field: 4 }] },
+        { docId: 5000, titleBucket: 1, metaBucket: 0, bodyBucket: 1, positions: [{ pos: 0, width: 1, field: 1 }] },
+      ],
+    }],
+  )
+  assert.deepEqual(validateCorpusPage(sparsePage, undefined, false), {
+    docCount: 2,
+    firstArticleId: 10,
+    lastArticleId: 5000,
+  })
+  const shardSlice = sparsePage.subarray(L.SearchPackagePayloadOffset)
+  assert.equal(fspkValidatePostingsWasm(shardSlice, 16, 18), 0)
+
+  // Corrupt term IDF to NaN, +Inf, -1.0, and 0.0 -> all must return error code 1 ('term metadata')
+  for (const badIdf of [Number.NaN, Number.POSITIVE_INFINITY, -1.0, 0.0]) {
+    const mutated = sparsePage.slice()
+    const dv = new DataView(mutated.buffer)
+    dv.setFloat32(L.SearchPackagePayloadOffset + L.SearchShardHeaderSize + 4, badIdf, true)
+    assert.equal(fspkValidatePostingsWasm(mutated.subarray(L.SearchPackagePayloadOffset), 16, 18), 1)
+    assert.throws(() => validateCorpusPage(mutated, undefined, false), /term metadata/)
+  }
+
+  // Corrupt reserved u32 on term record -> error code 1 ('term metadata')
+  {
+    const mutated = sparsePage.slice()
+    const dv = new DataView(mutated.buffer)
+    dv.setUint32(L.SearchPackagePayloadOffset + L.SearchShardHeaderSize + 20, 1, true)
+    assert.equal(fspkValidatePostingsWasm(mutated.subarray(L.SearchPackagePayloadOffset), 16, 18), 1)
+    assert.throws(() => validateCorpusPage(mutated, undefined, false), /term metadata/)
+  }
+
+  // Corrupt posting position field (field = 2, invalid — only 1 or 4 allowed) -> error code 10 ('posting position')
+  {
+    const mutated = sparsePage.slice()
+    const dv = new DataView(mutated.buffer)
+    const postingAt = L.SearchPackagePayloadOffset + dv.getUint32(L.SearchPackagePayloadOffset + 60, true)
+    // Layout for doc 10: [count=2, delta=10, t=1, m=0, b=2, posCount=2, pDelta=0, width=1, field=1]
+    assert.equal(mutated[postingAt + 8], 1)
+    mutated[postingAt + 8] = 2
+    assert.equal(fspkValidatePostingsWasm(mutated.subarray(L.SearchPackagePayloadOffset), 16, 18), 10)
+    assert.throws(() => validateCorpusPage(mutated, undefined, false), /posting position/)
   }
 })

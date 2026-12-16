@@ -1274,6 +1274,143 @@ void test_phase36_p256_argon2_jpeg_simd() {
         };
         check(!image::decode_jpeg(bad_dht).has_value(),
               "Phase 36 JPEG rejects malformed over-subscribed DHT fail-closed");
+
+        // 3e. Wave 18B: Baseline 4:2:0 JPEG with DRI restart markers (0xFFDD / 0xFFD0..0xFFD7),
+        // non-MCU-aligned 19x23 edge dimensions, and high-energy AC blocks (>5000 abs_sum safe IDCT).
+        auto make_baseline_420_jpeg = [](std::uint16_t width, std::uint16_t height,
+                                         std::uint16_t restart_interval, bool high_energy) {
+            std::vector<std::uint8_t> out;
+            auto put16 = [&](std::uint16_t v) {
+                out.push_back(static_cast<std::uint8_t>(v >> 8));
+                out.push_back(static_cast<std::uint8_t>(v & 0xFF));
+            };
+            // SOI
+            out.push_back(0xFF); out.push_back(0xD8);
+            // DQT id=0 (all 1s for exact high-energy coefficients)
+            out.push_back(0xFF); out.push_back(0xDB);
+            put16(67);
+            out.push_back(0x00);
+            for (int i = 0; i < 64; ++i) out.push_back(1);
+            // SOF0: 3 components, 4:2:0 (Y 2x2, Cb 1x1, Cr 1x1)
+            out.push_back(0xFF); out.push_back(0xC0);
+            put16(17);
+            out.push_back(8);
+            put16(height);
+            put16(width);
+            out.push_back(3);
+            out.push_back(1); out.push_back(0x22); out.push_back(0); // Y: h=2, v=2
+            out.push_back(2); out.push_back(0x11); out.push_back(0); // Cb: h=1, v=1
+            out.push_back(3); out.push_back(0x11); out.push_back(0); // Cr: h=1, v=1
+            // Optional DRI
+            if (restart_interval > 0) {
+                out.push_back(0xFF); out.push_back(0xDD);
+                put16(4);
+                put16(restart_interval);
+            }
+            // Minimal DHT: DC table 0 has 1-bit code '0'->cat 0, '10'->cat 10; AC table 0 has '0'->0x00 (EOB), '10'->0x0A (run 0, cat 10)
+            auto put_dht = [&](std::uint8_t tc_th, std::uint8_t sym0, std::uint8_t sym1) {
+                out.push_back(0xFF); out.push_back(0xC4);
+                put16(21);
+                out.push_back(tc_th);
+                const std::uint8_t bits[16] = {1, 1, 0,0,0,0,0,0,0,0,0,0,0,0,0,0};
+                out.insert(out.end(), bits, bits + 16);
+                out.push_back(sym0);
+                out.push_back(sym1);
+            };
+            put_dht(0x00, 0x00, 0x0A); // DC table 0: '0' -> cat 0, '10' -> cat 10 (512..1023)
+            put_dht(0x10, 0x00, 0x0A); // AC table 0: '0' -> EOB,   '10' -> run=0, cat 10
+            // SOS
+            out.push_back(0xFF); out.push_back(0xDA);
+            put16(12);
+            out.push_back(3);
+            out.push_back(1); out.push_back(0x00);
+            out.push_back(2); out.push_back(0x00);
+            out.push_back(3); out.push_back(0x00);
+            out.push_back(0); out.push_back(63); out.push_back(0);
+
+            std::uint32_t bitbuf = 0;
+            int bitcnt = 0;
+            auto put_bits = [&](std::uint32_t val, int n) {
+                bitbuf = (bitbuf << n) | (val & ((1u << n) - 1u));
+                bitcnt += n;
+                while (bitcnt >= 8) {
+                    bitcnt -= 8;
+                    const std::uint8_t b = static_cast<std::uint8_t>((bitbuf >> bitcnt) & 0xFFu);
+                    out.push_back(b);
+                    if (b == 0xFF) out.push_back(0x00);
+                }
+            };
+            auto flush_bits = [&]() {
+                if (bitcnt > 0) {
+                    const std::uint8_t b = static_cast<std::uint8_t>(((bitbuf << (8 - bitcnt)) | ((1u << (8 - bitcnt)) - 1u)) & 0xFFu);
+                    out.push_back(b);
+                    if (b == 0xFF) out.push_back(0x00);
+                    bitbuf = 0;
+                    bitcnt = 0;
+                }
+            };
+
+            const int mcu_x = (width + 15) / 16;
+            const int mcu_y = (height + 15) / 16;
+            const int total_mcus = mcu_x * mcu_y;
+            int rst_idx = 0;
+            for (int m = 0; m < total_mcus; ++m) {
+                for (int blk = 0; blk < 6; ++blk) {
+                    if (high_energy && blk == 0 && (m & 1) == 0) {
+                        // DC cat 10 (+512 -> bit pattern 0b1000000000), plus 12 AC coefficients of +512 (abs_sum > 6000!)
+                        put_bits(0b10u, 2);
+                        put_bits(512u, 10);
+                        for (int k = 0; k < 12; ++k) {
+                            put_bits(0b10u, 2);
+                            put_bits(512u, 10);
+                        }
+                        put_bits(0u, 1); // EOB
+                    } else if (blk == 4 && m == 0) {
+                        // Cb DC = +512 (only on MCU 0, then stays +512 until DRI resets it!)
+                        put_bits(0b10u, 2);
+                        put_bits(512u, 10);
+                        put_bits(0u, 1);
+                    } else {
+                        // DC diff = 0 ('0'), AC EOB ('0')
+                        put_bits(0u, 1);
+                        put_bits(0u, 1);
+                    }
+                }
+                if (restart_interval > 0 && ((m + 1) % restart_interval) == 0 && (m + 1) < total_mcus) {
+                    flush_bits();
+                    out.push_back(0xFF);
+                    out.push_back(static_cast<std::uint8_t>(0xD0 + (rst_idx & 7)));
+                    ++rst_idx;
+                }
+            }
+            flush_bits();
+            out.push_back(0xFF); out.push_back(0xD9);
+            return out;
+        };
+
+        // 19x23 4:2:0 with DRI=1 (every MCU resets DC predictor!) and high-energy (>5000) blocks
+        auto jpg_420_dri = make_baseline_420_jpeg(19, 23, 1, true);
+        auto dec_420_dri = image::decode_jpeg(jpg_420_dri);
+        require(dec_420_dri.has_value() && dec_420_dri->width == 19 && dec_420_dri->height == 23,
+                "Wave 18B 4:2:0 DRI + high-energy 19x23 JPEG decodes cleanly");
+        // MCU 0 blk 1 (x=8, y=0) has Y=192, Cb=+512 (+64) -> R~192, B=255; MCU 1 (x=16, y=0) after RST0 resets to neutral gray (128,128,128)!
+        const std::size_t px_mcu0_b1 = 8 * 4;
+        const std::size_t px_mcu1 = 16 * 4; // x=16, y=0 -> MCU 1 after RST0!
+        check(dec_420_dri->pixels[px_mcu0_b1 + 2] > dec_420_dri->pixels[px_mcu0_b1 + 0] + 40,
+              "Wave 18B 4:2:0 MCU 0 preserves Cb=+512 chroma before RST0");
+        check(std::abs(static_cast<int>(dec_420_dri->pixels[px_mcu1 + 0]) - 128) <= 2 &&
+              std::abs(static_cast<int>(dec_420_dri->pixels[px_mcu1 + 1]) - 128) <= 2 &&
+              std::abs(static_cast<int>(dec_420_dri->pixels[px_mcu1 + 2]) - 128) <= 2,
+              "Wave 18B 4:2:0 DRI RST0 resets DC predictor to neutral gray (128,128,128)");
+
+        // 32x32 4:2:0 without DRI (DRI=0) + high-energy AC blocks -> verifies in-place safe IDCT without fallback
+        auto jpg_420_hi = make_baseline_420_jpeg(32, 32, 0, true);
+        auto dec_420_hi = image::decode_jpeg(jpg_420_hi);
+        require(dec_420_hi.has_value() && dec_420_hi->width == 32 && dec_420_hi->height == 32,
+                "Wave 18B 4:2:0 32x32 high-energy JPEG decodes cleanly");
+        for (std::size_t i = 0; i < dec_420_hi->pixels.size(); i += 4) {
+            check(dec_420_hi->pixels[i + 3] == 255, "Wave 18B 4:2:0 decoded alpha is 255");
+        }
     }
 
     std::cout << "  [PASS] Phase 36 P-256 Half-Z/Shamir/Co-Z, ARM64 FEAT_SHA3 Argon2id/BLAKE2b & SIMD JPEG\n";

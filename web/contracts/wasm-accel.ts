@@ -56,6 +56,13 @@ interface WasmAccelExports {
     outDfsPtr: number,
     outTotalLenPtr: number,
   ) => number;
+  readonly fspk_validate_postings?: (
+    shardPtr: number,
+    shardLen: number,
+    maxWord: number,
+    tfLen: number,
+    rowsPtr: number,
+  ) => number;
 }
 
 interface WasmRuntime {
@@ -651,4 +658,41 @@ export function fspkExtractPostingsWasm(
     table: table.slice(),
     candRows: candRows.slice(),
   }));
+}
+
+/**
+ * Validate all FSPK v4 term records and posting lists in Wasm while warming the staged shard cache.
+ * Returns 0 on success, 1..13 for exact wire-error codes, or null when Wasm is unavailable.
+ */
+export function fspkValidatePostingsWasm(
+  shard: Uint8Array,
+  maxWord: number,
+  tfLen: number,
+): number | null {
+  const rt = getRuntime();
+  if (!rt || !rt.exports.fspk_validate_postings) return null;
+
+  const shardPtr = WASM_ACCEL_DATA_OFFSET;
+  const rowsPtr = align8(shardPtr + shard.byteLength);
+  const totalBytes = rowsPtr + 4096 - WASM_ACCEL_DATA_OFFSET;
+
+  const mem = ensureBuffer(rt, totalBytes);
+  if (!mem) return null;
+  // Admission always copies fresh bytes (caller buffers may be mutated/reused between validations).
+  mem.set(shard, WASM_ACCEL_DATA_OFFSET);
+  const rc = rt.exports.fspk_validate_postings(
+    shardPtr,
+    shard.byteLength,
+    maxWord | 0,
+    tfLen | 0,
+    rowsPtr,
+  );
+  if (rc === 0) {
+    rt.stagedShardBuf = shard.buffer;
+    rt.stagedShardOffset = shard.byteOffset;
+    rt.stagedShardLength = shard.byteLength;
+  } else {
+    rt.stagedShardBuf = null;
+  }
+  return rc;
 }
