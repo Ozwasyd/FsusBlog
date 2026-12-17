@@ -406,7 +406,18 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
                 "  VALUES ('2026-12-11', false, 42, decode(repeat('00', 4096), 'hex')); "
                 "INSERT INTO public.site_traffic_path_daily (day, path, is_bot, views) VALUES ('2026-12-11', '/', false, 42); "
                 "INSERT INTO public.site_traffic_referrer_daily (day, channel, domain, views) VALUES ('2026-12-11', 0, 'direct', 42); "
-                "INSERT INTO public.site_traffic_client_daily (day, device, browser, is_bot, views) VALUES ('2026-12-11', 1, 1, false, 42);",
+                "INSERT INTO public.site_traffic_client_daily (day, device, browser, is_bot, views) VALUES ('2026-12-11', 1, 1, false, 42); "
+                "BEGIN; "
+                "SET CONSTRAINTS ALL DEFERRED; "
+                "INSERT INTO public.blog_user (id, name, role, enabled, generation) "
+                "  VALUES ('11111111-1111-4111-8111-111111111111', 'v1-upgrade-author', 'admin', true, 1); "
+                "INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted) "
+                "  VALUES ('11111111-1111-4111-8111-111111111111', 1, 'V1.0.x Upgrade Article', 'Upgrade AEDS v2 roundtrip body', 1, 1, false); "
+                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                "  SELECT id, 1, title, body, clock_timestamp() FROM public.article WHERE title = 'V1.0.x Upgrade Article'; "
+                "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+                "  SELECT id, 1, 1, clock_timestamp() FROM public.article WHERE title = 'V1.0.x Upgrade Article'; "
+                "COMMIT;",
                 as_superuser=True,
             )
             bad_v1 = subprocess.run([str(cli_bin), "verify"], env=db_env, capture_output=True, text=True)
@@ -444,6 +455,8 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
                 rehearse_json = json.loads(rehearse_res.stdout)
                 self.assertTrue(rehearse_json["schema"]["ok"])
                 self.assertTrue(rehearse_json["canonical"]["ok"])
+                self.assertEqual(rehearse_json["canonical"]["publicationCount"], 1)
+                self.assertEqual(rehearse_json["http"]["publishedArticles"], 1)
                 self.assertEqual(rehearse_json["http"]["publicRoutes"], 6)
                 self.assertEqual(rehearse_json["preservedTables"], rehearse_json["rollbackTablesMatched"])
 
