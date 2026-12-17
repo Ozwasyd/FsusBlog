@@ -8,6 +8,39 @@ All notable changes to FsusBlogV3 are documented in this file.
 
 ## [Unreleased]
 
+## [3.0.0]
+
+The v3.0.0 major release aligns the Git release line with FsusBlogV3, introduces the per-article piecewise waveform backdrop system (Formula + Sculpt Studio) powered by a unified freestanding C++23 / `wasm32` kernel, unifies UTC time storage and wire semantics, upgrades the frontend to `@ozwasyd/fsusui@2.0.2`, and delivers multi-wave full-stack native, PostgreSQL 18, transport, and WebAssembly performance improvements.
+
+### Breaking Changes & Upgrade Path
+
+- **PostgreSQL 18 schema changes (195 core + fusion tables, 197 with optional tables)**:
+  - Added `public.article_revision_backdrop` and `public.article_publication_backdrop` in `sql/02-authoring.sql`.
+  - Added `backdrop_sha384` (`bytea`, 48 bytes when non-null) and expanded `canonical_version IN (2, 3, 4)` on `public.article_publication_canonical` in `sql/01-core.sql`.
+  - Renamed `day` to `day_utc` across all six daily traffic tables (`site_traffic_daily`, `site_traffic_daily_summary`, `site_traffic_path_daily`, `site_traffic_referrer_daily`, `site_traffic_client_daily`, `site_traffic_article_region_daily`) in `sql/04-operations.sql`.
+  - `fsusblog-server` and `fsusblog-cli verify` enforce these tables and columns fail-closed at admission time. Existing `v1.0.0` / `v1.0.1` deployments must run the offline upgrade rehearsal and apply tool (`tools/ops-upgrade-v1-to-v3.py`, documented in [docs/migration.md](docs/migration.md#5-upgrading-from-v3-v100--v101-to-v300)) while the server is stopped; V2.1.0 upgrades use `tools/ops-rehearse-v2-upgrade.py`.
+- **Wire protocol changes (`contracts/wire.schema.json`)**:
+  - Bumped `PrivateMediaVersion` from `1` to `2` for unified UTC timestamps; deploy matching `bin/` and `web/dist/` bundles together and reload active authoring sessions after cutover.
+  - Added `ArticleDetailV6` (`0x41524436`, 124-byte record carrying backdrop metadata; web decoder remains compatible with `ArticleDetailV5`), `ArticleBackdrop` (`33087`), `ArticleBackdropCommand` (`33088`), and `FBP1` (`0x31504246`) compact backdrop packs.
+
+### Features & Frontend
+
+- **Piecewise Waveform Backdrops & Sculpt Studio**: Added per-article deterministic piecewise waveform backdrops (`C^-1`/`C^0`/`C^2` Formula mode and direct-canvas Sculpt Studio with `push`/`pinch`/`fold`/`slice`/`ripple`/`void` tools, mirror symmetry, optical balance calibration, and zero-reflow Darkroom editing), backed by a single freestanding C++23 kernel (`wasm/backdrop_kernel.hpp`) compiled both natively (`fsus.backdrop_kernel`) and to freestanding `wasm32 -msimd128` (`web/src/authoring/backdrop/backdrop-kernel.wasm`) with bit-for-bit SHA-384 `FBP1` parity.
+- **UTC Time Unification**: Unified UTC persistence, wire timestamps, legacy V1 timestamp conversion (`fsusblog-cli migrate-legacy --source-tz-offset`), and local browser display across all domains.
+- **FsusUI 2.0.2 & Markdown**: Upgraded to `@ozwasyd/fsusui@2.0.2` with inline and nested LaTeX support, bounded per-page PoW worker concurrency, coalesced wide-search storage, and SIMD128 WebAssembly accelerators for FSPK search, PoW, AEDS CRC-16, and PQC.
+
+### Native Runtime, Cryptography, Transport & PostgreSQL 18 Performance
+
+- **ARM64 & x86_64 Cryptography & PQC Parity**: Added and fused hand-written ARM64 and x86_64 assembly kernels plus runtime-dispatched AVX2, AVX-512, VAES/VPCLMULQDQ, BMI2/ADX, and ARMv8.2-A FEAT_SHA3/FEAT_SHA512 paths across AES-GCM, AES-GCM-SIV/POLYVAL, CTR_DRBG, SHA-2, Keccak/SHAKE, ML-KEM-768, ML-DSA-65, SLH-DSA-SHAKE-192s, Curve25519/Ed25519, NIST P-256, Argon2id, and RSA while preserving `--portable` fallback paths and explicit CPUID initialization.
+- **Transport & Reactors**: Added multi-core `SO_REUSEPORT` HTTP/3 reactors, async PQ-TLS 1.3 handshake pool, RFC 9438 CUBIC, multi-stage RFC 8899 DPLPMTUD, bulk ACK decimation, coalesced UDP GSO/GRO handling, zero-try-catch HTTP/2 reactor hot paths, compact response storage, O(1) multi-tail routing, zero-syscall static directory watching, and bounded upload assembly.
+- **PostgreSQL 18 Engine & Domains**: Collapsed multi-RTT authentication, authoring, session refresh, inbox, moderation, and post-publish snapshot paths to 1–2 RTTs; added MVCC `ctid`/`xmin` delta snapshots, parallel publish signing, 256 KiB binary `COPY`, outside-tx media staging, and lock-free pool/snapshot optimizations.
+- **Native VMs, Codecs & Search**: Upgraded embedded Lua 5.4 and JavaScript VMs with NaN-boxing and `preserve_none`/`musttail` direct-threaded dispatch, added SIMD JSON/Gzip/JPEG/UTF-8/Markdown paths, 4-way root-skip FlatAc moderation, and accelerated LSM/WAND/FSPK search.
+
+### Tooling, Operations & Packaging
+
+- Added `.github/workflows/linux-glibc231.yml` for Debian 11 (glibc 2.31) compatibility candidate verification.
+- Added `tools/ops-rehearse-v2-upgrade.py` (with `site_traffic_daily.day -> day_utc` mapping) and `tools/ops-upgrade-v1-to-v3.py` (bundled in release archives) for offline upgrade rehearsal, apply, and rollback verification.
+
 ## [1.0.1]
 
 - Bundled the production web frontend built with the stable `@ozwasyd/fsusui@2.0.1` release, including its native Markdown WebAssembly assets.

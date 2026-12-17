@@ -37,7 +37,7 @@ export FSUSBLOG_DB="postgres://fsus_owner:PASSWORD@127.0.0.1:5432/fsusblog_v3"
   3. Executes embedded `01-core.sql` .. `05-v1-fusion.sql` (**195 tables**), inserts `(true, 1)` into `public.v2_schema`, commits, and runs `pg::verify_current_schema(...)`.
 - **`verify`** (and `fsusblog-server` startup admission):
   - Opens a `REPEATABLE READ READ ONLY` transaction with `SET LOCAL search_path TO pg_catalog`.
-  - Requires `session_replication_role = 'origin'`, no `fsus_legacy_candidate` namespace, every expected persistent table present (respecting `SchemaAdmission` flags), zero user triggers/rules/RLS/table inheritance, `public.v2_schema` singleton `version = 1`, `article_revision.author_summary` column present, and inspects `private_media` WebP CHECK constraint (`format <= 3`).
+  - Requires `session_replication_role = 'origin'`, no `fsus_legacy_candidate` namespace, every expected persistent table present (respecting `SchemaAdmission` flags), zero user triggers/rules/RLS/table inheritance, `public.v2_schema` singleton `version = 1`, `article_revision.author_summary`, `article_publication_cover.content_hash`, `article_publication_canonical.backdrop_sha384`, and `day_utc` columns across all six daily traffic tables, and inspects `private_media` WebP CHECK constraint (`format <= 3`).
 - **Role separation after bootstrap**: Grant the online server role (`fsus_app`) `USAGE` on schema `public` and `SELECT, INSERT, UPDATE, DELETE` on all tables + `USAGE, SELECT` on all sequences—never `CREATE`, `ALTER`, `DROP`, or superuser privileges.
 
 ## 2. Deterministic Backup & Restore
@@ -138,7 +138,29 @@ Pass `--candidate /path/to/new/private-directory` to retain `v3-candidate.dump`,
 - The original backup retains V2 canonical digests and audit records whose hash widths changed. V3 does not issue retroactive native proof receipts. The report distinguishes the publications used in the new Merkle calculation from actual V3 canonical rows verified.
 - A populated table without a supported conversion stops the rehearsal. Examples include managed media, signed publication receipts, nonempty property snapshots, TOTP factors, recovery keys, and authoring data requiring a separate conversion. The rehearsal does not perform a live Passkey ceremony or change a production upstream. Before production cutover, verify WebAuthn and Step-Up at the canonical origin and exercise the proxy rollback before allowing user writes.
 
-## 5. Related References
+## 5. Upgrading from V3 `v1.0.0` / `v1.0.1` to `v3.0.0`
+
+Upgrading an existing FsusBlogV3 `v1.0.0` or `v1.0.1` PostgreSQL 18 database to `v3.0.0` requires an offline schema delta:
+
+- Add `public.article_revision_backdrop` and `public.article_publication_backdrop` (`sql/02-authoring.sql`).
+- Add `public.article_publication_canonical.backdrop_sha384` and widen `canonical_version IN (2, 3, 4)` (`sql/01-core.sql`).
+- Rename `day` to `day_utc` across all six daily traffic tables (`sql/04-operations.sql`).
+
+Use [`tools/ops-upgrade-v1-to-v3.py`](../tools/ops-upgrade-v1-to-v3.py) (also bundled inside each `v3.0.0` release archive):
+
+```sh
+# 1. Rehearse offline against a verified pg_dump custom-format backup (never touches production)
+python3 tools/ops-upgrade-v1-to-v3.py rehearse /srv/backups/v1.0.1/database.pgdump \
+  --sha256 "$V1_DUMP_SHA256"
+
+# 2. Stop fsusblog-server, take a fresh backup with tools/ops-backup.sh, then apply as the DDL owner role
+export FSUSBLOG_DB="postgres://fsus_owner:PASSWORD@127.0.0.1:5432/fsusblog_v3"
+python3 tools/ops-upgrade-v1-to-v3.py apply --app-role fsus_app
+```
+
+The `apply` command executes inside a single PostgreSQL 18 transaction holding both the server ownership lease lock and the CLI migration lock (failing closed if `fsusblog-server` is still running or if the schema is already upgraded or partially altered), grants DML privileges on the two new backdrop tables to `--app-role`, and runs `fsusblog-cli verify` and `fsusblog-cli publication-canonical verify`. Because `v3.0.0` also bumps `PrivateMediaVersion` from `1` to `2`, deploy the matching `v3.0.0` `bin/` and `web/dist/` directories together before restarting the server.
+
+## 6. Related References
 
 - Complete CLI command catalog: [CLI Reference](reference/cli.md)
 - Complete 195-table schema catalog: [Schema Reference](reference/schema.md)
