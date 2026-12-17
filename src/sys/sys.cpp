@@ -109,11 +109,13 @@ void set_cloexec_nonblock(int fd, bool nonblock) {
     }
 }
 
+#if defined(__APPLE__)
 // Fast path for brand-new sockets (e.g. from accept() on macOS): avoids F_GETFD/F_GETFL round-trips.
 void set_new_socket_cloexec_nonblock(int fd) noexcept {
     ::fcntl(fd, F_SETFD, FD_CLOEXEC);
     ::fcntl(fd, F_SETFL, O_NONBLOCK);
 }
+#endif
 
 void configure_socket_common(int fd) noexcept {
 #if defined(SO_NOSIGPIPE)

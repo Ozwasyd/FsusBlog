@@ -354,7 +354,10 @@ void sha256_compress_blocks(std::array<std::uint32_t, 8>& st, const std::uint8_t
     return;
 #else
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-    static const bool has_shani = __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+    static const bool has_shani = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+    }();
     if (has_shani) {
         sha256_compress_blocks_shani(st, blk, nblocks);
         return;
@@ -544,7 +547,10 @@ void sha512_compress_blocks(std::array<std::uint64_t, 8>& st, const std::uint8_t
         return;
     }
 #elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-    static const bool has_avx2_bmi2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2");
+    static const bool has_avx2_bmi2 = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2");
+    }();
     if (has_avx2_bmi2) {
         sha512_compress_blocks_avx2(st, blk, nblocks);
         return;
@@ -1326,7 +1332,10 @@ std::array<std::uint8_t, 32> pbkdf2_hmac_sha256(
 #else
         bool handled_hw = false;
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-        static const bool has_shani = __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+        static const bool has_shani = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+        }();
         if (has_shani) {
             pbkdf2_hmac_sha256_iter_shani(acc_u, ipad_st, opad_st, extra);
             handled_hw = true;
@@ -3704,8 +3713,11 @@ struct AesGcmX86View {
 #if defined(__AVX2__) && defined(__VAES__) && defined(__VPCLMULQDQ__)
         return true;
 #else
-        static const bool enabled = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vaes") &&
-                                    __builtin_cpu_supports("vpclmulqdq");
+        static const bool enabled = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vaes") &&
+                   __builtin_cpu_supports("vpclmulqdq");
+        }();
         return enabled;
 #endif
     }
@@ -3714,8 +3726,11 @@ struct AesGcmX86View {
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
         return true;
 #else
-        static const bool enabled = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                                    __builtin_cpu_supports("avx512dq");
+        static const bool enabled = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                   __builtin_cpu_supports("avx512dq");
+        }();
         return enabled;
 #endif
     }
@@ -4003,9 +4018,12 @@ struct AesGcmX86View {
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__VAES__) && defined(__VPCLMULQDQ__)
         return true;
 #else
-        static const bool enabled = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                                    __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("vaes") &&
-                                    __builtin_cpu_supports("vpclmulqdq");
+        static const bool enabled = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                   __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("vaes") &&
+                   __builtin_cpu_supports("vpclmulqdq");
+        }();
         return enabled;
 #endif
     }

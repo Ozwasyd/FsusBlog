@@ -889,7 +889,10 @@ std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noex
     if (len < 64) return ~crc32_slice8_raw(c, p, len);
 #if defined(__clang__) || defined(__GNUC__)
     if (len >= 128) {
-        static const bool has_vpclmul = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq");
+        static const bool has_vpclmul = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq");
+        }();
         if (has_vpclmul) return crc32_x64_fold_vpclmul(c, p, len);
     }
 #endif

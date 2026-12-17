@@ -65,7 +65,7 @@ def payload(root: pathlib.Path) -> dict[str, tuple[bytes, int]]:
     for name in ("web/dist/index.html", "web/dist/sfc/public-article/manifest.json"):
         if name not in files or not files[name][0]:
             raise ValueError(f"Missing required release payload: {name}")
-    for name in ("tools/ops-backup.sh", "tools/ops-zero-downtime-switch.sh"):
+    for name in ("tools/ops-backup.sh", "tools/ops-zero-downtime-switch.sh", "tools/ops-upgrade-v1-to-v3.py"):
         add(name, name, 0o755)
     return files
 
