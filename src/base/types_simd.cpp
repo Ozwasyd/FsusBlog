@@ -627,7 +627,10 @@ template <bool RejectNul>
 bool validate_utf8_x86(std::span<const std::uint8_t> data) noexcept {
 #if defined(__clang__) || defined(__GNUC__)
     if (data.size() >= 64) {
-        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+        static const bool has_avx2 = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx2") != 0;
+        }();
         if (has_avx2) return validate_utf8_avx2<RejectNul>(data);
     }
 #endif
@@ -726,7 +729,10 @@ bool validate_utf8_no_nul_simd(std::span<const std::uint8_t> data) noexcept {
 void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexcept {
 #if defined(__clang__) || defined(__GNUC__)
     if (n >= 32) {
-        static const bool has_avx2 = __builtin_cpu_supports("avx2");
+        static const bool has_avx2 = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx2") != 0;
+        }();
         if (has_avx2) { to_lower_hex_avx2(dst, src, n); return; }
     }
 #endif

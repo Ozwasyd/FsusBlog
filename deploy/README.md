@@ -34,7 +34,7 @@ Run from the extracted directory with `FSUSBLOG_WEB_DIST_DIR` set to its `web/di
 # 1. Generate CSPRNG runtime keys including MASTER_KEK, TOTP, recovery pepper & audit HMAC (save into a 0600 secrets env file)
 ./build/bin/fsusblog-cli init-secrets
 
-# 2. Plan, apply, and verify the 186-table PostgreSQL 18 schema (sql/01..05) using a DDL owner role
+# 2. Plan, apply, and verify the 195-table PostgreSQL 18 schema (sql/01..05) using a DDL owner role
 export FSUSBLOG_DB="postgres://fsus_owner:PASSWORD@127.0.0.1:5432/fsusblog_v3"
 ./build/bin/fsusblog-cli plan plan.json
 ./build/bin/fsusblog-cli apply plan.json
@@ -55,7 +55,7 @@ export FSUSBLOG_WEB_DIST_DIR="/srv/fsusblog/web/dist"
 ./build/bin/fsusblog-server --host 127.0.0.1 --port 5080
 ```
 
-If deploying offline import provenance tracking, apply the 2 optional tables in [`sql/optional/private-media-import-origin.sql`](../sql/optional/private-media-import-origin.sql) (total 188 tables across all SQL files).
+If deploying offline import provenance tracking, apply the 2 optional tables in [`sql/optional/private-media-import-origin.sql`](../sql/optional/private-media-import-origin.sql) (total 197 tables across all SQL files).
 
 ## 3. Edge Proxy vs. Native PQ-TLS 1.3 / HTTP/3 Topology
 
@@ -96,7 +96,8 @@ Every runtime environment variable is documented in [Configuration Reference](..
 - [`tools/ops-backup.sh`](../tools/ops-backup.sh) `<OUT_DIR>`: Captures deterministic `fsusblog-cli backup measure` manifest JSON, custom-format `pg_dump`, and `SHA256SUMS` inside a `0700` directory.
 - [`tools/ops-zero-downtime-switch.sh`](../tools/ops-zero-downtime-switch.sh) `<CANDIDATE_URL> <ACTIVE_ADMIN_URL> <RELEASE_ID>`: Polls `/readyz`, checks `/healthz`, then prints the reverse-proxy switch and `/api/ops/deployment/{activate,drain}` sequence.
   A candidate sharing the active slot's PostgreSQL database can pass `/readyz` once it acquires the exclusive publication lease and loads a current snapshot. Follow the [publication lease cutover procedure](../docs/publication-lease.md#5-interaction-with-bluegreen-deployments--read-endpoints) before polling that candidate.
-- [`tools/ops-verify-release.sh`](../tools/ops-verify-release.sh): Executes clean ThinLTO build + 42 native self-tests + isolated PostgreSQL 18 full V1+V2+V3 E2E verification.
+- [`tools/ops-upgrade-v1-to-v3.py`](../tools/ops-upgrade-v1-to-v3.py) `{rehearse|apply}`: Rehearses or applies the transactional offline PostgreSQL 18 schema upgrade from V3 `v1.0.0`/`v1.0.1` to `v3.0.0` (bundled inside release archives; see [docs/migration.md](../docs/migration.md#5-upgrading-from-v3-v100--v101-to-v300)).
+- [`tools/ops-verify-release.sh`](../tools/ops-verify-release.sh): Executes the portable clean ThinLTO build plus full static, native C++23, PostgreSQL 18 integration, EXPLAIN, and V1+V2+V3 E2E verification suites.
 
 ### External timestamp receipts
 

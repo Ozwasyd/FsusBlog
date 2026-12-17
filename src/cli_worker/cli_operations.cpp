@@ -100,7 +100,7 @@ void print_usage() {
         "Commands:\n"
         "  init-secrets                        Generate hex keys for TOTP, recovery pepper, and subscriptions\n"
         "  plan [OUT_PLAN.json]                Inspect empty PostgreSQL target and emit migration plan JSON\n"
-        "  apply <PLAN.json>                   Atomically apply V2/V3 PostgreSQL schema (01..04 + v2_schema=1)\n"
+        "  apply <PLAN.json>                   Atomically apply V2/V3 PostgreSQL schema (01..05 + v2_schema=1)\n"
         "  verify                              Verify PostgreSQL schema tables and invariants\n"
         "  inventory [--counts]                List public schema tables (and row counts)\n"
         "  admin-identity bootstrap <HANDLE>   Create/enable admin principal and emit bootstrap invitation token\n"

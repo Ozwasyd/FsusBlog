@@ -101,8 +101,11 @@ inline bool polyval_vpclmul_avx512_available() noexcept {
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__VPCLMULQDQ__)
     return true;
 #else
-    static const bool enabled = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                                __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("vpclmulqdq");
+    static const bool enabled = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+               __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("vpclmulqdq");
+    }();
     return enabled;
 #endif
 }
@@ -233,7 +236,10 @@ inline bool polyval_vpclmul_avx2_available() noexcept {
 #if defined(__AVX2__) && defined(__VPCLMULQDQ__)
     return true;
 #else
-    static const bool enabled = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq");
+    static const bool enabled = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq");
+    }();
     return enabled;
 #endif
 }

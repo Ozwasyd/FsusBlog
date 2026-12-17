@@ -1,13 +1,20 @@
 """E2E Domain 05: Publication proofs v2, signed appearance, plugin preview, offline CLI & SQLite3 legacy migration."""
 from __future__ import annotations
 
+import hashlib
 import json
+import pathlib
 import sqlite3
 import struct
+import subprocess
+import sys
+import tempfile
 import unittest
 import uuid
 
 from tests.e2e.base import shared_stack
+from tests.support.binaries import bin_path
+from tests.support.pg_cluster import TempPgCluster
 from tests.support.aeds_client import (
     aeds_text,
     decode_aeds,
@@ -359,6 +366,129 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
         self.assertTrue(canonical["ok"])
         self.assertEqual((canonical["publicationCount"], canonical["canonicalVerified"], canonical["canonicalMismatched"]),
                          (1, 1, 0))
+
+    def test_05_v1_to_v3_upgrade_and_schema_admission_guards(self) -> None:
+        cli_bin = bin_path("fsusblog-cli")
+        server_bin = bin_path("fsusblog-server")
+        repo_root = pathlib.Path(__file__).resolve().parent.parent.parent
+        upgrade_tool = repo_root / "tools" / "ops-upgrade-v1-to-v3.py"
+
+        with TempPgCluster(prefix="fsus_v1_upg_", db_name="v1_upg", auth_mode="trust", listen_tcp=False) as pg:
+            pg.apply_schema(cli_bin=cli_bin)
+            db_dsn = pg.conn_uri()
+            db_env = {**pg.env, "FSUSBLOG_DB": db_dsn}
+
+            # 1. Verify schema admission fails closed when backdrop_sha384 is missing.
+            pg.psql_scalar(
+                "ALTER TABLE public.article_publication_canonical DROP COLUMN backdrop_sha384",
+                as_superuser=True,
+            )
+            bad_col = subprocess.run([str(cli_bin), "verify"], env=db_env, capture_output=True, text=True)
+            self.assertNotEqual(bad_col.returncode, 0)
+            self.assertIn("backdrop_sha384", bad_col.stdout + bad_col.stderr)
+
+            # 2. Construct exact v1.0.x schema shape + traffic rows and verify fail-closed admission.
+            pg.psql_scalar(
+                "CREATE ROLE test_dml_app LOGIN; "
+                "ALTER TABLE public.article_publication_canonical "
+                "  DROP CONSTRAINT article_publication_canonical_canonical_version_check, "
+                "  ADD CONSTRAINT article_publication_canonical_canonical_version_check CHECK (canonical_version IN (2, 3)); "
+                "DROP TABLE public.article_publication_backdrop; "
+                "DROP TABLE public.article_revision_backdrop; "
+                "ALTER TABLE public.site_traffic_daily RENAME COLUMN day_utc TO day; "
+                "ALTER TABLE public.site_traffic_daily_summary RENAME COLUMN day_utc TO day; "
+                "ALTER TABLE public.site_traffic_path_daily RENAME COLUMN day_utc TO day; "
+                "ALTER TABLE public.site_traffic_referrer_daily RENAME COLUMN day_utc TO day; "
+                "ALTER TABLE public.site_traffic_client_daily RENAME COLUMN day_utc TO day; "
+                "ALTER TABLE public.site_traffic_article_region_daily RENAME COLUMN day_utc TO day; "
+                "INSERT INTO public.site_traffic_daily (day, region, is_bot, views) VALUES ('2026-12-11', 'US', false, 42); "
+                "INSERT INTO public.site_traffic_daily_summary (day, is_bot, views, uv_hll) "
+                "  VALUES ('2026-12-11', false, 42, decode(repeat('00', 4096), 'hex')); "
+                "INSERT INTO public.site_traffic_path_daily (day, path, is_bot, views) VALUES ('2026-12-11', '/', false, 42); "
+                "INSERT INTO public.site_traffic_referrer_daily (day, channel, domain, views) VALUES ('2026-12-11', 0, 'direct', 42); "
+                "INSERT INTO public.site_traffic_client_daily (day, device, browser, is_bot, views) VALUES ('2026-12-11', 1, 1, false, 42);",
+                as_superuser=True,
+            )
+            bad_v1 = subprocess.run([str(cli_bin), "verify"], env=db_env, capture_output=True, text=True)
+            self.assertNotEqual(bad_v1.returncode, 0)
+
+            # 3. Export custom-format dump for isolated rehearse verification.
+            with tempfile.TemporaryDirectory(prefix="fsus_v1_e2e_") as tmp_str:
+                tmp_dir = pathlib.Path(tmp_str)
+                dump_path = tmp_dir / "v1.dump"
+                subprocess.run(
+                    [str(pg.pg_bin / "pg_dump"), "--format=custom", "--no-owner", "--no-acl",
+                     f"--dbname={db_dsn}", f"--file={dump_path}"],
+                    env=pg.env,
+                    check=True,
+                    capture_output=True,
+                )
+                dump_sha = hashlib.sha256(dump_path.read_bytes()).hexdigest()
+                mini_dist = tmp_dir / "dist"
+                mini_dist.mkdir()
+                (mini_dist / "index.html").write_text("<!doctype html><title>FsusBlog</title>", encoding="utf-8")
+
+                rehearse_res = subprocess.run(
+                    [
+                        sys.executable, str(upgrade_tool), "rehearse", str(dump_path),
+                        "--sha256", dump_sha,
+                        "--cli-bin", str(cli_bin),
+                        "--server-bin", str(server_bin),
+                        "--web-dist", str(mini_dist),
+                    ],
+                    env={**pg.env, "PG_BIN": str(pg.pg_bin)},
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                rehearse_json = json.loads(rehearse_res.stdout)
+                self.assertTrue(rehearse_json["schema"]["ok"])
+                self.assertTrue(rehearse_json["canonical"]["ok"])
+                self.assertEqual(rehearse_json["http"]["publicRoutes"], 6)
+                self.assertEqual(rehearse_json["preservedTables"], rehearse_json["rollbackTablesMatched"])
+
+            # 4. Run offline apply with --app-role directly and confirm data preservation + double-apply rejection.
+            apply_res = subprocess.run(
+                [sys.executable, str(upgrade_tool), "apply", "--app-role", "test_dml_app", "--cli-bin", str(cli_bin)],
+                env={**db_env, "PG_BIN": str(pg.pg_bin)},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            apply_json = json.loads(apply_res.stdout)
+            self.assertTrue(apply_json["schema"]["ok"])
+            self.assertEqual(apply_json["grantedAppRole"], "test_dml_app")
+            self.assertEqual(
+                pg.psql_scalar(
+                    "SELECT views FROM public.site_traffic_daily WHERE day_utc = '2026-12-11' AND region = 'US'",
+                    as_superuser=True,
+                ),
+                "42",
+            )
+            self.assertEqual(
+                pg.psql_scalar(
+                    "SELECT has_table_privilege('test_dml_app', 'public.article_publication_backdrop', 'SELECT,INSERT,UPDATE,DELETE')",
+                    as_superuser=True,
+                ),
+                "t",
+            )
+            second_apply = subprocess.run(
+                [sys.executable, str(upgrade_tool), "apply", "--cli-bin", str(cli_bin)],
+                env={**db_env, "PG_BIN": str(pg.pg_bin)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(second_apply.returncode, 0)
+            self.assertIn("already appears to be on the v3.0.0 schema", second_apply.stderr)
+
+            # 5. Verify schema admission also fails closed if a daily traffic table reverts day_utc -> day.
+            pg.psql_scalar(
+                "ALTER TABLE public.site_traffic_daily RENAME COLUMN day_utc TO day",
+                as_superuser=True,
+            )
+            bad_day = subprocess.run([str(cli_bin), "verify"], env=db_env, capture_output=True, text=True)
+            self.assertNotEqual(bad_day.returncode, 0)
+            self.assertIn("day_utc", bad_day.stdout + bad_day.stderr)
 
 
 if __name__ == "__main__":

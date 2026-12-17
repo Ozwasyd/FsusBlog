@@ -46,8 +46,15 @@ EXPIRED_TABLES = frozenset("""
     login_ticket passkey_challenge scoped_pow_consumed site_session_refresh
     site_session_refresh_tombstone user_session
 """.split())
+RENAMED_COLUMNS: dict[tuple[str, str], str] = {
+    ("site_traffic_daily", "day"): "day_utc",
+}
 SOURCE_DB = "v2_backup"
 TARGET_DB = "v3_candidate"
+
+
+def target_column_name(table: str, source_column: str) -> str:
+    return RENAMED_COLUMNS.get((table, source_column), source_column)
 
 
 @dataclass(frozen=True)
@@ -160,8 +167,9 @@ def sequence_statements(pg: TempPgCluster, table: str, fields: list[Column]) -> 
         if not column.identity:
             continue
         name = column.name
+        dst_name = target_column_name(table, name)
         source = sql(pg, SOURCE_DB, f"SELECT pg_get_serial_sequence('public.{table}', '{name}')")
-        target = sql(pg, TARGET_DB, f"SELECT pg_get_serial_sequence('public.{table}', '{name}')")
+        target = sql(pg, TARGET_DB, f"SELECT pg_get_serial_sequence('public.{table}', '{dst_name}')")
         for sequence in (source, target):
             schema, _, sequence_name = sequence.partition(".")
             if schema != "public" or not sequence_name:
@@ -170,7 +178,7 @@ def sequence_statements(pg: TempPgCluster, table: str, fields: list[Column]) -> 
         last, called = sql(pg, SOURCE_DB, f"SELECT last_value, is_called FROM {source}").split("|")
         last_number = int(last)
         was_called = "true" if called == "t" else "false"
-        maximum = f"max({ident(name)})"
+        maximum = f"max({ident(dst_name)})"
         statements.append(
             f"SELECT setval('{target}', greatest({last_number}, {maximum}), "
             f"{was_called} OR coalesce({maximum} >= {last_number}, false)) FROM {table_ref(table)};"
@@ -204,9 +212,14 @@ def migrate(pg: TempPgCluster) -> dict:
         for table in load_order(pg, selected):
             fields = source[table]
             target_fields = {column.name: column for column in target[table]}
-            if any(target_fields.get(column.name) != column for column in fields):
-                raise ValueError(f"Column or identity shape drift on {table}.")
-            columns = ", ".join(ident(column.name) for column in fields)
+            mapped_columns: list[str] = []
+            for column in fields:
+                dst_name = target_column_name(table, column.name)
+                expected_target = Column(dst_name, column.sql_type, column.identity)
+                if target_fields.get(dst_name) != expected_target:
+                    raise ValueError(f"Column or identity shape drift on {table}.")
+                mapped_columns.append(dst_name)
+            columns = ", ".join(ident(name) for name in mapped_columns)
             expected[table] = copy_rows(pg, SOURCE_DB, projection(table, fields), row_file)
             if table in SEEDED_TABLES:
                 script.write(f"DELETE FROM {table_ref(table)};\n".encode())
@@ -221,7 +234,7 @@ def migrate(pg: TempPgCluster) -> dict:
             "-X", "-q", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate"
         ], env=pg.env, stdin=script, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
     for table, checksum in expected.items():
-        fields = ", ".join(ident(column.name) for column in source[table])
+        fields = ", ".join(ident(target_column_name(table, column.name)) for column in source[table])
         if copy_rows(pg, TARGET_DB, f"SELECT {fields} FROM {table_ref(table)}", row_file) != checksum:
             raise ValueError(f"Source-to-candidate row comparison failed for {table}.")
     return {

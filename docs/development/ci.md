@@ -53,7 +53,7 @@ python3 tools/test.py e2e --filter test_06_v1_moderation_zk
 Dispatch `release-candidate.yml` with the intended stable tag and the full SHA already on the selected ref. The job rejects a SHA that differs from the dispatch commit. Packaging changes exercise the workflow on pull requests with test bundles labeled `v0.0.0`.
 
 ```sh
-gh workflow run release-candidate.yml --ref main -f version=v1.0.0 -f revision="$RELEASE_REVISION"
+gh workflow run release-candidate.yml --ref main -f version=v3.0.0 -f revision="$RELEASE_REVISION"
 ```
 
 The workflow uses Linux x86_64, Linux ARM64, and macOS ARM64 runners. Each builds with the [portable architecture baseline](../architecture/modules-and-build.md#compilation-flags--architecture-tuning) and runs the full clean verification, native and PostgreSQL soak tiers, benchmarks, and the production frontend build. The Linux x86_64 job also runs the four-quadrant Playwright smoke suite and public article pilot. Use the [Release Readiness Matrix](../releases/readiness.md) for the remaining interactive and target-infrastructure checks.
