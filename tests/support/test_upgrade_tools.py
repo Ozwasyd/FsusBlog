@@ -5,6 +5,8 @@ import pathlib
 import sys
 import unittest
 
+from tests.support.aeds_client import encode_aeds
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 
 
@@ -57,6 +59,22 @@ class UpgradeToolsUnitTest(unittest.TestCase):
         for tbl in v1_mod.TRAFFIC_DAILY_TABLES:
             self.assertIn(f"CREATE TABLE public.{tbl}", sql_04)
             self.assertIn("day_utc date NOT NULL CHECK (isfinite(day_utc))", sql_04)
+
+    def test_v1_to_v3_decode_aeds_validates_16_byte_header_and_crc16(self) -> None:
+        v1_mod = _load_tool_module("ops_upgrade_v1_to_v3", "ops-upgrade-v1-to-v3.py")
+        payload = b"hello v3.0.0 article detail body"
+        frame = encode_aeds(2, payload)
+        self.assertEqual(v1_mod.decode_aeds(frame), (2, payload))
+        with self.assertRaises(ValueError):
+            v1_mod.decode_aeds(frame[:15])
+        with self.assertRaises(ValueError):
+            v1_mod.decode_aeds(b"NOPE" + frame[4:])
+        corrupted = bytearray(frame)
+        corrupted[-1] ^= 0xFF
+        with self.assertRaises(ValueError):
+            v1_mod.decode_aeds(bytes(corrupted))
+        with self.assertRaises(ValueError):
+            v1_mod.decode_aeds(frame + b"\x00")
 
 
 if __name__ == "__main__":

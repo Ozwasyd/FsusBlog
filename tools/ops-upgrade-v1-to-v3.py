@@ -260,13 +260,27 @@ def apply_upgrade(pg_bin: pathlib.Path, dsn: str, cli: pathlib.Path, app_role: s
     }
 
 
+def crc16_aeds(data: bytes) -> int:
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc >> 1) ^ 0xA001) if (crc & 1) else (crc >> 1)
+    return crc & 0xFFFF
+
+
 def decode_aeds(frame: bytes) -> tuple[int, bytes]:
-    if len(frame) < 12 or frame[:4] != b"AEDS":
+    if len(frame) < 16:
         raise ValueError("Invalid AEDS header.")
-    frame_type, payload_len = struct.unpack("<HI", frame[4:10])
-    if len(frame) != 12 + payload_len:
+    magic, version, header_size, flags, frame_type, payload_len, expected_crc = struct.unpack("<IBBHHIH", frame[:16])
+    if magic != 0x53444541 or version != 2 or header_size != 16 or flags != 0:
+        raise ValueError("Invalid AEDS v2 header.")
+    payload = frame[16:]
+    if len(payload) != payload_len:
         raise ValueError("AEDS frame length mismatch.")
-    return frame_type, frame[12:]
+    if crc16_aeds(payload) != expected_crc:
+        raise ValueError("AEDS CRC-16 mismatch.")
+    return frame_type, payload
 
 
 def free_tcp_port() -> int:
