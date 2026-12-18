@@ -2410,6 +2410,16 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 throw BusinessError(Rejection::Invalid, "Article read dwell window not satisfied.");
             }
 
+            // Exclude active admin sessions and automated bots/crawlers from verified read counts
+            // so verified reads stay aligned with human-only SiteTraffic analytics (including per-article regions).
+            const std::string_view ua = req.header("User-Agent").value_or("");
+            if (runtime.is_active_admin_request(req) || classify_user_agent(ua).is_bot) {
+                std::array<std::uint8_t, 1> rcpt = {0};
+                auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleReadReceipt, rcpt));
+                resp.set_no_store();
+                return resp;
+            }
+
             int bucket = 0;
             if (dwell_ms >= 180'000) bucket = 3;
             else if (dwell_ms >= 60'000) bucket = 2;

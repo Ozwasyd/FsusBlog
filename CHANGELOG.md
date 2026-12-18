@@ -8,6 +8,14 @@ All notable changes to FsusBlogV3 are documented in this file.
 
 ## [Unreleased]
 
+## [3.0.1]
+
+### Fixes
+
+- **Unified admin and bot exclusion for verified article reads**: `POST /api/v2/public/articles/{id}/{publication}/read/submit.aeds` now excludes active administrator sessions (`is_active_admin_request`) and automated bots/crawlers (`classify_user_agent(...).is_bot`) before touching `article_read_total`, `article_read_hour`, or `article_read_dwell`, keeping verified reads consistent with human-only per-article regional traffic (`site_traffic_article_region_daily`). Updated `web/contracts/article-read.ts` to submit with `credentials: 'same-origin'` (matching `sendPublicTrafficPageview`) and skipped SPA read-proof timers for active admin sessions in `web/src/article-read-proof.ts`.
+- **Eliminated SPA traffic beacon race and public admin-chunk waterfall**: Extracted `sendPublicTrafficPageview` into a lightweight public-only module (`web/contracts/public-traffic-pageview.ts`), skipped failed/cancelled navigations in `web/src/spaTrafficBeacon.ts`, and installed `installSpaTrafficBeacon(router)` synchronously before `app.mount('#app')` in `web/src/main.ts` so fast clicks from `/` to `/article/:id` reliably record per-article views and regions without loading admin chunks on public pages.
+- **Complete China provincial traffic region labels**: Added all 31 mainland China ISO 3166-2:CN subdivisions plus `CN-HK`, `CN-MO`, and `CN-TW` (34 codes total) across `web/src/views/trafficRegionCodes.ts`, `web/src/views/trafficFormatting.ts`, and `web/src/workspace-locales.json` (`zh-CN` and `en`).
+
 ## [3.0.0]
 
 The v3.0.0 major release aligns the Git release line with FsusBlogV3, introduces the per-article piecewise waveform backdrop system (Formula + Sculpt Studio) powered by a unified freestanding C++23 / `wasm32` kernel, unifies UTC time storage and wire semantics, upgrades the frontend to `@ozwasyd/fsusui@2.0.2`, and delivers multi-wave full-stack native, PostgreSQL 18, transport, and WebAssembly performance improvements.

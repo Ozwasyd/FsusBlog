@@ -1,8 +1,10 @@
-import { encodeFrame, ProtocolError } from './aeds.ts'
+import { ProtocolError } from './aeds.ts'
 import { assertAdminPermissionSession, type AdminSession } from './admin-identity.ts'
-import { PodReader, PodWriter } from './binary.ts'
+import { PodReader } from './binary.ts'
 import { request } from './client.ts'
 import { FrameType, WireRoutes } from './wire-constants.generated.ts'
+
+export { sendPublicTrafficPageview } from './public-traffic-pageview.ts'
 
 export type TrafficWindow = '24h' | '7d' | '30d' | '90d'
 export type TrafficChannelCode = 0 | 1 | 2 | 3
@@ -160,24 +162,6 @@ export function readAdminSiteTrafficArticleDetail(
     assertAdminPermissionSession(session, headers)
     return decodeAdminSiteTrafficArticleDetail(payload)
   }, signal)
-}
-
-export function sendPublicTrafficPageview(path: string): void {
-  if (typeof fetch !== 'function' || !path || path.length > 128) return
-  try {
-    const writer = new PodWriter()
-    writer.text(path, 128)
-    const frame = encodeFrame(FrameType.PublicTrafficPageview, writer.finish())
-    void fetch(WireRoutes.PublicTrafficPageview, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: frame,
-      keepalive: true,
-      credentials: 'same-origin',
-    }).catch(() => {})
-  } catch {
-    // Never interrupt public reading navigation on telemetry errors.
-  }
 }
 
 export function decodeAdminSiteTraffic(payload: Uint8Array): AdminSiteTraffic {

@@ -26,7 +26,7 @@ export function submitArticleReadProof(id: number, publication: bigint, ticket: 
   return request(articleReadPath(WireRoutes.ArticleReadSubmit, id, publication), FrameType.ArticleReadReceipt, receipt => {
     if (receipt.length !== 1 || (receipt[0] !== 0 && receipt[0] !== 1)) throw invalid();
     return receipt[0] === 1;
-  }, signal, 'POST', frame, undefined, 'omit');
+  }, signal, 'POST', frame, undefined, 'same-origin');
 }
 
 function articleReadPath(route: string, id: number, publication: bigint): string {
