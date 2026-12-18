@@ -915,6 +915,80 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
         # Missing article returns 404
         self.assertEqual(s.req("GET", "/api/v2/admin/identity/site-traffic/article/999999.aeds?window=30d", headers=auth)[0], 404)
 
+    def test_08_article_read_proof_excludes_admin_and_bots(self) -> None:
+        s = shared_stack()
+        _, _, auth = s.ensure_admin()
+        s.ensure_articles()
+        pub_id = int(s.sql(f"SELECT publication_id FROM public.article_publication WHERE article_id = {s.art_id}"))
+        self.assertGreater(pub_id, 0)
+
+        challenge_url = f"/api/v2/public/articles/{s.art_id}/{pub_id}/read/challenge.aeds"
+        submit_url = f"/api/v2/public/articles/{s.art_id}/{pub_id}/read/submit.aeds"
+        challenge_req = encode_aeds(32976, b"")
+
+        human_hdrs = {
+            **s.base_mut,
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        }
+        admin_hdrs = dict(auth, **human_hdrs)
+        bot_hdrs = {
+            **s.base_mut,
+            "User-Agent": "Mozilla/5.0 (compatible; Google-Agent/1.0; +https://example.invalid/crawler)",
+        }
+
+        def issue_ticket(headers: dict[str, str]) -> bytes:
+            st, _, _, raw = s.req("POST", challenge_url, challenge_req, headers)
+            self.assertEqual(st, 200)
+            ftype, pay = decode_aeds(raw)
+            self.assertEqual(ftype, 32977)
+            self.assertEqual(len(pay), 60)
+            min_dwell = struct.unpack_from("<i", pay, 0)[0]
+            self.assertEqual(min_dwell, 8000)
+            return pay[4:]
+
+        # Issue all three tickets up front so we only wait the 8s dwell window once.
+        ticket_admin = issue_ticket(admin_hdrs)
+        ticket_bot = issue_ticket(bot_hdrs)
+        ticket_human = issue_ticket(human_hdrs)
+
+        def read_counts() -> tuple[int, int, int]:
+            row = s.sql(
+                f"SELECT COALESCE((SELECT views FROM public.article_read_total WHERE article_id = {s.art_id}), 0)::text || '|' || "
+                f"COALESCE((SELECT SUM(count) FROM public.article_read_hour WHERE article_id = {s.art_id}), 0)::text || '|' || "
+                f"COALESCE((SELECT SUM(count) FROM public.article_read_dwell WHERE article_id = {s.art_id}), 0)::text"
+            )
+            parts = row.split("|")
+            return int(parts[0]), int(parts[1]), int(parts[2])
+
+        before = read_counts()
+        time.sleep(7.8)
+
+        def submit_ticket(ticket: bytes, headers: dict[str, str], dwell_ms: int = 8500) -> int:
+            frame = encode_aeds(32978, struct.pack("<i", dwell_ms) + ticket)
+            st, _, _, raw = s.req("POST", submit_url, frame, headers)
+            self.assertEqual(st, 200)
+            ftype, pay = decode_aeds(raw)
+            self.assertEqual(ftype, 32979)
+            self.assertEqual(len(pay), 1)
+            return pay[0]
+
+        # 1. Active administrator session must not increment verified reads
+        self.assertEqual(submit_ticket(ticket_admin, admin_hdrs), 0)
+        self.assertEqual(read_counts(), before)
+
+        # 2. Automated crawler / bot UA must not increment verified reads
+        self.assertEqual(submit_ticket(ticket_bot, bot_hdrs), 0)
+        self.assertEqual(read_counts(), before)
+
+        # 3. Genuine unauthenticated human browser read increments total, hourly, and dwell counters
+        self.assertEqual(submit_ticket(ticket_human, human_hdrs), 1)
+        after_human = read_counts()
+        self.assertEqual(after_human, (before[0] + 1, before[1] + 1, before[2] + 1))
+
+        # 4. Replaying the same human ticket is deduplicated with receipt 0
+        self.assertEqual(submit_ticket(ticket_human, human_hdrs), 0)
+        self.assertEqual(read_counts(), after_human)
+
 
 if __name__ == "__main__":
     unittest.main()

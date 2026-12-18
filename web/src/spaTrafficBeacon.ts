@@ -1,5 +1,5 @@
 import { START_LOCATION, type Router } from 'vue-router'
-import { sendPublicTrafficPageview } from '../contracts/admin-site-traffic'
+import { sendPublicTrafficPageview } from '../contracts/public-traffic-pageview'
 import { currentAuthorSession } from './session'
 
 const PUBLIC_ROUTE_NAMES = new Set([
@@ -39,9 +39,9 @@ function trafficMetaEnabled(): boolean {
 
 export function installSpaTrafficBeacon(router: Router): void {
   if (!trafficMetaEnabled()) return
-  router.afterEach((to, from) => {
-    // Skip initial hydration load (already observed on SSR HTML by the server) and same-path updates.
-    if (from === START_LOCATION || !from.name || to.path === from.path) return
+  router.afterEach((to, from, failure) => {
+    // Skip failed/cancelled navigations, initial hydration load (already observed on SSR HTML by the server), and same-path updates.
+    if (failure || from === START_LOCATION || !from.name || to.path === from.path) return
     // Automatically exclude active administrator sessions from polluting blog metrics.
     if (currentAuthorSession.value) return
     if (!to.name || !PUBLIC_ROUTE_NAMES.has(String(to.name))) return

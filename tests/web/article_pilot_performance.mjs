@@ -24,8 +24,8 @@ const profiles = job.throttled ? ['loopback', '4mbps-40ms'] : ['loopback']
 const rows = []
 const file = `${job.cover ? 'cover' : 'plain'}-${job.pair}-${job.trial}-${job.limb}-${job.label}`
 
-async function fresh([layout, width, height, colorScheme, mobile], profile, signedIn, run) {
-  const ctx = await browser.newContext({ viewport: { width, height }, isMobile: mobile, hasTouch: mobile, colorScheme, locale: 'zh-CN' })
+async function fresh([layout, width, height, colorScheme, mobile], profile, signedIn, run, extraContext = {}) {
+  const ctx = await browser.newContext({ viewport: { width, height }, isMobile: mobile, hasTouch: mobile, colorScheme, locale: 'zh-CN', ...extraContext })
   try {
     if (signedIn) await ctx.addCookies(job.cookies.map(([name, value]) => ({ name, value, url: job.origin, httpOnly: true })))
     await ctx.addInitScript(() => {
@@ -197,12 +197,13 @@ try {
     }
   }
   if (job.proof) {
+    const humanDesktopUa = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
     await fresh(layouts[0], 'loopback', false, async (page, requests) => {
       const proof = page.waitForResponse(res => res.url().endsWith('/read/submit.aeds'), { timeout: 18_000 })
       await open(page)
       assert.equal((await proof).status(), 200)
       assertReadingScripts(requests)
-    })
+    }, { userAgent: humanDesktopUa })
     await fresh(layouts[0], 'loopback', false, async (page, requests) => {
       await open(page, '#comment-400', '#comment-400')
       await expect(page.locator('#comment-400')).toBeFocused()

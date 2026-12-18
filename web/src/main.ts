@@ -18,6 +18,7 @@ import { currentAuthorSession } from './session'
 import { siteTitle } from './siteBrand'
 import { preloadWorkspaceLocale, siteLocale, t, type MessageKey } from './siteLocale'
 import { captureInitialSitePage, isSitePageSlug, sitePages } from './sitePageEntry'
+import { installSpaTrafficBeacon } from './spaTrafficBeacon'
 
 const publicListing = () => import('./views/PublicListing.vue')
 const editor = () => import('./views/Write.vue')
@@ -154,14 +155,14 @@ if (import.meta.env.DEV) {
 const app = createApp(App)
 app.use(router)
 await router.isReady()
+installSpaTrafficBeacon(router)
 captureInitialSitePage(router.currentRoute.value.name)
 if (router.currentRoute.value.name === 'article') {
   await initialPublicEntry
   captureInitialArticleBody(router.currentRoute.value)
 }
 app.mount('#app')
-// Defer buffered Web Vitals RUM and cookieless SPA pageview beacon post-mount so telemetry stays out of the critical landing waterfall.
+// Defer buffered Web Vitals RUM post-mount so telemetry stays out of the critical landing waterfall.
 queueMicrotask(() => {
   void import('./v3RumTelemetry').then(module => module.installV3RumTelemetry(router)).catch(() => {})
-  void import('./spaTrafficBeacon').then(module => module.installSpaTrafficBeacon(router)).catch(() => {})
 })

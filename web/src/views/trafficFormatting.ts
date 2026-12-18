@@ -2,17 +2,7 @@ import type {
   TrafficBrowserCode, TrafficChannelCode, TrafficDeviceCode,
 } from '../../contracts/admin-site-traffic'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
-
-const SUBDIVISIONS: Readonly<Record<string, MessageKey>> = {
-  'CN-BJ': 'admin.traffic.region.beijing',
-  'CN-SH': 'admin.traffic.region.shanghai',
-  'CN-GD': 'admin.traffic.region.guangdong',
-  'CN-ZJ': 'admin.traffic.region.zhejiang',
-  'CN-JS': 'admin.traffic.region.jiangsu',
-  'CN-SC': 'admin.traffic.region.sichuan',
-  'CN-HK': 'admin.traffic.region.hongKong',
-  'CN-MO': 'admin.traffic.region.macao',
-}
+import { TRAFFIC_REGION_SUBDIVISIONS } from './trafficRegionCodes'
 
 const CHANNEL_KEYS: readonly MessageKey[] = [
   'admin.traffic.channel.direct',
@@ -41,7 +31,7 @@ const BROWSER_KEYS: readonly MessageKey[] = [
 export function formatRegionName(code: string, displayNames: Intl.DisplayNames): string {
   if (code.toLowerCase() === 'unknown') return t('admin.traffic.unknown')
   const upper = code.toUpperCase()
-  const subdivision = SUBDIVISIONS[upper]
+  const subdivision = TRAFFIC_REGION_SUBDIVISIONS[upper]
   if (subdivision) return t(subdivision)
   try {
     return displayNames.of(upper) ?? code
