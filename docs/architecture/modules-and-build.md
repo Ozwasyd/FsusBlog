@@ -100,6 +100,8 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
 | --- | --- |
 | `--clean` | Deletes `build/` before building |
 | `--pcm-only` | Precompiles `std.pcm` and all 40 `fsus.*.pcm` interfaces without linking |
+| `--debug` | Compiles with `-O0 -g -fno-omit-frame-pointer` (plus `-g` for `.S` kernels) and disables ThinLTO for source-level debugging |
+| `--compdb` | Emits gitignored `compile_commands.json` at the repo root covering `std.cppm`, `src/`, `tests/native/`, `tests/bench/`, and freestanding `wasm/` (runs standalone without compiling when no build target flags are passed) |
 | `--no-lto` | Disables `-flto=thin` for faster incremental local iteration |
 | `--native` | Enables host-specific `-mcpu=native` / `-march=native` codegen |
 | `--portable` | Selects the architecture baseline used by release archives |
@@ -122,6 +124,17 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
 - `build/bin/fsusblog-bench-pg` (`tests/bench/pg_explain_bench.cpp`)
 
 Test and benchmark PCMs/objects compile under isolated `build/pcm_test/` and `build/obj_test/` directories so they never invalidate production `build/pcm/` caches. See [Testing and Benchmarks](../development/testing-and-benchmarks.md) for the unified `tools/test.py` runner.
+
+### CLion / `clangd` Setup
+
+Because FsusBlogV3 uses a custom C++23 Named-Module build graph (`import std;`, 40 `fsus.*` modules, and zero CMake files), IDEs require a Compilation Database generated with the same LLVM toolchain that produced `build/pcm/*.pcm`:
+
+```sh
+python3 tools/build.py --debug --targets all --compdb
+python3 tools/setup_clion.py
+```
+
+`tools/setup_clion.py` writes gitignored project-local run/build/debug configurations under `.idea/runConfigurations/` (defaulting to `--debug`; pass `--mode release` for `--no-lto` release runs) covering `prod`, `native-tests`, `pg-tests`, `bench`, and `compile_commands.json` refresh, then prints the detected matching `clangd` / `clang++` paths for CLion's IDE-level Clangd settings. Open `compile_commands.json` directly in CLion (**File -> Open -> `compile_commands.json` -> Open as Project**) and point CLion's Clangd binary to the LLVM `clangd` matching `tools/build.py` (for example `/opt/homebrew/opt/llvm/bin/clangd` on Apple Silicon macOS) so binary `.pcm` artifacts match the analyzer version.
 
 ## 4. Zero-Dependency Core Engine Highlights
 
