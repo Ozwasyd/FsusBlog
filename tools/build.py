@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import os
 import pathlib
 import platform
@@ -141,10 +142,88 @@ def parse_targets(raw_targets: list[str], args: argparse.Namespace) -> set[str]:
     return selected
 
 
+def write_compdb(
+    repo: pathlib.Path,
+    clang: str,
+    std_cppm: str,
+    cxxflags: list[str],
+    warnflags: list[str],
+    pcm_dir: pathlib.Path,
+    test_pcm_dir: pathlib.Path,
+    obj_dir: pathlib.Path,
+    test_obj_dir: pathlib.Path,
+) -> pathlib.Path:
+    """Emit compile_commands.json at the repo root for CLion/clangd across src/, tests/, and wasm/."""
+    entries: list[dict[str, object]] = []
+    repo_str = str(repo)
+    prod_mod_flags = [f'-fprebuilt-module-path={pcm_dir}']
+    test_mod_flags = [f'-fprebuilt-module-path={pcm_dir}', f'-fprebuilt-module-path={test_pcm_dir}']
+
+    def add_entry(src: pathlib.Path, out_obj: pathlib.Path, extra_flags: list[str], compiler: str = clang, base_flags: list[str] | None = None):
+        flags = cxxflags if base_flags is None else base_flags
+        entries.append({
+            'directory': repo_str,
+            'file': str(src),
+            'output': str(out_obj),
+            'arguments': [compiler, *flags, *extra_flags, '-c', str(src), '-o', str(out_obj)],
+        })
+
+    # Standard library module interface
+    entries.append({
+        'directory': repo_str,
+        'file': std_cppm,
+        'output': str(pcm_dir / 'std.pcm'),
+        'arguments': [clang, *cxxflags, '-Wno-reserved-module-identifier', '--precompile', std_cppm, '-o', str(pcm_dir / 'std.pcm')],
+    })
+
+    # 1. Production C++23 named module interfaces and implementation units under src/
+    for f in sorted((repo / 'src').rglob('*.cppm')):
+        rel = f.relative_to(repo / 'src')
+        add_entry(f, obj_dir / ('__'.join(rel.parts) + '.o'), [*warnflags, *prod_mod_flags])
+    for f in sorted((repo / 'src').rglob('*.cpp')):
+        if 'wasm' in f.parts:
+            continue
+        rel = f.relative_to(repo / 'src')
+        add_entry(f, obj_dir / ('__'.join(rel.parts) + '.o'), [*warnflags, *prod_mod_flags])
+
+    # 2. Test-only C++23 modules, native/PG tests, and benchmarks
+    tests_native = repo / 'tests' / 'native'
+    if tests_native.exists():
+        for f in sorted(tests_native.rglob('*.cppm')):
+            rel = f.relative_to(repo)
+            add_entry(f, test_obj_dir / ('__'.join(rel.parts) + '.o'), [*warnflags, *test_mod_flags])
+        for f in sorted(tests_native.rglob('*.cpp')):
+            rel = f.relative_to(repo)
+            add_entry(f, test_obj_dir / ('__'.join(rel.parts) + '.o'), [*warnflags, *test_mod_flags])
+    tests_bench = repo / 'tests' / 'bench'
+    if tests_bench.exists():
+        for f in sorted(tests_bench.glob('*.cpp')):
+            rel = f.relative_to(repo)
+            add_entry(f, test_obj_dir / ('__'.join(rel.parts) + '.o'), [*warnflags, *test_mod_flags])
+
+    # 3. Freestanding wasm32 kernels (reusing canonical flags from tools/build_wasm.py)
+    tools_dir = str(repo / 'tools')
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import build_wasm  # type: ignore[import-not-found]
+
+    wasm_clang = build_wasm.find_wasm_clang() or clang
+    wasm_flags = list(build_wasm.WASM_COMPILE_FLAGS)
+    for wf in build_wasm.wasm_source_files():
+        if wf.exists():
+            add_entry(wf, obj_dir / f'wasm__{wf.stem}.o', [], compiler=wasm_clang, base_flags=wasm_flags)
+
+    out_path = repo / 'compile_commands.json'
+    out_path.write_text(json.dumps(entries, indent=2) + '\n', encoding='utf-8')
+    return out_path
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--pcm-only', action='store_true', help='Only generate sources and precompile .cppm -> .pcm')
     ap.add_argument('--clean', action='store_true', help='Clean build directory before building')
+    ap.add_argument('--debug', action='store_true', help='Build with debug symbols (-O0 -g -fno-omit-frame-pointer) and disable ThinLTO')
+    ap.add_argument('--compdb', action='store_true', help='Write compile_commands.json at repo root covering src/, tests/, and wasm/')
     ap.add_argument('--no-lto', action='store_true', help='Disable ThinLTO for faster debug/incremental link')
     ap.add_argument('--native', action='store_true', default=True, help='Enable -march=native/-mcpu=native tuning (default)')
     ap.add_argument('--portable', action='store_true', help='Disable native tuning and build portable baseline ISA')
@@ -162,6 +241,11 @@ def main() -> int:
     ap.add_argument('-j', '--jobs', type=int, default=max(1, min(8, os.cpu_count() or 4)), help='Parallel compilation jobs')
     args = ap.parse_args()
 
+    if args.debug and (args.pgo_gen or args.pgo_use):
+        raise SystemExit('--debug cannot be combined with --pgo-gen or --pgo-use')
+
+    explicit_build = bool(args.targets or args.selftest or args.run_selftest or args.pg_bench or args.pcm_only or args.clean)
+    compdb_only = args.compdb and not explicit_build
     selected_targets = parse_targets(args.targets, args)
 
     repo = pathlib.Path(__file__).resolve().parent.parent
@@ -172,19 +256,21 @@ def main() -> int:
     test_obj_dir = build_dir / 'obj_test'
     bin_dir = build_dir / 'bin'
 
-    if args.clean and build_dir.exists():
-        shutil.rmtree(build_dir)
-    for d in (pcm_dir, obj_dir, test_pcm_dir, test_obj_dir, bin_dir):
-        d.mkdir(parents=True, exist_ok=True)
+    if not compdb_only:
+        if args.clean and build_dir.exists():
+            shutil.rmtree(build_dir)
+        for d in (pcm_dir, obj_dir, test_pcm_dir, test_obj_dir, bin_dir):
+            d.mkdir(parents=True, exist_ok=True)
 
-    if not (repo / 'src' / 'wire' / 'wire_generated.cppm').exists():
-        run_cmd([sys.executable, str(repo / 'tools' / 'generate_wire.py')], 'generate_wire')
-    if not (repo / 'src' / 'base' / 'resources.cppm').exists():
-        run_cmd([sys.executable, str(repo / 'tools' / 'embed_resources.py')], 'embed_resources')
+        if not (repo / 'src' / 'wire' / 'wire_generated.cppm').exists():
+            run_cmd([sys.executable, str(repo / 'tools' / 'generate_wire.py')], 'generate_wire')
+        if not (repo / 'src' / 'base' / 'resources.cppm').exists():
+            run_cmd([sys.executable, str(repo / 'tools' / 'embed_resources.py')], 'embed_resources')
 
     clang, std_cppm, libcxx_dir = find_clang_and_std()
-    cxxflags = ['-std=c++23', '-O3', '-fomit-frame-pointer']
-    pcm_obj_flags = ['-std=c++23', '-O3', '-fomit-frame-pointer']
+    opt_flags = ['-O0', '-g', '-fno-omit-frame-pointer'] if args.debug else ['-O3', '-fomit-frame-pointer']
+    cxxflags = ['-std=c++23', *opt_flags]
+    pcm_obj_flags = ['-std=c++23', *opt_flags]
     link_opt_flags = []
     if sys.platform.startswith('linux'):
         cxxflags.extend(['-stdlib=libc++', '-pthread', '-fPIC'])
@@ -224,12 +310,14 @@ def main() -> int:
     cxxflags.extend(arch_flags)
     pcm_obj_flags.extend(arch_flags)
     asmflags = [*arch_flags]
+    if args.debug:
+        asmflags.append('-g')
     if sys.platform.startswith('linux'):
         asmflags.append('-fPIC')
         link_opt_flags.append('-ldl')
 
     # ThinLTO + optional PGO for cross-module inlining across C++23 named modules
-    if not args.no_lto and not args.pcm_only:
+    if not args.no_lto and not args.pcm_only and not args.debug:
         cxxflags.append('-flto=thin')
         pcm_obj_flags.append('-flto=thin')
         link_opt_flags.append('-flto=thin')
@@ -248,7 +336,20 @@ def main() -> int:
         pcm_obj_flags.append(f'-fprofile-instr-use={args.pgo_use}')
         link_opt_flags.append(f'-fprofile-instr-use={args.pgo_use}')
 
-    # Detect flag changes so switching between LTO/no-LTO/PGO rebuilds cleanly without stale PCM/obj ABI mismatch
+    warnflags = ['-Wall', '-Wextra', '-Wpedantic', '-Wno-unused-parameter']
+
+    if compdb_only:
+        out_compdb = write_compdb(repo, clang, std_cppm, cxxflags, warnflags, pcm_dir, test_pcm_dir, obj_dir, test_obj_dir)
+        print(f'Wrote {out_compdb.relative_to(repo)}')
+        flags_stamp = build_dir / 'flags.stamp'
+        expected_sig = compiler_signature(clang, cxxflags, std_cppm, libcxx_dir)
+        if not (pcm_dir / 'std.pcm').exists():
+            print('Note: build/pcm/std.pcm not found; run with --targets all --compdb (or --debug --targets all --compdb) to precompile PCMs.')
+        elif flags_stamp.exists() and flags_stamp.read_text(encoding='utf-8') != expected_sig:
+            print('Note: existing build/pcm/ was compiled with different flags than compile_commands.json.')
+        return 0
+
+    # Detect flag changes so switching between LTO/no-LTO/debug/PGO rebuilds cleanly without stale PCM/obj ABI mismatch
     flags_stamp = build_dir / 'flags.stamp'
     flags_sig = compiler_signature(clang, cxxflags, std_cppm, libcxx_dir)
     if flags_stamp.exists() and flags_stamp.read_text(encoding='utf-8') != flags_sig:
@@ -256,8 +357,6 @@ def main() -> int:
             shutil.rmtree(d, ignore_errors=True)
             d.mkdir(parents=True, exist_ok=True)
     flags_stamp.write_text(flags_sig, encoding='utf-8')
-
-    warnflags = ['-Wall', '-Wextra', '-Wpedantic', '-Wno-unused-parameter']
 
     std_pcm = pcm_dir / 'std.pcm'
     std_obj = obj_dir / 'std.pcm.o'
@@ -294,6 +393,9 @@ def main() -> int:
             pcm_objs.append(obj_file)
 
     if args.pcm_only:
+        if args.compdb:
+            out_compdb = write_compdb(repo, clang, std_cppm, cxxflags, warnflags, pcm_dir, test_pcm_dir, obj_dir, test_obj_dir)
+            print(f'Wrote {out_compdb.relative_to(repo)}')
         print(f'Successfully precompiled {len(ordered)} C++23 modules into {pcm_dir}')
         return 0
 
@@ -494,6 +596,10 @@ def main() -> int:
             futs = [pool.submit(run_cmd, cmd, desc) for cmd, desc in link_jobs]
             for fut in futs:
                 fut.result()
+
+    if args.compdb:
+        out_compdb = write_compdb(repo, clang, std_cppm, cxxflags, warnflags, pcm_dir, test_pcm_dir, obj_dir, test_obj_dir)
+        print(f'Wrote {out_compdb.relative_to(repo)}')
 
     if args.run_selftest:
         res = subprocess.run([str(bin_dir / 'fsusblog-test-native')])

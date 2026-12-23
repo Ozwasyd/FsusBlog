@@ -81,8 +81,27 @@ def _sha384_files(paths: tuple[pathlib.Path, ...]) -> str:
     return h.hexdigest()
 
 
-def _compile_wasm_unit(src_file: pathlib.Path, initial_memory: int, stack_size: int = 131072) -> bytes:
-    clang = _find_tool(
+WASM_COMPILE_FLAGS: tuple[str, ...] = (
+    "--target=wasm32",
+    "-std=c++23",
+    "-O3",
+    "-flto",
+    "-mbulk-memory",
+    "-msimd128",
+    "-msign-ext",
+    "-mnontrapping-fptoint",
+    "-mmutable-globals",
+    "-nostdlib",
+    "-fno-exceptions",
+    "-fno-rtti",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+)
+
+
+def find_wasm_clang() -> str | None:
+    return _find_tool(
         "CLANGXX",
         [
             "/opt/homebrew/opt/llvm/bin/clang++",
@@ -94,10 +113,19 @@ def _compile_wasm_unit(src_file: pathlib.Path, initial_memory: int, stack_size: 
             "clang++",
         ],
     )
+
+
+def wasm_source_files() -> tuple[pathlib.Path, ...]:
+    return (SRC_FILE, BACKDROP_SRC_FILES[0])
+
+
+def _compile_wasm_unit(src_file: pathlib.Path, initial_memory: int, stack_size: int = 131072) -> bytes:
+    clang = find_wasm_clang()
     wasm_ld = _find_tool(
         "WASM_LD",
         [
             "/opt/homebrew/opt/llvm/bin/wasm-ld",
+            "/usr/local/opt/llvm/bin/wasm-ld",
             "/opt/homebrew/bin/wasm-ld",
             "/usr/local/opt/llvm/bin/wasm-ld",
             "wasm-ld-22",
@@ -117,21 +145,7 @@ def _compile_wasm_unit(src_file: pathlib.Path, initial_memory: int, stack_size: 
         out_wasm = pathlib.Path(td) / f"{src_file.stem}.wasm"
         cmd = [
             clang,
-            "--target=wasm32",
-            "-std=c++23",
-            "-O3",
-            "-flto",
-            "-mbulk-memory",
-            "-msimd128",
-            "-msign-ext",
-            "-mnontrapping-fptoint",
-            "-mmutable-globals",
-            "-nostdlib",
-            "-fno-exceptions",
-            "-fno-rtti",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
+            *WASM_COMPILE_FLAGS,
             f"-fuse-ld={wasm_ld}",
             "-Wl,--no-entry",
             "-Wl,--export-dynamic",

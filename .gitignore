@@ -1,5 +1,6 @@
 # Build outputs & precompiled C++23 module artifacts
 /build/
+/compile_commands.json
 
 # macOS & editor files
 .DS_Store
