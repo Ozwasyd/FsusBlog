@@ -25,10 +25,12 @@ void test_reactor_locality_probes() {
     check(!sys::socket_incoming_cpu_available(), "Non-Linux platforms report SO_INCOMING_CPU unavailable");
     check(!sys::socket_busy_poll_available(), "Non-Linux platforms report SO_BUSY_POLL unavailable");
     check(!sys::ktls_tx_available(), "Non-Linux platforms report kTLS TLS_TX unavailable");
+    check(!sys::socket_zerocopy_available(), "Non-Linux platforms report MSG_ZEROCOPY unavailable");
 #endif
     (void)sys::socket_incoming_cpu_available();
     (void)sys::socket_busy_poll_available();
     (void)sys::ktls_tx_available();
+    (void)sys::socket_zerocopy_available();
     sys::pin_current_thread_cpu(-1);
     sys::set_socket_incoming_cpu(-1, 0);
     sys::set_socket_busy_poll(-1, 50);
@@ -36,6 +38,14 @@ void test_reactor_locality_probes() {
     check(sys::send_ktls_control_nonblocking(-1, 21, {}, blocked) == 0, "Empty kTLS control send is a no-op");
     std::uint64_t seq = 0;
     check(!sys::ktls_tx_next_seq(-1, seq), "Invalid descriptors have no kTLS TX sequence");
+    check(!sys::enable_socket_zerocopy(-1), "Invalid descriptors cannot enable SO_ZEROCOPY");
+    bool used_zerocopy = true;
+    check(sys::send_zerocopy_nonblocking(-1, {}, blocked, used_zerocopy) == 0 && !used_zerocopy,
+          "Empty zerocopy send is a no-op");
+    check(sys::drain_zerocopy_completions(-1, nullptr, nullptr) == sys::ZeroCopyDrain::Empty,
+          "Invalid descriptors have an empty zerocopy error queue");
+    sys::shutdown_fd(-1);
+    check(sys::socket_so_error(-1) != 0, "Invalid descriptors report a socket error");
 }
 
 void test_event_poller_wake() {

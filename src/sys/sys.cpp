@@ -44,6 +44,9 @@ module;
 #if __has_include(<linux/tls.h>)
 #include <linux/tls.h>
 #endif
+#if __has_include(<linux/errqueue.h>)
+#include <linux/errqueue.h>
+#endif
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
@@ -570,6 +573,110 @@ bool ktls_tx_next_seq(int fd, std::uint64_t& seq) noexcept {
 #else
     (void)fd;
     return false;
+#endif
+}
+
+bool socket_zerocopy_available() noexcept {
+#if defined(__linux__) && defined(SO_ZEROCOPY)
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    const int one = 1;
+    const bool ok = ::setsockopt(fd, SOL_SOCKET, SO_ZEROCOPY, &one, sizeof(one)) == 0;
+    ::close(fd);
+    return ok;
+#else
+    return false;
+#endif
+}
+
+bool enable_socket_zerocopy(int fd) noexcept {
+#if defined(__linux__) && defined(SO_ZEROCOPY)
+    if (fd < 0) return false;
+    const int one = 1;
+    return ::setsockopt(fd, SOL_SOCKET, SO_ZEROCOPY, &one, sizeof(one)) == 0;
+#else
+    (void)fd;
+    return false;
+#endif
+}
+
+std::ptrdiff_t send_zerocopy_nonblocking(
+    int fd, std::span<const std::uint8_t> buf, bool& would_block, bool& used_zerocopy) noexcept {
+    would_block = false;
+    used_zerocopy = false;
+    if (buf.empty()) return 0;
+#if defined(__linux__) && defined(MSG_ZEROCOPY)
+    int flags = MSG_ZEROCOPY;
+#if defined(MSG_NOSIGNAL)
+    flags |= MSG_NOSIGNAL;
+#endif
+#if defined(MSG_DONTWAIT)
+    flags |= MSG_DONTWAIT;
+#endif
+    while (true) {
+        const ssize_t n = ::send(fd, buf.data(), buf.size(), flags);
+        if (n >= 0) {
+            used_zerocopy = n > 0;
+            return static_cast<std::ptrdiff_t>(n);
+        }
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            would_block = true;
+            return 0;
+        }
+        if (errno == ENOBUFS || errno == EOPNOTSUPP || errno == EINVAL || errno == ENOMEM) {
+            return send_nonblocking(fd, buf, would_block);
+        }
+        return -1;
+    }
+#else
+    return send_nonblocking(fd, buf, would_block);
+#endif
+}
+
+ZeroCopyDrain drain_zerocopy_completions(
+    int fd, void (*notify)(void* ctx, std::uint32_t start, std::uint32_t end) noexcept, void* ctx) noexcept {
+#if defined(__linux__) && defined(MSG_ERRQUEUE) && defined(SO_EE_ORIGIN_ZEROCOPY)
+    if (fd < 0) return ZeroCopyDrain::Empty;
+    bool progress = false;
+    while (true) {
+        alignas(struct cmsghdr) char control[256];
+        iovec iov{};
+        msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        const ssize_t n = ::recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return progress ? ZeroCopyDrain::Progress : ZeroCopyDrain::Empty;
+            }
+            return ZeroCopyDrain::Fatal;
+        }
+        bool saw_zerocopy = false;
+        for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+            if ((cmsg->cmsg_level != SOL_IP || cmsg->cmsg_type != IP_RECVERR) &&
+                (cmsg->cmsg_level != SOL_IPV6 || cmsg->cmsg_type != IPV6_RECVERR)) {
+                continue;
+            }
+            const auto* err = reinterpret_cast<const sock_extended_err*>(CMSG_DATA(cmsg));
+            if (err->ee_origin == SO_EE_ORIGIN_ZEROCOPY) {
+                saw_zerocopy = true;
+                progress = true;
+                if (notify) notify(ctx, err->ee_info, err->ee_data);
+            } else {
+                return ZeroCopyDrain::Fatal;
+            }
+        }
+        if (!saw_zerocopy) return ZeroCopyDrain::Fatal;
+    }
+#else
+    (void)fd;
+    (void)notify;
+    (void)ctx;
+    return ZeroCopyDrain::Empty;
 #endif
 }
 
@@ -2414,6 +2521,20 @@ std::ptrdiff_t pread_fd(int file_fd, std::span<std::uint8_t> dst, std::uint64_t 
 
 void close_fd(int fd) noexcept {
     if (fd >= 0) ::close(fd);
+}
+
+void shutdown_fd(int fd) noexcept {
+    if (fd >= 0) (void)::shutdown(fd, SHUT_RDWR);
+}
+
+int socket_so_error(int fd) noexcept {
+    if (fd < 0) return EBADF;
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0) {
+        return errno != 0 ? errno : EIO;
+    }
+    return err;
 }
 
 namespace {

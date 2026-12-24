@@ -12,6 +12,7 @@ All notable changes to FsusBlogV3 are documented in this file.
 
 - **CI runners**: Required pull-request and `main` checks now use Linux ARM64 (`ubuntu-24.04-arm`) in place of macOS ARM64. Nightly full regression and the release-candidate workflow follow the same Linux x86_64 / Linux ARM64 matrix.
 - **Linux kTLS TLS_TX**: After the userspace PQ-TLS 1.3 handshake, `FSUSBLOG_KTLS_TX=auto` attaches kernel `TLS_TX` when `TCP_ULP` `tls` is available so HTTPS and HTTP/2 writes, including HTTP/1.1 `sendfile`, encrypt in the kernel. Receive, macOS, and kernels without kTLS stay on the userspace record path.
+- **Reactor micro-spin and MSG_ZEROCOPY**: A reactor with in-flight handshakes, worker replies, or file reads briefly rechecks completion queues before sleeping; idle reactors still sleep immediately. Linux `FSUSBLOG_MSG_ZEROCOPY=auto` sends HTTP/1.1 memory bodies of at least 64 KiB with `MSG_ZEROCOPY` on cleartext and `TLS_TX` sockets and holds the response until error-queue completion.
 
 ## [3.0.1]
 
