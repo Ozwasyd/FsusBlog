@@ -1957,6 +1957,447 @@ void run_cold_lookup_benchmarks() {
                              kIters, shared_ns, borrow_ns, borrow_hits);
 }
 
+void run_search_get_benchmarks() {
+    contracts::PublicSearchEngine engine;
+    std::array<std::string, 256> keys;
+    for (int i = 0; i < 256; ++i) {
+        keys[static_cast<std::size_t>(i)] = "v2|0|0|10|k" + std::to_string(i);
+        (void)engine.get_or_compute_cached_frame(keys[static_cast<std::size_t>(i)], [i] {
+            return std::vector<std::uint8_t>(64, static_cast<std::uint8_t>(i));
+        });
+    }
+    constexpr int kIters = 2'000'000;
+    std::size_t shared_sink = 0;
+    const auto shared_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        auto hit = engine.try_get_cached_frame_nonblocking(keys[static_cast<std::size_t>(i) & 255u]);
+        if (!hit) throw std::runtime_error("search cache shared get missed a resident frame");
+        shared_sink += hit->raw.size();
+    }
+    const auto shared_ns = static_cast<double>(monotonic_ns() - shared_start) / kIters;
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        auto hit = engine.try_borrow_cached_frame_nonblocking(keys[static_cast<std::size_t>(i) & 255u]);
+        if (!hit) throw std::runtime_error("search cache borrow missed a resident frame");
+        borrow_sink += hit.get()->raw.size();
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kIters;
+    if (shared_sink == 0 || borrow_sink == 0) throw std::runtime_error("search cache get produced no bytes");
+    std::size_t shared_resp_sink = 0;
+    const auto shared_resp_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        auto hit = engine.try_get_cached_frame_nonblocking(keys[static_cast<std::size_t>(i) & 255u]);
+        if (!hit) throw std::runtime_error("search cache shared response missed a resident frame");
+        auto resp = http::Response::aeds_shared_gz(hit, hit->raw, {});
+        shared_resp_sink += resp.shared_body.size();
+    }
+    const auto shared_resp_ns = static_cast<double>(monotonic_ns() - shared_resp_start) / kIters;
+    std::size_t borrow_resp_sink = 0;
+    const auto borrow_resp_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        auto hit = engine.try_borrow_cached_frame_nonblocking(keys[static_cast<std::size_t>(i) & 255u]);
+        if (!hit) throw std::runtime_error("search cache borrow response missed a resident frame");
+        const auto* cached = hit.get();
+        auto resp = http::Response::aeds_shared_gz_pinned(hit.detach_pin(), cached->raw, {});
+        borrow_resp_sink += resp.shared_body.size();
+    }
+    const auto borrow_resp_ns = static_cast<double>(monotonic_ns() - borrow_resp_start) / kIters;
+    if (shared_resp_sink == 0 || borrow_resp_sink == 0) {
+        throw std::runtime_error("search cache response produced no bytes");
+    }
+    std::cout << std::format(
+        "SearchGet entries=256 n={} shared={:.1f} ns borrow={:.1f} ns shared_resp={:.1f} ns borrow_resp={:.1f} ns\n",
+        kIters, shared_ns, borrow_ns, shared_resp_ns, borrow_resp_ns);
+}
+
+void run_index_page_benchmarks() {
+    constexpr std::size_t kPageSize = wire::limits::SearchIndexPageSize;
+    std::vector<contracts::PublishedArticleRecord> articles(kPageSize);
+    for (std::size_t i = 0; i < articles.size(); ++i) {
+        auto& article = articles[i];
+        article.id = static_cast<std::int32_t>(i + 1);
+        article.views = static_cast<std::int32_t>(1000 - i);
+        article.created_at_ms = static_cast<std::int64_t>(1'700'000'000'000LL + static_cast<std::int64_t>(i));
+        article.category_id = 1;
+        article.category_name = "Systems";
+        article.revision = static_cast<std::int64_t>(i + 1);
+        article.revision_no = 1;
+        article.published_generation = 1;
+        article.publication_no = 1;
+        article.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{
+                std::format("Index article {}", i + 1),
+                {},
+                std::format("Summary for index article {} covering snapshot reuse and FAS4 encode.", i + 1)});
+        article.tags = {contracts::ArticleTag{1, "perf"}, contracts::ArticleTag{2, "search"}};
+    }
+    contracts::PublicSearchEngine engine;
+    engine.build_incremental(1, articles, nullptr, false, false, 1, 1);
+    std::vector<contracts::SearchHit> hits(kPageSize);
+    for (std::size_t i = 0; i < kPageSize; ++i) hits[i].article_id = articles[i].id;
+    const auto encoded = engine.encode_legacy_fas4_frame(1, hits, articles);
+    if (encoded.empty()) throw std::runtime_error("index page encode produced no bytes");
+    constexpr int kIters = 20'000;
+    std::size_t encode_sink = 0;
+    const auto encode_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        std::vector<contracts::SearchHit> page_hits(kPageSize);
+        for (std::size_t j = 0; j < kPageSize; ++j) page_hits[j].article_id = articles[j].id;
+        encode_sink += engine.encode_legacy_fas4_frame(1, page_hits, articles).size();
+    }
+    const auto encode_ns = static_cast<double>(monotonic_ns() - encode_start) / kIters;
+    struct IndexSnap {
+        std::vector<std::vector<std::uint8_t>> pages;
+    };
+    auto snap = std::make_shared<IndexSnap>();
+    snap->pages.push_back(encoded);
+    WaitFreeStripedRcu<IndexSnap> rcu;
+    rcu.store(std::move(snap));
+    constexpr int kBorrowIters = 2'000'000;
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kBorrowIters; ++i) {
+        auto guard = rcu.read_guard();
+        if (!guard || guard->pages.empty() || guard->pages.front().empty()) {
+            throw std::runtime_error("index page borrow missed the resident frame");
+        }
+        const auto& page = guard->pages.front();
+        auto resp = http::Response::aeds_shared_pinned(guard.detach_pin(), page);
+        borrow_sink += resp.shared_body.size();
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kBorrowIters;
+    if (encode_sink == 0 || borrow_sink == 0) throw std::runtime_error("index page benchmark produced no output");
+    std::cout << std::format("IndexPage encode_n={} encode={:.1f} ns borrow_n={} borrow={:.1f} ns bytes={}\n",
+                             kIters, encode_ns, kBorrowIters, borrow_ns, encoded.size());
+}
+
+void run_fas4_search_benchmarks() {
+    constexpr std::size_t kArticles = 200;
+    constexpr std::size_t kPageSize = 10;
+    constexpr std::string_view kQuery = "engine";
+    std::vector<contracts::PublishedArticleRecord> articles(kArticles);
+    for (std::size_t i = 0; i < articles.size(); ++i) {
+        auto& article = articles[i];
+        article.id = static_cast<std::int32_t>(i + 1);
+        article.views = static_cast<std::int32_t>(1000 - i);
+        article.created_at_ms = static_cast<std::int64_t>(1'700'000'000'000LL + static_cast<std::int64_t>(i));
+        article.category_id = 1;
+        article.category_name = "Systems";
+        article.revision = static_cast<std::int64_t>(i + 1);
+        article.revision_no = 1;
+        article.published_generation = 1;
+        article.publication_no = 1;
+        article.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{
+                std::format("Engine architecture article {}", i + 1),
+                std::format("Native search body {} for the FAS4 request path.", i + 1),
+                std::format("Summary for engine article {} covering BM25 and FAS4 encode.", i + 1)});
+        article.tags = {contracts::ArticleTag{1, "perf"}, contracts::ArticleTag{2, "search"}};
+    }
+    contracts::PublicSearchEngine engine;
+    engine.build_incremental(1, articles, nullptr, false, false, 1, 1);
+    const auto warm = engine.search_page(kQuery, std::nullopt, std::nullopt, false, 0, kPageSize);
+    const auto encoded = engine.encode_legacy_fas4_frame(1, warm.page_hits, articles);
+    if (warm.page_hits.empty() || encoded.empty() || warm.total_matches <= 0) {
+        throw std::runtime_error("FAS4 search fixture produced no hits");
+    }
+    constexpr int kIters = 20'000;
+    std::size_t compute_sink = 0;
+    const auto compute_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        auto page = engine.search_page(kQuery, std::nullopt, std::nullopt, false, 0, kPageSize);
+        compute_sink += engine.encode_legacy_fas4_frame(1, page.page_hits, articles).size();
+        compute_sink += static_cast<std::size_t>(page.total_matches);
+    }
+    const auto compute_ns = static_cast<double>(monotonic_ns() - compute_start) / kIters;
+    constexpr std::string_view kCacheKey = "fas4|0|0|10|engine";
+    const auto cached = engine.get_or_compute_cached_frame(kCacheKey, [&] {
+        auto page = engine.search_page(kQuery, std::nullopt, std::nullopt, false, 0, kPageSize);
+        return std::pair{
+            engine.encode_legacy_fas4_frame(1, page.page_hits, articles),
+            static_cast<std::uint32_t>(page.total_matches)};
+    });
+    if (!cached || cached->raw.size() != encoded.size() ||
+        cached->search_total != static_cast<std::uint32_t>(warm.total_matches)) {
+        throw std::runtime_error("FAS4 search cache stored the wrong frame");
+    }
+    constexpr int kBorrowIters = 2'000'000;
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kBorrowIters; ++i) {
+        auto hit = engine.try_borrow_cached_frame_nonblocking(kCacheKey);
+        if (!hit) throw std::runtime_error("FAS4 search cache borrow missed a resident frame");
+        const auto* frame = hit.get();
+        auto resp = http::Response::aeds_shared_gz_pinned(hit.detach_pin(), frame->raw, {});
+        borrow_sink += resp.shared_body.size() + frame->search_total;
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kBorrowIters;
+    if (compute_sink == 0 || borrow_sink == 0) throw std::runtime_error("FAS4 search benchmark produced no output");
+    std::cout << std::format(
+        "Fas4Search compute_n={} compute={:.1f} ns borrow_n={} borrow={:.1f} ns bytes={} hits={}\n",
+        kIters, compute_ns, kBorrowIters, borrow_ns, encoded.size(), warm.page_hits.size());
+}
+
+void run_list_page_benchmarks() {
+    constexpr std::size_t kArticles = 200;
+    constexpr std::size_t kPageSize = 10;
+    std::vector<contracts::PublishedArticleRecord> articles(kArticles);
+    for (std::size_t i = 0; i < articles.size(); ++i) {
+        auto& article = articles[i];
+        article.id = static_cast<std::int32_t>(i + 1);
+        article.views = static_cast<std::int32_t>(1000 - i);
+        article.created_at_ms = static_cast<std::int64_t>(1'700'000'000'000LL + static_cast<std::int64_t>(i));
+        article.published_at_ms = article.created_at_ms;
+        article.category_id = 1;
+        article.category_name = "Systems";
+        article.revision = static_cast<std::int64_t>(i + 1);
+        article.revision_no = 1;
+        article.published_generation = 1;
+        article.publication_no = 1;
+        article.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{
+                std::format("List article {}", i + 1),
+                {},
+                std::format("Summary for list article {} covering later-page encode.", i + 1)});
+        article.tags = {contracts::ArticleTag{1, "perf"}, contracts::ArticleTag{2, "list"}};
+    }
+    std::array<std::uint8_t, 48> cursor_key{};
+    cursor_key.fill(0x5a);
+    const auto encode_page = [&]() {
+        std::array<const contracts::PublishedArticleRecord*, kPageSize> ptrs{};
+        for (std::size_t i = 0; i < kPageSize; ++i) ptrs[i] = &articles[kPageSize + i];
+        const auto next_cursor = crypto::SignedCursor<16, std::uint32_t, std::int32_t, std::int64_t, std::int32_t>::encode_scoped(
+            cursor_key, "home|latest||0|0", wire::layouts::ArticleListCursorMagic,
+            static_cast<std::int32_t>(wire::layouts::ArticleListCursorVersion), 1, 20);
+        return contracts::encode_article_list_frame_ptrs(
+            1, static_cast<std::int32_t>(kArticles), ptrs, next_cursor);
+    };
+    const auto encoded = encode_page();
+    if (encoded.empty()) throw std::runtime_error("list page encode produced no bytes");
+    constexpr int kIters = 50'000;
+    std::size_t encode_sink = 0;
+    const auto encode_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) encode_sink += encode_page().size();
+    const auto encode_ns = static_cast<double>(monotonic_ns() - encode_start) / kIters;
+    struct ListSnap {
+        std::vector<std::uint8_t> page;
+    };
+    auto snap = std::make_shared<ListSnap>();
+    snap->page = encoded;
+    WaitFreeStripedRcu<ListSnap> rcu;
+    rcu.store(std::move(snap));
+    constexpr int kBorrowIters = 2'000'000;
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kBorrowIters; ++i) {
+        auto guard = rcu.read_guard();
+        if (!guard || guard->page.empty()) throw std::runtime_error("list page borrow missed the resident frame");
+        auto resp = http::Response::aeds_shared_pinned(guard.detach_pin(), guard->page);
+        borrow_sink += resp.shared_body.size();
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kBorrowIters;
+    if (encode_sink == 0 || borrow_sink == 0) throw std::runtime_error("list page benchmark produced no output");
+    std::cout << std::format("ListPage encode_n={} encode={:.1f} ns borrow_n={} borrow={:.1f} ns bytes={}\n",
+                             kIters, encode_ns, kBorrowIters, borrow_ns, encoded.size());
+}
+
+void run_list_page_20_benchmarks() {
+    constexpr std::size_t kArticles = 200;
+    constexpr std::size_t kPageSize = 20;
+    std::vector<contracts::PublishedArticleRecord> articles(kArticles);
+    for (std::size_t i = 0; i < articles.size(); ++i) {
+        auto& article = articles[i];
+        article.id = static_cast<std::int32_t>(i + 1);
+        article.views = static_cast<std::int32_t>(1000 - i);
+        article.created_at_ms = static_cast<std::int64_t>(1'700'000'000'000LL + static_cast<std::int64_t>(i));
+        article.published_at_ms = article.created_at_ms;
+        article.category_id = 1;
+        article.category_name = "Systems";
+        article.revision = static_cast<std::int64_t>(i + 1);
+        article.revision_no = 1;
+        article.published_generation = 1;
+        article.publication_no = 1;
+        article.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{
+                std::format("List article {}", i + 1),
+                {},
+                std::format("Summary for list article {} covering later-page encode.", i + 1)});
+        article.tags = {contracts::ArticleTag{1, "perf"}, contracts::ArticleTag{2, "list"}};
+    }
+    std::array<std::uint8_t, 48> cursor_key{};
+    cursor_key.fill(0x5a);
+    const auto encode_page = [&]() {
+        std::array<const contracts::PublishedArticleRecord*, kPageSize> ptrs{};
+        for (std::size_t i = 0; i < kPageSize; ++i) ptrs[i] = &articles[kPageSize + i];
+        const auto next_cursor = crypto::SignedCursor<16, std::uint32_t, std::int32_t, std::int64_t, std::int32_t>::encode_scoped(
+            cursor_key, "home|latest||0|0", wire::layouts::ArticleListCursorMagic,
+            static_cast<std::int32_t>(wire::layouts::ArticleListCursorVersion), 1, 40);
+        return contracts::encode_article_list_frame_ptrs(
+            1, static_cast<std::int32_t>(kArticles), ptrs, next_cursor);
+    };
+    const auto encoded = encode_page();
+    if (encoded.empty()) throw std::runtime_error("size-20 list page encode produced no bytes");
+    constexpr int kIters = 50'000;
+    std::size_t encode_sink = 0;
+    const auto encode_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) encode_sink += encode_page().size();
+    const auto encode_ns = static_cast<double>(monotonic_ns() - encode_start) / kIters;
+    struct ListSnap {
+        std::vector<std::uint8_t> page;
+    };
+    auto snap = std::make_shared<ListSnap>();
+    snap->page = encoded;
+    WaitFreeStripedRcu<ListSnap> rcu;
+    rcu.store(std::move(snap));
+    constexpr int kBorrowIters = 2'000'000;
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kBorrowIters; ++i) {
+        auto guard = rcu.read_guard();
+        if (!guard || guard->page.empty()) throw std::runtime_error("size-20 list page borrow missed the resident frame");
+        auto resp = http::Response::aeds_shared_pinned(guard.detach_pin(), guard->page);
+        borrow_sink += resp.shared_body.size();
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kBorrowIters;
+    if (encode_sink == 0 || borrow_sink == 0) throw std::runtime_error("size-20 list page benchmark produced no output");
+    std::cout << std::format("ListPage20 encode_n={} encode={:.1f} ns borrow_n={} borrow={:.1f} ns bytes={}\n",
+                             kIters, encode_ns, kBorrowIters, borrow_ns, encoded.size());
+}
+
+void run_taxonomy_page_benchmarks() {
+    constexpr std::size_t kArticles = 40;
+    constexpr std::size_t kPageSize = 10;
+    std::vector<contracts::PublishedArticleRecord> articles(kArticles);
+    for (std::size_t i = 0; i < articles.size(); ++i) {
+        auto& article = articles[i];
+        article.id = static_cast<std::int32_t>(i + 1);
+        article.views = static_cast<std::int32_t>(1000 - i);
+        article.created_at_ms = static_cast<std::int64_t>(1'700'000'000'000LL + static_cast<std::int64_t>(i));
+        article.published_at_ms = article.created_at_ms;
+        article.category_id = 1;
+        article.category_name = "Systems";
+        article.revision = static_cast<std::int64_t>(i + 1);
+        article.revision_no = 1;
+        article.published_generation = 1;
+        article.publication_no = 1;
+        article.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{
+                std::format("Taxonomy article {}", i + 1),
+                {},
+                std::format("Summary for taxonomy article {} covering category list encode.", i + 1)});
+        article.tags = {contracts::ArticleTag{1, "perf"}, contracts::ArticleTag{2, "list"}};
+    }
+    std::array<std::uint8_t, 48> cursor_key{};
+    cursor_key.fill(0x5a);
+    const auto encode_page = [&]() {
+        std::array<const contracts::PublishedArticleRecord*, kPageSize> ptrs{};
+        for (std::size_t i = 0; i < kPageSize; ++i) ptrs[i] = &articles[i];
+        const auto next_cursor = crypto::SignedCursor<16, std::uint32_t, std::int32_t, std::int64_t, std::int32_t>::encode_scoped(
+            cursor_key, "category|latest||1|0", wire::layouts::ArticleListCursorMagic,
+            static_cast<std::int32_t>(wire::layouts::ArticleListCursorVersion), 1, 10);
+        return contracts::encode_article_list_frame_ptrs(
+            1, static_cast<std::int32_t>(kArticles), ptrs, next_cursor);
+    };
+    const auto encoded = encode_page();
+    if (encoded.empty()) throw std::runtime_error("taxonomy page encode produced no bytes");
+    constexpr int kIters = 50'000;
+    std::size_t encode_sink = 0;
+    const auto encode_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) encode_sink += encode_page().size();
+    const auto encode_ns = static_cast<double>(monotonic_ns() - encode_start) / kIters;
+    struct TaxonomySnap {
+        std::vector<std::uint8_t> page;
+    };
+    auto snap = std::make_shared<TaxonomySnap>();
+    snap->page = encoded;
+    WaitFreeStripedRcu<TaxonomySnap> rcu;
+    rcu.store(std::move(snap));
+    constexpr int kBorrowIters = 2'000'000;
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kBorrowIters; ++i) {
+        auto guard = rcu.read_guard();
+        if (!guard || guard->page.empty()) throw std::runtime_error("taxonomy page borrow missed the resident frame");
+        auto resp = http::Response::aeds_shared_pinned(guard.detach_pin(), guard->page);
+        borrow_sink += resp.shared_body.size();
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kBorrowIters;
+    if (encode_sink == 0 || borrow_sink == 0) throw std::runtime_error("taxonomy page benchmark produced no output");
+    std::cout << std::format("TaxonomyPage encode_n={} encode={:.1f} ns borrow_n={} borrow={:.1f} ns bytes={}\n",
+                             kIters, encode_ns, kBorrowIters, borrow_ns, encoded.size());
+}
+
+void run_stats_get_benchmarks() {
+    struct StatsSnap {
+        std::shared_ptr<const std::vector<std::uint8_t>> frame;
+    };
+    auto snap = std::make_shared<StatsSnap>();
+    snap->frame = std::make_shared<const std::vector<std::uint8_t>>(128, std::uint8_t{7});
+    WaitFreeStripedRcu<StatsSnap> rcu;
+    rcu.store(std::move(snap));
+    constexpr int kIters = 2'000'000;
+    std::size_t shared_sink = 0;
+    const auto shared_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        auto guard = rcu.read_guard();
+        if (!guard || !guard->frame) throw std::runtime_error("stats shared get missed the resident frame");
+        auto resp = http::Response::aeds_shared(guard->frame, *guard->frame);
+        shared_sink += resp.shared_body.size();
+    }
+    const auto shared_ns = static_cast<double>(monotonic_ns() - shared_start) / kIters;
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        auto guard = rcu.read_guard();
+        if (!guard || !guard->frame) throw std::runtime_error("stats borrow missed the resident frame");
+        const auto& frame = *guard->frame;
+        auto resp = http::Response::aeds_shared_pinned(guard.detach_pin(), frame);
+        borrow_sink += resp.shared_body.size();
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kIters;
+    if (shared_sink == 0 || borrow_sink == 0) throw std::runtime_error("stats get produced no bytes");
+    std::cout << std::format("StatsGet n={} shared={:.1f} ns borrow={:.1f} ns\n", kIters, shared_ns, borrow_ns);
+}
+
+void run_allow_405_benchmarks() {
+    constexpr std::array<std::string_view, 2> methods{"GET", "HEAD"};
+    constexpr int kIters = 2'000'000;
+    std::size_t heap_sink = 0;
+    const auto heap_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        std::string allow_hdr;
+        for (std::size_t m = 0; m < methods.size(); ++m) {
+            if (m > 0) allow_hdr += ", ";
+            allow_hdr += methods[m];
+        }
+        http::Response resp;
+        resp.set_header("Allow", allow_hdr);
+        heap_sink += resp.headers.empty() ? 0 : resp.headers.front().value.size();
+    }
+    const auto heap_ns = static_cast<double>(monotonic_ns() - heap_start) / kIters;
+    std::size_t stack_sink = 0;
+    const auto stack_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        char allow_buf[32];
+        std::size_t used = 0;
+        for (std::size_t m = 0; m < methods.size(); ++m) {
+            if (m > 0) {
+                allow_buf[used++] = ',';
+                allow_buf[used++] = ' ';
+            }
+            std::memcpy(allow_buf + used, methods[m].data(), methods[m].size());
+            used += methods[m].size();
+        }
+        http::Response resp;
+        resp.set_header("Allow", std::string_view(allow_buf, used));
+        stack_sink += resp.headers.empty() ? 0 : resp.headers.front().value.size();
+    }
+    const auto stack_ns = static_cast<double>(monotonic_ns() - stack_start) / kIters;
+    if (heap_sink == 0 || stack_sink == 0) throw std::runtime_error("405 Allow header produced no bytes");
+    std::cout << std::format("Allow405 n={} heap={:.1f} ns stack={:.1f} ns\n", kIters, heap_ns, stack_ns);
+}
+
 void run_route_match_benchmarks() {
     http::Router router;
     router.add(http::Method::Get, "/api/binary/article/{id:int}.aeds",
@@ -2337,6 +2778,148 @@ void run_referrer_header_benchmarks() {
     server.stop();
 }
 
+void run_hidden_404_benchmarks() {
+    constexpr int kIters = 2'000'000;
+    std::uint64_t set_hits = 0;
+    const auto set_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        http::Response resp;
+        resp.status = 404;
+        resp.set_content_type({});
+        resp.set_header("Cache-Control", "private,no-store");
+        resp.set_header("Pragma", "no-cache");
+        resp.set_header("Referrer-Policy", "no-referrer");
+        set_hits += resp.header("Cache-Control") == "private,no-store" &&
+                    resp.header("Referrer-Policy") == "no-referrer" ? 1u : 0u;
+    }
+    const auto set_ns = static_cast<double>(monotonic_ns() - set_start) / kIters;
+    if (set_hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("hidden 404 fixture missed a required header");
+    }
+
+    http::Router router;
+    router.add(http::Method::Get, "/hidden", [](const http::Request&) {
+        http::Response resp;
+        resp.status = 404;
+        resp.set_content_type({});
+        resp.set_header("Cache-Control", "private,no-store");
+        resp.set_header("Pragma", "no-cache");
+        resp.set_header("Referrer-Policy", "no-referrer");
+        return resp;
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+    const std::string req = "GET /hidden HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n";
+    std::vector<std::uint8_t> plain;
+    plain.reserve(4096);
+    std::array<std::uint8_t, 4096> buf{};
+    auto exchange = [&] {
+        sock.write_all(as_bytes(req));
+        plain.clear();
+        for (;;) {
+            const auto n = sock.read_some(buf);
+            if (n == 0) throw std::runtime_error("hidden 404 live bench closed");
+            plain.insert(plain.end(), buf.begin(), buf.begin() + n);
+            const std::string_view view(reinterpret_cast<const char*>(plain.data()), plain.size());
+            const auto hdr_end = view.find("\r\n\r\n");
+            if (hdr_end == std::string_view::npos) continue;
+            const auto headers = view.substr(0, hdr_end);
+            const auto nosniff = headers.find("X-Content-Type-Options: nosniff");
+            if (!headers.starts_with("HTTP/1.1 404 ") ||
+                !headers.contains("Cache-Control: private,no-store") ||
+                !headers.contains("Pragma: no-cache") ||
+                !headers.contains("Referrer-Policy: no-referrer") ||
+                headers.contains("Referrer-Policy: same-origin") ||
+                nosniff == std::string_view::npos ||
+                headers.find("X-Content-Type-Options: nosniff", nosniff + 1) != std::string_view::npos) {
+                throw std::runtime_error("hidden 404 live bench missed a required header");
+            }
+            const auto length_pos = headers.find("Content-Length: ");
+            if (length_pos == std::string_view::npos) throw std::runtime_error("hidden 404 live bench missed length");
+            const auto length = std::stoul(std::string(headers.substr(length_pos + 16)));
+            if (plain.size() >= hdr_end + 4 + length) return;
+        }
+    };
+    for (int i = 0; i < 128; ++i) exchange();
+    constexpr int kLive = 4096;
+    std::vector<double> samples;
+    samples.reserve(kLive);
+    const auto live_start = monotonic_ns();
+    for (int i = 0; i < kLive; ++i) {
+        const auto t0 = monotonic_ns();
+        exchange();
+        samples.push_back(static_cast<double>(monotonic_ns() - t0) / 1000.0);
+    }
+    const auto live_ns = monotonic_ns() - live_start;
+    std::sort(samples.begin(), samples.end());
+    const double req_s = static_cast<double>(kLive) * 1e9 / static_cast<double>(live_ns);
+    std::cout << std::format(
+        "Hidden404 n={} set={:.2f} ns live={:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+        kIters, set_ns, req_s, samples[kLive / 2], samples[static_cast<std::size_t>(kLive * 0.99)]);
+    server.stop();
+}
+
+void run_article_media_benchmarks() {
+    struct MediaSnap {
+        FlatIntMap<std::int32_t, std::vector<std::uint8_t>> frames;
+    };
+    auto snap = std::make_shared<MediaSnap>();
+    snap->frames.reserve(256);
+    for (int i = 1; i <= 256; ++i) {
+        snap->frames.emplace(i, std::vector<std::uint8_t>(64, static_cast<std::uint8_t>(i)));
+    }
+    WaitFreeStripedRcu<MediaSnap> rcu;
+    rcu.store(std::move(snap));
+    constexpr int kIters = 2'000'000;
+    std::size_t shared_sink = 0;
+    const auto shared_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const std::int32_t id = (i & 255) + 1;
+        auto guard = rcu.read_guard();
+        if (!guard) throw std::runtime_error("article media shared load missed the snapshot");
+        auto owner = guard.to_shared();
+        const auto frame = owner->frames.find(id);
+        if (frame == owner->frames.end()) throw std::runtime_error("article media shared get missed a resident frame");
+        auto resp = http::Response::aeds_shared(std::move(owner), frame->second);
+        shared_sink += resp.shared_body.size();
+    }
+    const auto shared_ns = static_cast<double>(monotonic_ns() - shared_start) / kIters;
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const std::int32_t id = (i & 255) + 1;
+        auto guard = rcu.read_guard();
+        if (!guard) throw std::runtime_error("article media borrow missed the snapshot");
+        const auto frame = guard->frames.find(id);
+        if (frame == guard->frames.end()) throw std::runtime_error("article media borrow missed a resident frame");
+        auto resp = http::Response::aeds_shared_pinned(guard.detach_pin(), frame->second);
+        borrow_sink += resp.shared_body.size();
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kIters;
+    std::size_t materialize_sink = 0;
+    const auto materialize_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const std::int32_t id = (i & 255) + 1;
+        auto guard = rcu.read_guard();
+        if (!guard) throw std::runtime_error("article media materialize missed the snapshot");
+        const auto frame = guard->frames.find(id);
+        if (frame == guard->frames.end()) throw std::runtime_error("article media materialize missed a resident frame");
+        auto resp = http::Response::aeds_shared_pinned(guard.detach_pin(), frame->second);
+        resp.materialize_lifetime_guard();
+        materialize_sink += resp.shared_body.size();
+    }
+    const auto materialize_ns = static_cast<double>(monotonic_ns() - materialize_start) / kIters;
+    if (shared_sink == 0 || borrow_sink == 0 || materialize_sink == 0) {
+        throw std::runtime_error("article media get produced no bytes");
+    }
+    std::cout << std::format(
+        "ArticleMedia entries=256 n={} shared={:.1f} ns borrow={:.1f} ns materialize={:.1f} ns\n",
+        kIters, shared_ns, borrow_ns, materialize_ns);
+}
+
 void run_session_hash_benchmarks() {
     constexpr int kIters = 2'000'000;
     const std::string token(64, 'a');
@@ -2583,6 +3166,46 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[i]) == "--referrer-classify") {
             run_referrer_classify_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--hidden-404") {
+            run_hidden_404_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--article-media") {
+            run_article_media_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--search-get") {
+            run_search_get_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--index-page") {
+            run_index_page_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--fas4-search") {
+            run_fas4_search_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--list-page") {
+            run_list_page_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--list-page-20") {
+            run_list_page_20_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--taxonomy-page") {
+            run_taxonomy_page_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--stats-get") {
+            run_stats_get_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--allow-405") {
+            run_allow_405_benchmarks();
             return 0;
         }
         if (std::string_view(argv[i]) == "--h3-udp") {

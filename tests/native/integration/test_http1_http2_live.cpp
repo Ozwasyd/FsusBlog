@@ -889,6 +889,9 @@ void test_http2_integrated_pipeline() {
     check(h1_res.status == 200 && h1_res.header("Content-Type") == "text/plain; charset=utf-8" &&
           std::ranges::equal(h1_res.body, as_bytes("hello V3")),
           "HTTP/1.1 continues working on unified HttpServer port");
+    const auto h1_405 = http_loopback_request(port, "POST", "/hello");
+    check(h1_405.status == 405 && h1_405.header("Allow") == "GET",
+          "HTTP/1.1 wrong method returns 405 with a stack-built Allow header");
     const auto h1_untyped = http_loopback_request(port, "GET", "/no-content-type");
     check(h1_untyped.status == 200 && !h1_untyped.header("Content-Type") &&
           std::ranges::equal(h1_untyped.body, as_bytes("untyped")),
@@ -1587,6 +1590,8 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
           "Radix Router classifies PublicArticleHot as nonblocking_fast_path");
     check(router.is_nonblocking_fast_path(http::Method::Get, "/api/v2/public/search.aeds"),
           "Radix Router enables nonblocking cache-hit fast path on PublicSearchV2 (misses defer to work pool)");
+    check(router.is_nonblocking_fast_path(http::Method::Get, "/api/binary/article/search/query.aeds"),
+          "Radix Router enables nonblocking cache-hit fast path on legacy FAS4 search");
     check(!router.is_nonblocking_fast_path(http::Method::Post, "/api/v2/media/upload.aeds"),
           "Radix Router offloads media upload to Work Thread Pool");
 
@@ -1642,6 +1647,17 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     auto r_v2_gz_cold_reactor = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件", {{"Accept-Encoding", "gzip"}}, true);
     check(r_v2_gz_cold_reactor.worker_lane != http::WorkerLane::None,
           "Warm PublicSearchV2 defers first-time gzip compression to Work Thread Pool");
+    auto r_fas4_cold_reactor = dispatch(http::Method::Get, "/api/binary/article/search/query.aeds", "q=软件", {}, true);
+    check(r_fas4_cold_reactor.worker_lane != http::WorkerLane::None,
+          "Cold legacy FAS4 search on reactor defers to Work Thread Pool");
+    auto r_fas4 = dispatch(http::Method::Get, "/api/binary/article/search/query.aeds", "q=软件");
+    check(r_fas4.status == 200 && !r_fas4.shared_body.empty() &&
+          resp_header(r_fas4, wire::headers::SearchTotal),
+          "Legacy FAS4 search 200 cached frame with total header");
+    auto r_fas4_warm_reactor = dispatch(http::Method::Get, "/api/binary/article/search/query.aeds", "q=软件", {}, true);
+    check(r_fas4_warm_reactor.worker_lane == http::WorkerLane::None && r_fas4_warm_reactor.status == 200 &&
+          r_fas4_warm_reactor.shared_body.data() == r_fas4.shared_body.data(),
+          "Warm legacy FAS4 identity hit serves zero-copy inline on reactor");
     auto sr = wire::Aeds::decode_record<wire::PublicSearchResult>(resp_body_span(r_v2));
     check(sr.total_count == 1 && sr.items.size() == 1 && sr.items[0].id == 1 && !sr.items[0].highlights.empty(),
           "BM25 SC/TC search + UTF-16 highlight verified");

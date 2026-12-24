@@ -1332,7 +1332,6 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                                          "application/vnd.fsus.canvas+json");
         resp.set_no_store();
         resp.set_header("Content-Disposition", "attachment; filename=\"canvas.fsuscanvas\"");
-        resp.set_header("X-Content-Type-Options", "nosniff");
         return resp;
     }, {RatePolicy::Command, true});
 

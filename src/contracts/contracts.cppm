@@ -560,10 +560,11 @@ public:
 
     class CachedFrame {
     public:
-        CachedFrame(std::vector<std::uint8_t> frame, bool in_cache);
+        CachedFrame(std::vector<std::uint8_t> frame, bool in_cache, std::uint32_t search_total = 0);
 
         const std::vector<std::uint8_t> raw;
         const bool may_cache_gzip;
+        const std::uint32_t search_total;
 
         // An empty resolved span records that gzip was not worthwhile.
         [[nodiscard]] std::optional<std::span<const std::uint8_t>> gzip() const noexcept {
@@ -608,6 +609,9 @@ public:
     [[nodiscard]] std::shared_ptr<const CachedFrame> get_or_compute_cached_frame(
         std::string_view cache_key,
         const std::function<std::vector<std::uint8_t>()>& compute_fn) const;
+    [[nodiscard]] std::shared_ptr<const CachedFrame> get_or_compute_cached_frame(
+        std::string_view cache_key,
+        const std::function<std::pair<std::vector<std::uint8_t>, std::uint32_t>()>& compute_fn) const;
     // The caller checks request negotiation and the HTTP body-size range.
     void prepare_cached_frame_gzip(std::string_view cache_key, const CachedFrame& frame) const;
 

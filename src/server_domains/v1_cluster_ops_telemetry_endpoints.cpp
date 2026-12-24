@@ -703,17 +703,28 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     }, {RatePolicy::Command});
 
     router.add(Method::Get, "/api/binary/stats", [&runtime](const http::Request& /*req*/) {
-        auto snap = runtime.publications.current();
-        const std::int64_t sgen = snap ? snap->generation : std::int64_t{0};
+        std::int64_t sgen = 0;
+        std::int64_t published_articles = 0;
+        std::int64_t categories = 0;
+        std::int64_t tags = 0;
         auto& st = ct_state();
         const std::int64_t now_ns = monotonic_ns();
         const std::uint64_t cur_ep = st.stats_epoch.load(std::memory_order_acquire);
         constexpr std::int64_t kStatsTtlNs = 1'000'000'000LL; // 1s short-TTL RCU cache
-        if (auto g = st.public_stats_rcu.read_guard(); g && g.get()->frame &&
-            g.get()->snap_gen == sgen && g.get()->epoch == cur_ep && (now_ns - g.get()->checked_ns) < kStatsTtlNs) {
-            auto r = http::Response::aeds_shared(g.get()->frame, *g.get()->frame);
-            r.set_no_store();
-            return r;
+        {
+            auto snap_guard = runtime.publications.current_guard();
+            const PublicSnapshot* snap = snap_guard.get();
+            sgen = snap ? snap->generation : std::int64_t{0};
+            published_articles = static_cast<std::int64_t>(snap ? snap->articles.size() : 0);
+            categories = static_cast<std::int64_t>(snap ? snap->categories.size() : 0);
+            tags = static_cast<std::int64_t>(snap ? snap->tags.size() : 0);
+            if (auto g = st.public_stats_rcu.read_guard(); g && g.get()->frame &&
+                g.get()->snap_gen == sgen && g.get()->epoch == cur_ep && (now_ns - g.get()->checked_ns) < kStatsTtlNs) {
+                const auto& frame = *g.get()->frame;
+                auto r = http::Response::aeds_shared_pinned(g.detach_pin(), frame);
+                r.set_no_store();
+                return r;
+            }
         }
         const auto [total_reads, total_comments] = [&] {
             auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
@@ -723,9 +734,9 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
             return std::pair{totals[0][0].as_i64(), totals[0][1].as_i64()};
         }();
         std::string payload = json::stringify(json::obj(
-            "publishedArticles", static_cast<std::int64_t>(snap ? snap->articles.size() : 0),
-            "categories", static_cast<std::int64_t>(snap ? snap->categories.size() : 0),
-            "tags", static_cast<std::int64_t>(snap ? snap->tags.size() : 0),
+            "publishedArticles", published_articles,
+            "categories", categories,
+            "tags", tags,
             "totalReads", total_reads,
             "approvedComments", total_comments,
             "snapshotGeneration", sgen));
@@ -775,7 +786,8 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         constexpr std::int64_t kRegionsTtlNs = 2'000'000'000LL; // 2s short-TTL RCU cache (busted immediately on RUM commit!)
         if (auto g = st.regions_stats_rcu.read_guard(); g && g.get()->frame &&
             g.get()->epoch == cur_ep && (now_ns - g.get()->checked_ns) < kRegionsTtlNs) {
-            auto r = http::Response::aeds_shared(g.get()->frame, *g.get()->frame);
+            const auto& frame = *g.get()->frame;
+            auto r = http::Response::aeds_shared_pinned(g.detach_pin(), frame);
             r.set_no_store();
             return r;
         }

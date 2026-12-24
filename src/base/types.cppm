@@ -851,12 +851,14 @@ private:
     std::array<CounterStripe, NumStripes> stripes_{};
 };
 
-// Zero-allocation, zero-refcount-bounce RCU borrow token for synchronous reactor responses.
+// Zero-allocation, zero-refcount-bounce RCU borrow token for reactor and worker responses.
 // Keeps the owning WaitFreeStripedRcu slot quiescent-blocked until either:
-//  - synchronous flush completes and ~RcuBorrowPin() publishes the per-stripe exit counter
+//  - the owning flush completes and ~RcuBorrowPin() publishes the per-stripe exit counter
 //    (ZERO atomic refcount++ / refcount-- on shared_ptr control blocks across cores!), or
-//  - upgrade_and_release() promotes to std::shared_ptr<const void> when escaping synchronous
-//    dispatch (EAGAIN partial write, HTTP/2/HTTP/3 queues, sendfile), releasing the RCU slot immediately.
+//  - upgrade_and_release() promotes to std::shared_ptr<const void> when escaping the
+//    current flush (EAGAIN partial write, HTTP/2/HTTP/3 queues, sendfile, bulk export),
+//    releasing the RCU slot immediately. A pin created on a worker may be released on
+//    the owning reactor because release is an atomic fetch_add on that stripe.
 class RcuBorrowPin {
 public:
     using UpgradeFn = std::shared_ptr<const void>(*)(const void* slot_ptr) noexcept;
