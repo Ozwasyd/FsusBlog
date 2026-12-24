@@ -8,6 +8,7 @@ import fsus.aeds;
 import fsus.pg;
 import fsus.http;
 import fsus.contracts;
+import fsus.zip;
 
 export namespace fsus::server {
 
@@ -258,8 +259,30 @@ public:
 
     explicit ColdArticleCache(std::size_t max_bytes = 96 * 1024 * 1024);
 
-    // The reactor takes a wait-free RCU guard and scans one shard's read-only index without waiting or rendering.
+    // The reactor takes a wait-free RCU guard and probes one shard's hashed read-only index.
     [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> try_get_nonblocking(
+        std::int32_t article_id, ArticleArtifactFormat format) noexcept;
+
+    // Reactor hit path: keep the shard RCU pin and borrow the artifact without a
+    // shared_ptr refcount. The pin must outlive every use of `get()`.
+    class Borrow {
+    public:
+        Borrow() noexcept = default;
+        Borrow(Borrow&&) noexcept = default;
+        Borrow& operator=(Borrow&&) noexcept = default;
+        Borrow(const Borrow&) = delete;
+        Borrow& operator=(const Borrow&) = delete;
+
+        [[nodiscard]] const PublishedArticleArtifact* get() const noexcept { return art_; }
+        [[nodiscard]] explicit operator bool() const noexcept { return art_ != nullptr; }
+        [[nodiscard]] RcuBorrowPin detach_pin() noexcept { return std::move(pin_); }
+
+    private:
+        friend class ColdArticleCache;
+        RcuBorrowPin pin_{};
+        const PublishedArticleArtifact* art_ = nullptr;
+    };
+    [[nodiscard]] Borrow try_borrow_nonblocking(
         std::int32_t article_id, ArticleArtifactFormat format) noexcept;
 
     using Artifact = std::shared_ptr<const PublishedArticleArtifact>;
@@ -296,7 +319,13 @@ private:
     struct ShardIndex {
         std::vector<std::uint64_t> keys;
         std::vector<std::shared_ptr<const PublishedArticleArtifact>> arts;
+        // Open-addressed slots store index+1; 0 is empty. Built once when the RCU index is published.
+        std::vector<std::uint32_t> slots;
+        std::uint32_t mask = 0;
     };
+    static void rebuild_lookup(ShardIndex& idx);
+    [[nodiscard]] static const std::shared_ptr<const PublishedArticleArtifact>* find_art(
+        const ShardIndex& idx, std::uint64_t key) noexcept;
     struct alignas(kCacheLine) Shard {
         WaitFreeStripedRcu<ShardIndex, 8, 8> read_index;
         FastParkingMutex mu;
@@ -320,6 +349,11 @@ public:
     static constexpr std::size_t NumShards = 64;
     static constexpr std::size_t Ways = MaxEntries / NumShards;
 
+    RelatedReadingLru() = default;
+    ~RelatedReadingLru();
+    RelatedReadingLru(const RelatedReadingLru&) = delete;
+    RelatedReadingLru& operator=(const RelatedReadingLru&) = delete;
+
     [[nodiscard]] std::shared_ptr<const PrecompressedBlob> get_blob(std::int32_t article_id) const noexcept;
     [[nodiscard]] std::shared_ptr<const PrecompressedBlob> try_get_blob_nonblocking(std::int32_t article_id) const noexcept;
     void put_blob(std::int32_t article_id, std::shared_ptr<const PrecompressedBlob> blob);
@@ -339,14 +373,45 @@ private:
         std::int32_t article_id = 0;
         std::shared_ptr<const PrecompressedBlob> blob;
     };
-    using Bucket = std::array<Entry, Ways>;
-    using Table = std::array<Bucket, NumShards>;
+    struct Bucket {
+        std::array<Entry, Ways> ways{};
+        std::uint32_t table_refs = 0;
+        Bucket() = default;
+        Bucket(const Bucket& other) : ways(other.ways), table_refs(0) {}
+        Bucket& operator=(const Bucket&) = delete;
+    };
+    struct Table {
+        std::array<Bucket*, NumShards> ptrs{};
+    };
     static constexpr std::size_t shard_index(std::int32_t article_id) noexcept {
         return static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) & (NumShards - 1u));
     }
+    static void release_table_buckets(const Table* table) noexcept;
     mutable WaitFreeStripedRcu<Table, 16, 8> table_rcu_{};
     mutable FastParkingMutex writer_mu_{};
     std::shared_ptr<const Table> canonical_{};
+
+public:
+    // Reactor hit path: keep the RCU table pin and borrow blob bytes without a
+    // shared_ptr refcount. The pin must outlive every use of `get()`.
+    class Borrow {
+    public:
+        Borrow() noexcept = default;
+        Borrow(Borrow&&) noexcept = default;
+        Borrow& operator=(Borrow&&) noexcept = default;
+        Borrow(const Borrow&) = delete;
+        Borrow& operator=(const Borrow&) = delete;
+
+        [[nodiscard]] const PrecompressedBlob* get() const noexcept { return blob_; }
+        [[nodiscard]] explicit operator bool() const noexcept { return blob_ != nullptr; }
+        [[nodiscard]] RcuBorrowPin detach_pin() noexcept { return guard_.detach_pin(); }
+
+    private:
+        friend class RelatedReadingLru;
+        WaitFreeStripedRcu<Table, 16, 8>::ReadGuard guard_{};
+        const PrecompressedBlob* blob_ = nullptr;
+    };
+    [[nodiscard]] Borrow try_borrow_nonblocking(std::int32_t article_id) const noexcept;
 };
 
 // Bounded reuse with worker-only admission for filtered list pages. The snapshot instance, not
@@ -375,14 +440,43 @@ public:
     };
 
     [[nodiscard]] Frame find(const Key& key) const {
-        const auto h = key.hash();
-        const std::size_t idx = h & (kNumSlots - 1);
-        if (auto guard = table_rcu_.read_guard(); guard) {
-            if (const auto& entry = (*guard.get())[idx]; entry && matches(*entry, key)) {
-                return entry->frame;
-            }
+        if (auto entry = find_entry(key)) return entry->frame;
+        return {};
+    }
+
+    [[nodiscard]] bool gzip_resolved(const Key& key) const noexcept {
+        if (auto entry = find_entry(key)) {
+            return entry->gzip_resolved_.load(std::memory_order_acquire);
+        }
+        return false;
+    }
+
+    [[nodiscard]] Frame find_gzip(const Key& key) const noexcept {
+        if (auto entry = find_entry(key);
+            entry && entry->gzip_resolved_.load(std::memory_order_acquire)) {
+            return entry->gzip_;
         }
         return {};
+    }
+
+    [[nodiscard]] std::shared_ptr<const void> find_owner(const Key& key) const {
+        return find_entry(key);
+    }
+
+    void prepare_gzip(const Key& key) const {
+        auto entry = find_entry(key);
+        if (!entry || !entry->frame) return;
+        if (!http::dynamic_gzip_size_eligible(entry->frame->size())) {
+            entry->gzip_resolved_.store(true, std::memory_order_release);
+            return;
+        }
+        std::call_once(entry->gzip_once_, [&]() {
+            auto gzip = zip::gzip_compress(*entry->frame, 1);
+            if (gzip.size() + 64 < entry->frame->size()) {
+                entry->gzip_ = std::make_shared<const std::vector<std::uint8_t>>(std::move(gzip));
+            }
+            entry->gzip_resolved_.store(true, std::memory_order_release);
+        });
     }
 
     [[nodiscard]] bool observe_miss(const Key& key) noexcept {
@@ -424,6 +518,9 @@ private:
         std::optional<std::int32_t> category;
         std::optional<std::int32_t> tag;
         Frame frame;
+        mutable std::once_flag gzip_once_{};
+        mutable std::atomic<bool> gzip_resolved_{false};
+        mutable Frame gzip_{};
     };
     using Table = std::array<std::shared_ptr<const Entry>, kNumSlots>;
 
@@ -432,10 +529,61 @@ private:
                entry.category == key.category && entry.tag == key.tag && entry.scope == key.scope;
     }
 
+    [[nodiscard]] std::shared_ptr<const Entry> find_entry(const Key& key) const {
+        const auto h = key.hash();
+        const std::size_t idx = h & (kNumSlots - 1);
+        if (auto guard = table_rcu_.read_guard(); guard) {
+            if (const auto& entry = (*guard.get())[idx]; entry && matches(*entry, key)) {
+                return entry;
+            }
+        }
+        return {};
+    }
+
     std::array<std::atomic<std::size_t>, kNumSlots> observed_{};
     WaitFreeStripedRcu<Table, 16, 8> table_rcu_{};
     std::mutex writer_mu_{};
     std::shared_ptr<const Table> canonical_table_{};
+
+public:
+    // Reactor hit path: keep the RCU table pin and borrow frame bytes without a
+    // shared_ptr refcount. The pin must outlive every use of `frame()`/`gzip()`.
+    class Borrow {
+    public:
+        Borrow() noexcept = default;
+        Borrow(Borrow&&) noexcept = default;
+        Borrow& operator=(Borrow&&) noexcept = default;
+        Borrow(const Borrow&) = delete;
+        Borrow& operator=(const Borrow&) = delete;
+
+        [[nodiscard]] const std::vector<std::uint8_t>* frame() const noexcept { return frame_; }
+        [[nodiscard]] const std::vector<std::uint8_t>* gzip() const noexcept { return gzip_; }
+        [[nodiscard]] bool gzip_resolved() const noexcept { return gzip_resolved_; }
+        [[nodiscard]] explicit operator bool() const noexcept { return frame_ != nullptr; }
+        [[nodiscard]] RcuBorrowPin detach_pin() noexcept { return guard_.detach_pin(); }
+
+    private:
+        friend class FilteredListFrameCache;
+        WaitFreeStripedRcu<Table, 16, 8>::ReadGuard guard_{};
+        const std::vector<std::uint8_t>* frame_ = nullptr;
+        const std::vector<std::uint8_t>* gzip_ = nullptr;
+        bool gzip_resolved_ = false;
+    };
+
+    [[nodiscard]] Borrow try_borrow(const Key& key) const noexcept {
+        Borrow out;
+        out.guard_ = table_rcu_.read_guard();
+        if (!out.guard_) return out;
+        const std::size_t idx = key.hash() & (kNumSlots - 1);
+        const auto& entry = (*out.guard_.get())[idx];
+        if (!entry || !matches(*entry, key) || !entry->frame) return out;
+        out.frame_ = entry->frame.get();
+        out.gzip_resolved_ = entry->gzip_resolved_.load(std::memory_order_acquire);
+        if (out.gzip_resolved_ && entry->gzip_ && !entry->gzip_->empty()) {
+            out.gzip_ = entry->gzip_.get();
+        }
+        return out;
+    }
 };
 
 struct PublicArticleSfc;
@@ -516,6 +664,8 @@ struct PublicSnapshot {
     std::unordered_map<std::int32_t, std::vector<std::uint8_t>> preencoded_article_detail_aeds;
     std::unordered_map<std::int32_t, std::vector<std::uint8_t>> preencoded_article_html;
     mutable std::shared_ptr<ColdArticleCache> cold_article_cache;
+    // Parallel to articles: neighbor-only related-reading frames served without per-request encode.
+    std::vector<std::vector<std::uint8_t>> preencoded_neighbor_aeds;
 
     // Pre-encoded hottest listing pages (V2 PublicListProjection parity: Home10, Home20, Archive10)
     PrecompressedBlob preencoded_home_10;
@@ -526,6 +676,9 @@ struct PublicSnapshot {
     std::vector<std::uint8_t> preencoded_categories_gzip;
     std::vector<std::uint8_t> preencoded_tags_aeds;
     std::vector<std::uint8_t> preencoded_tags_gzip;
+    // Parallel to categories/tags: exact metadata frames served without per-request encode.
+    std::vector<PrecompressedBlob> preencoded_category_metadata;
+    std::vector<PrecompressedBlob> preencoded_tag_metadata;
     std::vector<std::uint8_t> preencoded_seo_aeds;
     std::vector<std::uint8_t> preencoded_compliance_aeds;
     PrecompressedBlob preencoded_rss;
@@ -875,6 +1028,9 @@ struct TrafficObservation {
 [[nodiscard]] std::optional<std::string> normalize_public_traffic_path(std::string_view raw_path);
 [[nodiscard]] std::optional<std::string_view> normalize_public_traffic_path_into(std::string_view raw_path, char (&buf)[64]) noexcept;
 [[nodiscard]] std::optional<std::string_view> classify_feed_path(std::string_view raw_path) noexcept;
+// Reuse the last SHA-384 session-token digest on this thread when the token bytes match.
+[[nodiscard]] std::optional<std::array<std::uint8_t, 48>>
+reuse_session_token_digest_384(std::string_view tok) noexcept;
 [[nodiscard]] std::string normalize_traffic_host(std::string_view raw_host);
 [[nodiscard]] TrafficReferrerInfo classify_referrer(std::string_view referer_hdr, std::string_view public_host);
 [[nodiscard]] std::string_view classify_referrer_into(std::string_view referer_hdr,

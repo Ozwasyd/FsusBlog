@@ -110,7 +110,7 @@ inline void add_admin_availability(http::Router& router, ServerRuntimeContext& r
         }
         auto admin = runtime.require_admin_pooled(req, false, pg::DbClass::AuthSession);
         return make_admin_availability_204(admin.permission_session);
-    }, {.rate_policy = http::RatePolicy::Query, .admin_only_origin = true, .nonblocking_fast_path = true});
+    }, {.rate_policy = http::RatePolicy::Query, .admin_only_origin = true, .nonblocking_fast_path = true, .noexcept_fast_path = true});
 }
 
 template <typename Fn>
@@ -146,7 +146,7 @@ inline void add_admin_cached_route(
         }
         auto admin = runtime.require_admin_pooled(req, require_perm, pg::DbClass::AuthSession);
         return dispatch(admin);
-    }, {.rate_policy = rate, .admin_only_origin = true, .nonblocking_fast_path = nonblocking_fast_path});
+    }, {.rate_policy = rate, .admin_only_origin = true, .nonblocking_fast_path = nonblocking_fast_path, .noexcept_fast_path = nonblocking_fast_path});
 }
 
 template <pg::DbClass Cls = pg::DbClass::AuthSession, typename Fn>

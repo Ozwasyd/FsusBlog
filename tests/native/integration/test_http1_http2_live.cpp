@@ -139,6 +139,9 @@ void test_http1_tls_file_pipeline() {
     router.add(http::Method::Get, "/next", [](const http::Request&) {
         return http::Response::text("after-file");
     }, {.nonblocking_fast_path = true});
+    router.add(http::Method::Get, "/scheme", [](const http::Request& req) {
+        return http::Response::text(req.is_https && req.scheme == "https" ? "https" : req.scheme);
+    }, {.nonblocking_fast_path = true});
     http::RequestPipelineConfig cfg;
     cfg.enable_http2 = false;
     cfg.enable_http3 = false;
@@ -169,6 +172,22 @@ void test_http1_tls_file_pipeline() {
     const auto body = std::string_view(reply).substr(sep + 4);
     require(body.starts_with(payload) && body.substr(payload.size()).starts_with("HTTP/1.1 200 ") &&
             body.ends_with("\r\n\r\nafter-file"), "Paced TLS file preserves offset, bytes and pipelined request order");
+    {
+        test::LoopbackTlsClient client(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+        const auto read_scheme = [&] {
+            client.plain.clear();
+            client.send(as_bytes("GET /scheme HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            for (;;) {
+                require(client.receive_some(), "TLS HTTP/1.1 scheme probe receives a reply");
+                const std::string_view response(reinterpret_cast<const char*>(client.plain.data()), client.plain.size());
+                const auto sep = response.find("\r\n\r\n");
+                if (sep == response.npos || response.size() < sep + 4 + 5) continue;
+                return std::string(response.substr(sep + 4));
+            }
+        };
+        require(read_scheme() == "https" && read_scheme() == "https",
+                "TLS HTTP/1.1 keep-alive reuse keeps the https scheme");
+    }
     server.stop();
 }
 
@@ -772,6 +791,12 @@ void test_http2_integrated_pipeline() {
     router.add(http::Method::Get, "/hello", [](const http::Request& req) {
         return http::Response::text(req.query_bounded("name", 32) == "V3" ? "hello V3" : "hello");
     });
+    router.add(http::Method::Get, "/reuse-probe", [](const http::Request& req) {
+        const auto cookie = req.cookie("sid").value_or("-");
+        const auto leak = req.header("X-Leak").value_or("-");
+        const auto name = req.query_bounded("name", 32).value_or("-");
+        return http::Response::text(std::format("{}|{}|{}|{}|{}", req.path, name, cookie, leak, req.host));
+    }, {.nonblocking_fast_path = true, .noexcept_fast_path = true});
     router.add(http::Method::Get, "/large", [](const http::Request&) {
         return http::Response::text(std::string(110'000, 'Z'));
     });
@@ -891,6 +916,73 @@ void test_http2_integrated_pipeline() {
         auto get_resp = read_loopback_response(sock, "GET");
         check(get_resp.status == 200 && std::ranges::equal(get_resp.body, as_bytes("hello V3")),
               "HTTP/1.1 keep-alive connection stays healthy after large-body buffer shrink");
+    }
+
+    // 1c. Keep-alive parse reuse must not leak path, query, cookie, host, or header bytes.
+    {
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 3000);
+        const std::string first = std::format(
+            "GET /reuse-probe?name=secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n"
+            "Cookie: sid=prev\r\nX-Leak: previous\r\nConnection: keep-alive\r\n\r\n",
+            port);
+        sock.write_all(as_bytes(first));
+        auto first_resp = read_loopback_response(sock, "GET");
+        const std::string first_body(first_resp.body.begin(), first_resp.body.end());
+        check(first_resp.status == 200 &&
+              first_body == std::format("/reuse-probe|secret|prev|previous|127.0.0.1:{}", port),
+              "HTTP/1.1 first keep-alive probe observes the original request fields");
+        sock.write_all(as_bytes(first));
+        auto repeat_resp = read_loopback_response(sock, "GET");
+        const std::string repeat_body(repeat_resp.body.begin(), repeat_resp.body.end());
+        check(repeat_resp.status == 200 && repeat_body == first_body,
+              "HTTP/1.1 keep-alive reuse keeps identical query and cookie fields");
+        const auto first_trace = first_resp.header("X-Fsus-Trace-Id");
+        const auto repeat_trace = repeat_resp.header("X-Fsus-Trace-Id");
+        check(first_trace && repeat_trace && first_trace->size() == 32 && repeat_trace->size() == 32 &&
+              *first_trace != *repeat_trace,
+              "HTTP/1.1 keep-alive reuse writes a fresh trace id into a repeated response header block");
+        const std::string post_headers = std::format(
+            "POST /echo HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n",
+            port);
+        sock.write_all(as_bytes(post_headers + "aaaa"));
+        auto post_first = read_loopback_response(sock, "POST");
+        check(post_first.status == 200 && std::ranges::equal(post_first.body, as_bytes("aaaa")),
+              "HTTP/1.1 keep-alive identical POST headers serve the first body");
+        sock.write_all(as_bytes(post_headers + "bbbb"));
+        auto post_second = read_loopback_response(sock, "POST");
+        check(post_second.status == 200 && std::ranges::equal(post_second.body, as_bytes("bbbb")),
+              "HTTP/1.1 keep-alive identical POST headers still read the next body");
+        const std::string second = std::format(
+            "GET /hello?name=V3 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+            port);
+        sock.write_all(as_bytes(second));
+        auto second_resp = read_loopback_response(sock, "GET");
+        check(second_resp.status == 200 && std::ranges::equal(second_resp.body, as_bytes("hello V3")),
+              "HTTP/1.1 keep-alive reuse serves the next request path and query");
+        const std::string third = std::format(
+            "GET /reuse-probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        sock.write_all(as_bytes(third));
+        auto third_resp = read_loopback_response(sock, "GET");
+        const std::string third_body(third_resp.body.begin(), third_resp.body.end());
+        check(third_resp.status == 200 && third_body == "/reuse-probe|-|-|-|localhost",
+              "HTTP/1.1 keep-alive reuse drops previous query, cookie, header, and host bytes");
+    }
+
+    // 1d. HTTP/2 stream-slot reuse must keep identical cookies/query and drop leftovers.
+    {
+        const auto first = std::format("http://127.0.0.1:{}/reuse-probe?name=secret", port);
+        const auto second = std::format("http://127.0.0.1:{}/reuse-probe", port);
+        const std::vector<std::string> reuse_args{
+            "--silent", "--show-error", "--fail", "--noproxy", "*",
+            "--http2-prior-knowledge", "--max-time", "6",
+            "-H", "Cookie: sid=prev", "-H", "X-Leak: previous",
+            first, first, "--next", second};
+        auto reuse = sys::run_subprocess("/usr/bin/curl", reuse_args, {}, {}, 7000, 4096);
+        const std::string reuse_body(reuse.stdout_bytes.begin(), reuse.stdout_bytes.end());
+        const auto kept = std::format("/reuse-probe|secret|prev|previous|127.0.0.1:{}", port);
+        const auto dropped = std::format("/reuse-probe|-|-|-|127.0.0.1:{}", port);
+        check(reuse.exit_code == 0 && !reuse.timed_out && reuse_body == kept + kept + dropped,
+              "HTTP/2 stream reuse keeps identical cookie/query bytes and drops leftovers");
     }
 
     const std::vector<std::string> common{"--silent", "--show-error", "--fail", "--noproxy", "*",
@@ -1518,19 +1610,8 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
         req.on_reactor_thread = on_reactor;
         req.headers = std::move(hdrs);
         if (!req.raw_query.empty()) {
-            std::string_view q = req.raw_query;
-            while (!q.empty()) {
-                auto amp = q.find('&');
-                auto part = (amp == std::string_view::npos) ? q : q.substr(0, amp);
-                auto eq = part.find('=');
-                if (eq != std::string_view::npos) {
-                    req.query_params.emplace_back(
-                        http::url_decode(part.substr(0, eq)).value_or(""),
-                        http::url_decode(part.substr(eq + 1)).value_or(""));
-                }
-                if (amp == std::string_view::npos) break;
-                q.remove_prefix(amp + 1);
-            }
+            const std::string target = req.path + "?" + req.raw_query;
+            check(http::assign_request_target(target, req), "Dispatch helper parses the request query");
         }
         return srv.dispatch_through_pipeline(req);
     };
@@ -1618,6 +1699,8 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
           "Wide shard FSPK v4 + FHS2 v4 magic verified");
     check(to_lower_hex(crypto::Sha256::hash(*wpage0)) == snap->search_engine.wide_shard_page_sha256(0),
           "Wide shard SHA-256 verified");
+    check(std::ranges::equal(snap->search_engine.wide_shard_page_gzip(0), snap->search_engine.local_fspk_page_gzip(0)),
+          "RAM-resident wide shard reuses the local corpus gzip representation");
 
     std::string wide_dig(snap->search_engine.wide_manifest_digest());
     auto r_wide_unleased = dispatch(http::Method::Get, "/api/v2/public/search-corpus/wide/v1/pages/1",
@@ -1686,16 +1769,22 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     });
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
-    // Fire 10 inline fast-path requests with Accept-Encoding: gzip while /slow-blocking is sleeping!
+    // Fire 10 inline identity fast-path requests while /slow-blocking is sleeping!
     const auto t0 = monotonic_ns();
+    for (int i = 0; i < 10; ++i) {
+        auto res = http_loopback_request(port, "GET", "/fast");
+        check(res.status == 200 && std::ranges::equal(res.body, as_bytes(gzip_sample)),
+              "Live TCP identity fast-path 200");
+    }
+    const double fast_ms = static_cast<double>(monotonic_ns() - t0) / 1'000'000.0;
+    check(fast_ms < 100.0, "10 fast-path requests completed on 1 reactor thread while 160ms slow request ran on Work Pool");
+
     for (int i = 0; i < 10; ++i) {
         auto res = http_loopback_request(port, "GET", "/fast", "Accept-Encoding: gzip\r\n");
         check(res.status == 200 && res.header("Content-Encoding") == "gzip", "Live TCP dynamic Gzip 200");
         auto ungz = zip::gzip_decompress(res.body);
         check(ungz.has_value() && ungz->size() == gzip_sample.size(), "Live TCP Gzip payload intact");
     }
-    const double fast_ms = static_cast<double>(monotonic_ns() - t0) / 1'000'000.0;
-    check(fast_ms < 100.0, "10 fast-path requests completed on 1 reactor thread while 160ms slow request ran on Work Pool");
 
     // Verify progressive sendfile over live TCP
     auto sf_res = http_loopback_request(port, "GET", "/sendfile-test");

@@ -23,6 +23,15 @@ inline constexpr std::size_t BulkExportSendBudgetBytes = 256 * 1024 * 1024;
 inline constexpr std::string_view kStaticCspHeader = http2::hpack::StaticCspValue;
 inline constexpr std::string_view kStaticHstsHeader = "max-age=31536000; includeSubDomains";
 
+// Keep-alive parsers reuse owned strings when the next request repeats the same bytes.
+inline void assign_if_changed(std::string& dst, std::string_view src) {
+    if (dst.size() == src.size() &&
+        (src.empty() || std::memcmp(dst.data(), src.data(), src.size()) == 0)) {
+        return;
+    }
+    dst.assign(src.data(), src.size());
+}
+
 enum class Method : std::uint8_t {
     Get = 0,
     Head = 1,
@@ -153,6 +162,182 @@ public:
     void release(int fd) noexcept { if (fd_ == fd) fd_ = -1; }
 };
 
+// Parameterized matches borrow the request path by offset so keep-alive reuse
+// and Request moves cannot dangle SSO views. Percent-decoded values stay owned.
+class RouteParams {
+public:
+    static constexpr std::uint8_t kPathSlice = 0xFF;
+
+    struct Entry {
+        std::string_view name;
+        std::uint16_t off = 0;
+        std::uint16_t len = 0;
+        std::uint8_t decoded = kPathSlice;
+    };
+
+    void clear() noexcept {
+        entries_.clear();
+        decoded_.clear();
+    }
+    void reserve(std::size_t n) { entries_.reserve(n); }
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+    [[nodiscard]] std::string_view name(std::size_t i) const noexcept { return entries_[i].name; }
+    [[nodiscard]] std::string_view value(std::size_t i, std::string_view path) const noexcept {
+        const auto& entry = entries_[i];
+        if (entry.decoded != kPathSlice) {
+            return entry.decoded < decoded_.size() ? std::string_view(decoded_[entry.decoded]) : std::string_view{};
+        }
+        if (entry.off > path.size() || entry.len > path.size() - entry.off) return {};
+        return path.substr(entry.off, entry.len);
+    }
+    [[nodiscard]] std::optional<std::string_view> find(std::string_view key, std::string_view path) const noexcept {
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].name == key) return value(i, path);
+        }
+        return std::nullopt;
+    }
+
+    void assign_path_slice(std::string_view name, std::string_view path, std::string_view value) {
+        entries_.clear();
+        decoded_.clear();
+        push_path_slice(name, path, value);
+    }
+    void assign_path_slices(std::string_view path,
+                            std::string_view n0, std::string_view v0,
+                            std::string_view n1, std::string_view v1) {
+        entries_.clear();
+        decoded_.clear();
+        push_path_slice(n0, path, v0);
+        push_path_slice(n1, path, v1);
+    }
+    void assign_path_slices(std::string_view path,
+                            std::string_view n0, std::string_view v0,
+                            std::string_view n1, std::string_view v1,
+                            std::string_view n2, std::string_view v2) {
+        entries_.clear();
+        decoded_.clear();
+        push_path_slice(n0, path, v0);
+        push_path_slice(n1, path, v1);
+        push_path_slice(n2, path, v2);
+    }
+    void push_path_slice(std::string_view name, std::string_view path, std::string_view value) {
+        if (value.empty()) {
+            Entry entry;
+            entry.name = name;
+            entries_.push_back(entry);
+            return;
+        }
+        if (path.size() > 65535 ||
+            value.data() < path.data() ||
+            value.data() + value.size() > path.data() + path.size()) {
+            push_decoded(name, std::string(value));
+            return;
+        }
+        Entry entry;
+        entry.name = name;
+        entry.off = static_cast<std::uint16_t>(value.data() - path.data());
+        entry.len = static_cast<std::uint16_t>(value.size());
+        entries_.push_back(entry);
+    }
+    void push_decoded(std::string_view name, std::string value) {
+        Entry entry;
+        entry.name = name;
+        entry.decoded = static_cast<std::uint8_t>(decoded_.size());
+        decoded_.push_back(std::move(value));
+        entries_.push_back(entry);
+    }
+
+private:
+    std::vector<Entry> entries_;
+    std::vector<std::string> decoded_;
+};
+
+// Query keys and values borrow raw_query by offset. Percent-decoded or
+// plus-decoded tokens stay in owned storage so a moved Request cannot dangle.
+class QueryParams {
+public:
+    static constexpr std::uint8_t kSlice = 0xFF;
+
+    struct Entry {
+        std::uint16_t key_off = 0;
+        std::uint16_t key_len = 0;
+        std::uint16_t val_off = 0;
+        std::uint16_t val_len = 0;
+        std::uint8_t key_decoded = kSlice;
+        std::uint8_t val_decoded = kSlice;
+    };
+
+    void clear() noexcept {
+        entries_.clear();
+        decoded_.clear();
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+    [[nodiscard]] std::string_view key(std::size_t i, std::string_view raw_query) const noexcept {
+        return field(entries_[i].key_decoded, entries_[i].key_off, entries_[i].key_len, raw_query);
+    }
+    [[nodiscard]] std::string_view value(std::size_t i, std::string_view raw_query) const noexcept {
+        return field(entries_[i].val_decoded, entries_[i].val_off, entries_[i].val_len, raw_query);
+    }
+    void push(std::string_view raw_query, std::string_view key, std::string_view value);
+
+private:
+    [[nodiscard]] std::string_view field(std::uint8_t decoded, std::uint16_t off, std::uint16_t len,
+                                         std::string_view raw_query) const noexcept {
+        if (decoded != kSlice) {
+            return decoded < decoded_.size() ? std::string_view(decoded_[decoded]) : std::string_view{};
+        }
+        if (off > raw_query.size() || len > raw_query.size() - off) return {};
+        return raw_query.substr(off, len);
+    }
+
+    std::vector<Entry> entries_;
+    std::vector<std::string> decoded_;
+};
+
+// Cookie names and values borrow one owned copy of the Cookie header bytes.
+// Quoted values and trimmed whitespace stay as slices of that copy.
+class CookieParams {
+public:
+    struct Entry {
+        std::uint16_t name_off = 0;
+        std::uint16_t name_len = 0;
+        std::uint16_t val_off = 0;
+        std::uint16_t val_len = 0;
+    };
+
+    void clear() noexcept {
+        source_.clear();
+        entries_.clear();
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+    [[nodiscard]] std::string_view name(std::size_t i) const noexcept {
+        return slice(entries_[i].name_off, entries_[i].name_len);
+    }
+    [[nodiscard]] std::string_view value(std::size_t i) const noexcept {
+        return slice(entries_[i].val_off, entries_[i].val_len);
+    }
+    [[nodiscard]] std::optional<std::string_view> find(std::string_view key) const noexcept {
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (name(i) == key) return value(i);
+        }
+        return std::nullopt;
+    }
+    [[nodiscard]] std::string_view raw() const noexcept { return source_; }
+    void append_header(std::string_view raw);
+
+private:
+    [[nodiscard]] std::string_view slice(std::uint16_t off, std::uint16_t len) const noexcept {
+        if (off > source_.size() || len > source_.size() - off) return {};
+        return std::string_view(source_).substr(off, len);
+    }
+
+    std::string source_;
+    std::vector<Entry> entries_;
+};
+
 class Request {
 public:
     Method method = Method::Get;
@@ -174,9 +359,9 @@ public:
     std::string trace_id;
 
     std::vector<HeaderPair> headers;
-    std::vector<std::pair<std::string, std::string>> query_params;
-    std::vector<std::pair<std::string, std::string>> cookies;
-    std::vector<std::pair<std::string, std::string>> route_params;
+    QueryParams query_params;
+    CookieParams cookies;
+    RouteParams route_params;
     OwnedBody body;
 
     // All three transports cap field counts at 96. Two bytes per slot
@@ -263,6 +448,7 @@ public:
     void add_header(std::string&& name, std::string&& value);
     void add_header_sv(std::string_view name, std::string_view value);
     void mark_headers_indexed() noexcept { fast_hdr_indexed_ = headers.size() <= 255; }
+    [[nodiscard]] bool headers_indexed() const noexcept { return fast_hdr_indexed_; }
 
     [[nodiscard]] std::optional<std::string_view> header_slow(std::string_view name) const noexcept;
     [[nodiscard]] std::optional<std::string_view> header_indexed(std::string_view name) const noexcept;
@@ -355,6 +541,40 @@ public:
         query_params.clear();
         cookies.clear();
         if (!preserve_route_params) route_params.clear();
+        body.recycle_request();
+        fast_headers_.fill({});
+        fast_hdr_indexed_ = false;
+        accepts_gzip_cached_ = -1;
+    }
+
+    // HTTP/1.1 keep-alive reuses the connection Request. Preserve owned parse
+    // strings, cookies, and query maps so the next request can skip copies and
+    // reparsing when the bytes are unchanged. The parser assigns scheme from
+    // the connection transport after this reset and drops leftover cookies or
+    // query maps when those fields are missing or different.
+    void reset_http1_parse_for_reuse() noexcept {
+        reset_framed_parse_for_reuse(true);
+    }
+
+    // HTTP/2 and HTTP/3 stream slots reuse the same Request. Keep path, host,
+    // scheme, method, peer strings, cookies, and query maps so a repeated
+    // field can skip the copy and reparse. prepare_framed_request drops
+    // leftover cookies or query maps when those fields are missing or different.
+    void reset_framed_parse_for_reuse(bool preserve_cookies_and_query = false) noexcept {
+        method = Method::Get;
+        remote_ipv4 = 0;
+        has_remote_ipv4 = false;
+        peer_is_loopback = false;
+        is_https = false;
+        on_reactor_thread = false;
+        bulk_export_stop = {};
+        bulk_export_send_used = nullptr;
+        allow_deferred_response = false;
+        trace_id.clear();
+        if (!preserve_cookies_and_query) {
+            query_params.clear();
+            cookies.clear();
+        }
         body.recycle_request();
         fast_headers_.fill({});
         fast_hdr_indexed_ = false;
@@ -465,12 +685,21 @@ public:
         Location = 13,
         PrivateMediaResumable = 14,
         PrivateMediaWebp = 15,
-        Count = 16,
+        SearchCorpusDigest = 16,
+        SearchCorpusTargetDigest = 17,
+        SearchCorpusDelta = 18,
+        ReferrerPolicy = 19,
+        Count = 20,
     };
 
-    static constexpr std::size_t kInlineFastHeaders = 4;
+    static constexpr std::size_t kInlineFastHeaders = 8;
     static constexpr std::size_t kInlineFastHeaderMaxVal = 48;
     static constexpr std::size_t kInlineEtagMaxVal = 104;
+    static constexpr std::size_t kInlineDigestMaxVal = 96;
+
+    [[nodiscard]] static constexpr bool is_digest_header(FastHeaderId id) noexcept {
+        return id == FastHeaderId::SearchCorpusDigest || id == FastHeaderId::SearchCorpusTargetDigest;
+    }
 
     struct FastHeaderSlot {
         FastHeaderId id;
@@ -497,6 +726,10 @@ public:
             case FastHeaderId::Location: return "Location";
             case FastHeaderId::PrivateMediaResumable: return wire::headers::PrivateMediaResumable;
             case FastHeaderId::PrivateMediaWebp: return wire::headers::PrivateMediaWebp;
+            case FastHeaderId::SearchCorpusDigest: return wire::headers::SearchCorpusDigest;
+            case FastHeaderId::SearchCorpusTargetDigest: return wire::headers::SearchCorpusTargetDigest;
+            case FastHeaderId::SearchCorpusDelta: return "X-Fsus-Search-Corpus-Delta";
+            case FastHeaderId::ReferrerPolicy: return "Referrer-Policy";
             default: return {};
         }
     }
@@ -519,6 +752,10 @@ public:
             case FastHeaderId::Location: return "location";
             case FastHeaderId::PrivateMediaResumable: return "x-fsus-private-media-resumable";
             case FastHeaderId::PrivateMediaWebp: return "x-fsus-private-media-webp";
+            case FastHeaderId::SearchCorpusDigest: return "x-fsus-search-corpus-digest";
+            case FastHeaderId::SearchCorpusTargetDigest: return "x-fsus-search-corpus-target-digest";
+            case FastHeaderId::SearchCorpusDelta: return "x-fsus-search-corpus-delta";
+            case FastHeaderId::ReferrerPolicy: return "referrer-policy";
             default: return {};
         }
     }
@@ -541,18 +778,26 @@ public:
             case FastHeaderId::Location: return "Location: ";
             case FastHeaderId::PrivateMediaResumable: return "X-Fsus-Private-Media-Resumable: ";
             case FastHeaderId::PrivateMediaWebp: return "X-Fsus-Private-Media-WebP: ";
+            case FastHeaderId::SearchCorpusDigest: return "X-Fsus-Search-Corpus-Digest: ";
+            case FastHeaderId::SearchCorpusTargetDigest: return "X-Fsus-Search-Corpus-Target-Digest: ";
+            case FastHeaderId::SearchCorpusDelta: return "X-Fsus-Search-Corpus-Delta: ";
+            case FastHeaderId::ReferrerPolicy: return "Referrer-Policy: ";
             default: return {};
         }
     }
 
-    // Leave fast_headers_ and etag_inline_ uninitialized on construction: only populated lengths are read.
+    // Leave fast_headers_, etag_inline_, and digest_inline_ uninitialized on construction: only populated lengths are read.
     // etag_inline_ holds up to 104 B (covering 66 B quoted SHA-256 and 98 B quoted SHA-384 ETags)
-    // without spilling into Response::headers or consuming any of the 4 FastHeaderSlots.
+    // without spilling into Response::headers or consuming any of the 8 FastHeaderSlots.
+    // digest_inline_ holds a 64 B SHA-256 or 96 B SHA-384 lowercase hex corpus digest.
     std::array<FastHeaderSlot, kInlineFastHeaders> fast_headers_;
     std::uint8_t fast_header_count_ = 0;
-    std::uint16_t fast_header_mask_ = 0;
+    std::uint32_t fast_header_mask_ = 0;
     char etag_inline_[kInlineEtagMaxVal];
     std::uint8_t etag_inline_len_ = 0;
+    char digest_inline_[kInlineDigestMaxVal];
+    std::uint8_t digest_inline_len_ = 0;
+    FastHeaderId digest_inline_id_ = FastHeaderId::SearchCorpusDigest;
 
     [[nodiscard]] std::span<const FastHeaderSlot> fast_headers() const noexcept {
         return {fast_headers_.data(), fast_header_count_};
@@ -560,8 +805,17 @@ public:
     [[nodiscard]] std::string_view fast_etag() const noexcept {
         return {etag_inline_, etag_inline_len_};
     }
+    [[nodiscard]] std::string_view fast_digest() const noexcept {
+        return {digest_inline_, digest_inline_len_};
+    }
+    [[nodiscard]] FastHeaderId fast_digest_id() const noexcept {
+        return digest_inline_id_;
+    }
     [[nodiscard]] bool has_fast_content_encoding() const noexcept {
         return (fast_header_mask_ & (1u << static_cast<unsigned>(FastHeaderId::ContentEncoding))) != 0;
+    }
+    [[nodiscard]] bool has_fast_header(FastHeaderId id) const noexcept {
+        return (fast_header_mask_ & (1u << static_cast<unsigned>(id))) != 0;
     }
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept;
 
@@ -780,7 +1034,7 @@ public:
     };
     static_assert(std::is_trivially_copyable_v<MatchResult>);
 
-    [[nodiscard]] MatchResult match(Method method, std::string_view path, std::vector<std::pair<std::string, std::string>>& out_params) const;
+    [[nodiscard]] MatchResult match(Method method, std::string_view path, RouteParams& out_params) const;
     [[nodiscard]] bool is_nonblocking_fast_path(Method method, std::string_view path) const noexcept;
     [[nodiscard]] const WebSocketHandler* match_websocket(std::string_view path, bool& out_admin_only) const noexcept;
 
@@ -875,7 +1129,7 @@ struct RequestPipelineConfig {
 // Shared HTTP parsing helpers used by both HTTP/1.1 and HTTP/2 transports.
 [[nodiscard]] bool ascii_iequals(std::string_view a, std::string_view b) noexcept;
 [[nodiscard]] std::string_view trim_ows(std::string_view sv) noexcept;
-void parse_cookies(std::string_view raw, std::vector<std::pair<std::string, std::string>>& out);
+void parse_cookies(std::string_view raw, CookieParams& out);
 void assign_request_method(std::string_view m_str, Request& out_req);
 [[nodiscard]] bool assign_request_target(std::string_view target, Request& out_req);
 

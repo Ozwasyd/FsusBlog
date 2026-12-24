@@ -128,6 +128,7 @@ IngressEvent Ingress::accept(const FrameView& frame, HeaderBlockView& header) {
         return IngressEvent::HeaderBlock;
     }
     fragments_.clear();
+    if (fragments_.capacity() < hpack::MaxBlockBytes) fragments_.reserve(hpack::MaxBlockBytes);
     if (!fragment.empty()) fragments_.insert(fragments_.end(), fragment.begin(), fragment.end());
     pending_id_ = frame.stream_id;
     fragment_count_ = 1;

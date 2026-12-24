@@ -798,6 +798,40 @@ void test_low_level_primitives_and_crypto() {
         }
         check(crlf_ok, "SIMD find_crlfcrlf matches std::string_view::find across all boundaries and deceptive CRLFs");
 
+        bool line_ok = true;
+        for (std::size_t total = 0; total <= 80 && line_ok; ++total) {
+            std::string base(total, 'A');
+            for (std::size_t k = 0; k + 2 < total; k += 5) {
+                base[k] = '\r';
+                if (k + 1 < total) base[k + 1] = (k % 2 == 0) ? '\n' : 'X';
+            }
+            if (find_crlf(base, 0) != base.find("\r\n", 0)) line_ok = false;
+            for (std::size_t pos = 0; pos + 2 <= total && line_ok; ++pos) {
+                std::string s = base;
+                s[pos] = '\r';
+                s[pos + 1] = '\n';
+                for (std::size_t from : {std::size_t(0), pos > 1 ? pos - 1 : std::size_t(0), pos, pos + 1}) {
+                    if (from > s.size()) continue;
+                    if (find_crlf(s, from) != s.find("\r\n", from)) {
+                        line_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        const std::array<std::string_view, 4> line_tricky = {
+            "\r\r\n",
+            "0123456789abcde\r\n",
+            "0123456789abcdef\r\nHost: x\r\n",
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        };
+        for (auto tv : line_tricky) {
+            for (std::size_t from = 0; from <= tv.size() && line_ok; ++from) {
+                if (find_crlf(tv, from) != tv.find("\r\n", from)) line_ok = false;
+            }
+        }
+        check(line_ok, "SIMD find_crlf matches std::string_view::find across all boundaries and deceptive CRs");
+
         // SIMD to_lower_hex_into parity across lengths 0..64 (including 16B trace_id and 32B SHA-256)
         std::array<std::uint8_t, 64> raw{};
         for (std::size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<std::uint8_t>((i * 199 + 7) & 0xFFu);

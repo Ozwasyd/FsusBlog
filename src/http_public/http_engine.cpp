@@ -261,11 +261,13 @@ void fill_trace_id_in_place(std::string& out) {
         }
     };
     thread_local FastTracePrng prng;
-    out.resize(32);
     alignas(16) std::uint64_t words[2] = {prng.next(), prng.next()};
-    to_lower_hex_into(
-        out.data(),
-        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(words), 16));
+    out.resize_and_overwrite(32, [&](char* dst, std::size_t) noexcept {
+        to_lower_hex_into(
+            dst,
+            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(words), 16));
+        return 32;
+    });
 }
 
 [[nodiscard]] std::string_view guess_static_mime(std::string_view rel_path) noexcept {
@@ -1082,7 +1084,14 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         std::span<const std::uint8_t> raw = !resp.shared_body.empty()
             ? resp.shared_body
             : std::span<const std::uint8_t>(resp.owned_body);
-        if (raw.empty()) return false;
+        if (raw.empty()) {
+            if (resp.precompressed_gzip_body.empty()) return false;
+            resp.shared_body = resp.precompressed_gzip_body;
+            resp.set_header("Content-Encoding", "gzip");
+            resp.set_header("Vary", "Accept-Encoding");
+            server_stats.add(ServerStat::GzipServed);
+            return false;
+        }
 
         if (!resp.precompressed_gzip_body.empty() && resp.precompressed_gzip_body.size() < raw.size()) {
             resp.shared_body = resp.precompressed_gzip_body;
@@ -1094,8 +1103,8 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         }
 
         if (resp.allow_dynamic_gzip && dynamic_gzip_size_eligible(raw.size())) {
-            // Hard reactor CPU guard: never run >= 8 KiB dynamic DEFLATE synchronously on a network event loop thread!
-            if (req.on_reactor_thread && raw.size() >= 8192) {
+            // Keep DEFLATE off the reactor. Precompressed gzip still serves inline above.
+            if (req.on_reactor_thread) {
                 return true;
             }
             auto gz = zip::gzip_compress(raw, 1);
@@ -1786,6 +1795,25 @@ struct alignas(kCacheLine) ConnState {
     ConnState* h2_next = nullptr;
     std::shared_ptr<Request> pending_request;
     std::size_t pending_body_size = 0;
+    std::string last_h1_header_block;
+    std::size_t last_h1_content_len = 0;
+    bool last_h1_keep_alive = true;
+    std::string h1_resp_hdr_cache;
+    std::uint16_t h1_resp_trace_off = 0;
+    int h1_resp_status = 0;
+    std::size_t h1_resp_content_len = 0;
+    bool h1_resp_keep_alive = false;
+    bool h1_resp_https = false;
+    bool h1_resp_static_sec = false;
+    std::uint8_t h1_resp_ct = 0;
+    std::uint8_t h1_resp_fast_count = 0;
+    std::array<Response::FastHeaderSlot, Response::kInlineFastHeaders> h1_resp_fast{};
+    std::uint8_t h1_resp_etag_len = 0;
+    char h1_resp_etag[Response::kInlineEtagMaxVal]{};
+    std::uint8_t h1_resp_digest_len = 0;
+    std::uint8_t h1_resp_digest_id = 0;
+    char h1_resp_digest[Response::kInlineDigestMaxVal]{};
+    std::size_t h1_resp_alt_svc_size = 0;
     std::optional<std::stop_source> deferred_stop;
     std::shared_ptr<SocketWsConn> ws_conn;
     const WebSocketHandler* ws_handler = nullptr;
@@ -1826,6 +1854,24 @@ struct alignas(kCacheLine) ConnState {
         header_scan_from = 0;
         pending_request.reset();
         pending_body_size = 0;
+        if (last_h1_header_block.capacity() > 4096) std::string{}.swap(last_h1_header_block);
+        else last_h1_header_block.clear();
+        last_h1_content_len = 0;
+        last_h1_keep_alive = true;
+        if (h1_resp_hdr_cache.capacity() > 2048) std::string{}.swap(h1_resp_hdr_cache);
+        else h1_resp_hdr_cache.clear();
+        h1_resp_trace_off = 0;
+        h1_resp_status = 0;
+        h1_resp_content_len = 0;
+        h1_resp_keep_alive = false;
+        h1_resp_https = false;
+        h1_resp_static_sec = false;
+        h1_resp_ct = 0;
+        h1_resp_fast_count = 0;
+        h1_resp_etag_len = 0;
+        h1_resp_digest_len = 0;
+        h1_resp_digest_id = 0;
+        h1_resp_alt_svc_size = 0;
         if (resp_header_bytes.capacity() > 8192) std::string{}.swap(resp_header_bytes);
         else resp_header_bytes.clear();
         active_resp = Response{};
@@ -1978,8 +2024,40 @@ alignas(16) constexpr std::array<std::uint8_t, 16> kH1TokenHiBit = {
 
 // Single-pass SIMD-framed HTTP/1.x request parser operating directly over any contiguous view
 // (either stack rbuf on the L1-hot zero-copy fast path, or cs.in_buf for fragmented/large inputs).
-ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail,
+ParseStep finish_http1_headers(ConnState& cs, const char* base, std::size_t avail,
+                              std::size_t hdr_end, std::size_t content_len,
                               std::size_t& out_consumed, Request& out_req) {
+    cs.header_scan_from = 0;
+    const std::size_t total_needed = hdr_end + 4 + content_len;
+    if (avail < total_needed) {
+        out_consumed = hdr_end + 4;
+        cs.pending_body_size = content_len;
+        return ParseStep::AwaitBody;
+    }
+    if (content_len > 0) {
+        const auto* bstart = reinterpret_cast<const std::uint8_t*>(base + hdr_end + 4);
+        out_req.body.assign(bstart, bstart + content_len);
+    }
+    out_consumed = total_needed;
+    return ParseStep::Ready;
+}
+
+void remember_http1_headers(ConnState& cs, std::string_view hdr_block,
+                            std::size_t content_len) {
+    if (!cs.keep_alive) {
+        cs.last_h1_header_block.clear();
+        cs.last_h1_content_len = 0;
+        cs.last_h1_keep_alive = false;
+        return;
+    }
+    cs.last_h1_header_block.assign(hdr_block);
+    cs.last_h1_content_len = content_len;
+    cs.last_h1_keep_alive = true;
+}
+
+ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail,
+                              std::size_t& out_consumed, Request& out_req,
+                              bool allow_identical_header_skip) {
     const std::string_view sv(base, avail);
     const auto hdr_end = find_crlfcrlf(sv, cs.header_scan_from);
     if (hdr_end == std::string_view::npos) {
@@ -1990,7 +2068,22 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
     if (hdr_end > kMaxHttpHeaderBytes) [[unlikely]] return ParseStep::BadRequest;
 
     const std::string_view hdr_block = sv.substr(0, hdr_end);
-    const std::size_t line_end = hdr_block.find("\r\n");
+    if (allow_identical_header_skip &&
+        !cs.last_h1_header_block.empty() &&
+        cs.last_h1_header_block.size() == hdr_block.size() &&
+        std::memcmp(cs.last_h1_header_block.data(), hdr_block.data(), hdr_block.size()) == 0 &&
+        out_req.headers_indexed() && !out_req.path.empty()) {
+        out_req.trace_id.clear();
+        out_req.body.recycle_request();
+        out_req.on_reactor_thread = false;
+        out_req.bulk_export_stop = {};
+        out_req.bulk_export_send_used = nullptr;
+        out_req.allow_deferred_response = false;
+        cs.keep_alive = cs.last_h1_keep_alive;
+        return finish_http1_headers(cs, base, avail, hdr_end, cs.last_h1_content_len,
+                                    out_consumed, out_req);
+    }
+    const std::size_t line_end = find_crlf(hdr_block);
     const std::string_view req_line = (line_end == std::string_view::npos) ? hdr_block : hdr_block.substr(0, line_end);
 
     const bool fast_get = (req_line.size() >= 14 && std::memcmp(req_line.data(), "GET ", 4) == 0);
@@ -2019,16 +2112,23 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
     if (target.empty() || target[0] != '/') [[unlikely]] return ParseStep::BadRequest;
 
     // Recycle BOTH out_req.headers vector storage AND inner std::string/route_params capacities in place!
-    out_req.reset_non_headers_for_reuse(true);
+    out_req.reset_http1_parse_for_reuse();
     const std::size_t prev_hdr_cnt = out_req.headers.size();
     if (out_req.headers.capacity() < 16) out_req.headers.reserve(16);
-    out_req.remote_ip.assign(cs.remote_ip);
+    assign_if_changed(out_req.remote_ip, cs.remote_ip);
     out_req.remote_ipv4 = cs.remote_ipv4;
     out_req.has_remote_ipv4 = cs.has_ipv4;
     out_req.peer_is_loopback = cs.is_loopback;
+    if (cs.tls) {
+        assign_if_changed(out_req.scheme, "https");
+        out_req.is_https = true;
+    } else {
+        assign_if_changed(out_req.scheme, "http");
+        out_req.is_https = false;
+    }
     if (fast_get) [[likely]] {
         out_req.method = Method::Get;
-        out_req.raw_method.assign("GET", 3);
+        assign_if_changed(out_req.raw_method, "GET");
     } else {
         assign_request_method(m_str, out_req);
     }
@@ -2046,16 +2146,25 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
 
     std::size_t pos = (line_end == std::string_view::npos) ? hdr_block.size() : line_end + 2;
     std::size_t hdr_idx = 0;
+    std::size_t prev_cookie_headers = 0;
+    for (std::size_t i = 0; i < prev_hdr_cnt; ++i) {
+        if (out_req.headers[i].name.size() == 6 && ascii_iequals(out_req.headers[i].name, "Cookie")) {
+            ++prev_cookie_headers;
+        }
+    }
+    std::size_t cookie_headers = 0;
+    bool cookie_headers_same = !out_req.cookies.empty() && prev_cookie_headers != 0;
     while (pos < hdr_block.size()) {
-        const std::size_t nl = hdr_block.find("\r\n", pos);
+        const std::size_t nl = find_crlf(hdr_block, pos);
         const std::string_view line = (nl == std::string_view::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, nl - pos);
         pos = (nl == std::string_view::npos) ? hdr_block.size() : nl + 2;
         if (line.empty()) continue;
-        const auto col = line.find(':');
-        if (col == std::string_view::npos || col == 0) [[unlikely]] {
+        const auto* colon = static_cast<const char*>(std::memchr(line.data(), ':', line.size()));
+        if (colon == nullptr || colon == line.data()) [[unlikely]] {
             out_req.headers.resize(hdr_idx);
             return ParseStep::BadRequest;
         }
+        const auto col = static_cast<std::size_t>(colon - line.data());
         const std::string_view hname = line.substr(0, col);
         const std::string_view hval = trim_ows(line.substr(col + 1));
         // RFC 9112 §5.1 / §5.5 anti-smuggling fail-closed validation:
@@ -2072,7 +2181,7 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
                 if (ascii_iequals(hname, "Host")) {
                     if (has_host) [[unlikely]] { out_req.headers.resize(hdr_idx); return ParseStep::BadRequest; }
                     has_host = true;
-                    out_req.host.assign(hval);
+                    assign_if_changed(out_req.host, hval);
                     fast_slot = 0;
                 }
                 break;
@@ -2081,7 +2190,17 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
                 break;
             case 6:
                 if (ascii_iequals(hname, "Cookie")) {
-                    parse_cookies(hval, out_req.cookies);
+                    if (cookie_headers_same) {
+                        if (hdr_idx >= prev_hdr_cnt ||
+                            out_req.headers[hdr_idx].name.size() != 6 ||
+                            !ascii_iequals(out_req.headers[hdr_idx].name, "Cookie") ||
+                            out_req.headers[hdr_idx].value.size() != hval.size() ||
+                            (!hval.empty() &&
+                             std::memcmp(out_req.headers[hdr_idx].value.data(), hval.data(), hval.size()) != 0)) {
+                            cookie_headers_same = false;
+                        }
+                    }
+                    ++cookie_headers;
                     fast_slot = 2;
                 } else if (ascii_iequals(hname, "Origin")) {
                     fast_slot = 3;
@@ -2168,8 +2287,8 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
         }
         if (hdr_idx < prev_hdr_cnt) {
             auto& slot = out_req.headers[hdr_idx];
-            slot.name.assign(hname);
-            slot.value.assign(hval);
+            assign_if_changed(slot.name, hname);
+            assign_if_changed(slot.value, hval);
         } else {
             out_req.headers.emplace_back(std::string(hname), std::string(hval));
         }
@@ -2183,23 +2302,23 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
         }
     }
     if (hdr_idx < prev_hdr_cnt) out_req.headers.resize(hdr_idx);
+    if (cookie_headers == 0) {
+        out_req.cookies.clear();
+    } else if (!cookie_headers_same || cookie_headers != prev_cookie_headers) {
+        out_req.cookies.clear();
+        for (const auto& header : out_req.headers) {
+            if (header.name.size() == 6 && ascii_iequals(header.name, "Cookie")) {
+                parse_cookies(header.value, out_req.cookies);
+            }
+        }
+    }
     out_req.mark_headers_indexed();
 
+    if (!has_host) out_req.host.clear();
     if (is_http11 && out_req.host.empty()) [[unlikely]] return ParseStep::BadRequest;
 
-    cs.header_scan_from = 0;
-    const std::size_t total_needed = hdr_end + 4 + content_len;
-    if (avail < total_needed) {
-        out_consumed = hdr_end + 4;
-        cs.pending_body_size = content_len;
-        return ParseStep::AwaitBody;
-    }
-    if (content_len > 0) {
-        const auto* bstart = reinterpret_cast<const std::uint8_t*>(base + hdr_end + 4);
-        out_req.body.assign(bstart, bstart + content_len);
-    }
-    out_consumed = total_needed;
-    return ParseStep::Ready;
+    remember_http1_headers(cs, hdr_block, content_len);
+    return finish_http1_headers(cs, base, avail, hdr_end, content_len, out_consumed, out_req);
 }
 
 // Only the next receive window can grow the allocation. In particular, a
@@ -2363,6 +2482,11 @@ inline constexpr std::string_view kStaticSecBlockH1 =
         if (!put_raw(etag.data(), etag.size())) return 0;
         if (!put_raw("\r\n", 2)) return 0;
     }
+    if (const auto digest = resp.fast_digest(); !digest.empty()) {
+        if (!put_sv(Response::fast_header_h1_prefix(resp.fast_digest_id()))) return 0;
+        if (!put_raw(digest.data(), digest.size())) return 0;
+        if (!put_raw("\r\n", 2)) return 0;
+    }
 
     if (!resp.headers.empty()) {
         for (const auto& h : resp.headers) {
@@ -2386,7 +2510,16 @@ inline constexpr std::string_view kStaticSecBlockH1 =
             if (!put_raw(req.trace_id.data(), req.trace_id.size())) return 0;
             if (!put_raw("\r\n", 2)) return 0;
         }
-        if (!put_sv(kStaticSecBlockH1)) return 0;
+        if (!resp.has_fast_header(Response::FastHeaderId::ReferrerPolicy)) {
+            if (!put_sv(kStaticSecBlockH1)) return 0;
+        } else {
+            if (!put_raw("X-Content-Type-Options: nosniff\r\n", 33)) return 0;
+            if (!put_raw("X-Frame-Options: DENY\r\n", 23)) return 0;
+            if (!put_raw("Permissions-Policy: camera=(), microphone=(), geolocation=()\r\n", 61)) return 0;
+            if (!put_raw("Content-Security-Policy: ", 25)) return 0;
+            if (!put_sv(kStaticCspHeader)) return 0;
+            if (!put_raw("\r\n", 2)) return 0;
+        }
         if (req.is_https) {
             if (!put_raw("Strict-Transport-Security: ", 27)) return 0;
             if (!put_sv(kStaticHstsHeader)) return 0;
@@ -2395,6 +2528,95 @@ inline constexpr std::string_view kStaticSecBlockH1 =
     }
     if (!put_raw("\r\n", 2)) return 0;
     return static_cast<std::size_t>(p - dst);
+}
+
+[[nodiscard]] std::size_t response_content_length(const Response& resp) noexcept {
+    if (resp.has_sendfile()) return resp.sendfile_length();
+    if (!resp.shared_body.empty()) return resp.shared_body.size();
+    return resp.owned_body.size();
+}
+
+[[nodiscard]] bool h1_resp_cache_matches(const ConnState& cs, const Request& req, const Response& resp,
+                                         bool keep_alive, std::string_view alt_svc) noexcept {
+    if (cs.h1_resp_hdr_cache.empty() || req.trace_id.size() != 32 || !resp.headers.empty() ||
+        resp.content_type_kind() == Response::ContentTypeKind::Custom) {
+        return false;
+    }
+    if (cs.h1_resp_status != resp.status || cs.h1_resp_content_len != response_content_length(resp) ||
+        cs.h1_resp_keep_alive != keep_alive || cs.h1_resp_https != req.is_https ||
+        cs.h1_resp_static_sec != resp.use_static_security_headers ||
+        cs.h1_resp_ct != static_cast<std::uint8_t>(resp.content_type_kind()) ||
+        cs.h1_resp_alt_svc_size != alt_svc.size()) {
+        return false;
+    }
+    const auto fast = resp.fast_headers();
+    if (cs.h1_resp_fast_count != fast.size()) return false;
+    for (std::size_t i = 0; i < fast.size(); ++i) {
+        if (cs.h1_resp_fast[i].id != fast[i].id || cs.h1_resp_fast[i].len != fast[i].len ||
+            (fast[i].len != 0 &&
+             std::memcmp(cs.h1_resp_fast[i].val, fast[i].val, fast[i].len) != 0)) {
+            return false;
+        }
+    }
+    const auto etag = resp.fast_etag();
+    if (cs.h1_resp_etag_len != etag.size() ||
+        (etag.size() != 0 && std::memcmp(cs.h1_resp_etag, etag.data(), etag.size()) != 0)) {
+        return false;
+    }
+    const auto digest = resp.fast_digest();
+    if (cs.h1_resp_digest_len != digest.size() ||
+        (digest.size() != 0 &&
+         (cs.h1_resp_digest_id != static_cast<std::uint8_t>(resp.fast_digest_id()) ||
+          std::memcmp(cs.h1_resp_digest, digest.data(), digest.size()) != 0))) {
+        return false;
+    }
+    return cs.h1_resp_trace_off + 32 <= cs.h1_resp_hdr_cache.size();
+}
+
+void remember_h1_resp_cache(ConnState& cs, const Request& req, const Response& resp, bool keep_alive,
+                            std::string_view alt_svc, std::string_view serialized) {
+    cs.h1_resp_hdr_cache.clear();
+    if (req.trace_id.size() != 32 || !resp.headers.empty() ||
+        resp.content_type_kind() == Response::ContentTypeKind::Custom ||
+        serialized.size() > 2048) {
+        return;
+    }
+    constexpr std::string_view kTracePrefix = "X-Fsus-Trace-Id: ";
+    const auto pos = serialized.find(kTracePrefix);
+    if (pos == std::string_view::npos || pos + kTracePrefix.size() + 32 > serialized.size()) return;
+    cs.h1_resp_hdr_cache.assign(serialized);
+    cs.h1_resp_trace_off = static_cast<std::uint16_t>(pos + kTracePrefix.size());
+    cs.h1_resp_status = resp.status;
+    cs.h1_resp_content_len = response_content_length(resp);
+    cs.h1_resp_keep_alive = keep_alive;
+    cs.h1_resp_https = req.is_https;
+    cs.h1_resp_static_sec = resp.use_static_security_headers;
+    cs.h1_resp_ct = static_cast<std::uint8_t>(resp.content_type_kind());
+    const auto fast = resp.fast_headers();
+    cs.h1_resp_fast_count = static_cast<std::uint8_t>(fast.size());
+    for (std::size_t i = 0; i < fast.size(); ++i) cs.h1_resp_fast[i] = fast[i];
+    const auto etag = resp.fast_etag();
+    cs.h1_resp_etag_len = static_cast<std::uint8_t>(etag.size());
+    if (!etag.empty()) std::memcpy(cs.h1_resp_etag, etag.data(), etag.size());
+    const auto digest = resp.fast_digest();
+    cs.h1_resp_digest_len = static_cast<std::uint8_t>(digest.size());
+    cs.h1_resp_digest_id = static_cast<std::uint8_t>(resp.fast_digest_id());
+    if (!digest.empty()) std::memcpy(cs.h1_resp_digest, digest.data(), digest.size());
+    cs.h1_resp_alt_svc_size = alt_svc.size();
+}
+
+[[nodiscard]] std::size_t serialize_http_headers_cached(
+    ConnState& cs, const Request& req, const Response& resp, bool keep_alive,
+    std::string_view alt_svc, char* dst, std::size_t dst_cap) {
+    if (h1_resp_cache_matches(cs, req, resp, keep_alive, alt_svc) &&
+        cs.h1_resp_hdr_cache.size() <= dst_cap) {
+        std::memcpy(dst, cs.h1_resp_hdr_cache.data(), cs.h1_resp_hdr_cache.size());
+        std::memcpy(dst + cs.h1_resp_trace_off, req.trace_id.data(), 32);
+        return cs.h1_resp_hdr_cache.size();
+    }
+    const auto len = serialize_http_headers_fast(req, resp, keep_alive, alt_svc, dst, dst_cap);
+    if (len != 0) remember_h1_resp_cache(cs, req, resp, keep_alive, alt_svc, {dst, len});
+    return len;
 }
 
 void serialize_http_headers_into(const Request& req, const Response& resp, bool keep_alive,
@@ -2451,9 +2673,16 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
         out.append(etag.data(), etag.size());
         out.append("\r\n", 2);
     }
+    if (const auto digest = resp.fast_digest(); !digest.empty()) {
+        const auto pfx = Response::fast_header_h1_prefix(resp.fast_digest_id());
+        out.append(pfx.data(), pfx.size());
+        out.append(digest.data(), digest.size());
+        out.append("\r\n", 2);
+    }
 
     bool has_trace = false, has_alt_svc = false;
-    bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
+    bool ov_nosniff = false, ov_xfo = false, ov_ref = resp.has_fast_header(Response::FastHeaderId::ReferrerPolicy);
+    bool ov_perm = false, ov_csp = false, ov_hsts = false;
     if (!resp.headers.empty()) {
         for (const auto& h : resp.headers) {
             const std::size_t hlen = h.name.size();
@@ -3585,7 +3814,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             std::vector<std::shared_ptr<Request>> req_free_pool;
             req_free_pool.reserve(kMaxReqFreePool);
+            std::uint64_t reusable_req_owner = 0;
             auto acquire_work_req = [&](Request& src) -> std::shared_ptr<Request> {
+                reusable_req_owner = 0;
                 if (!req_free_pool.empty()) {
                     auto ptr = std::move(req_free_pool.back());
                     req_free_pool.pop_back();
@@ -4168,8 +4399,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
 
                 alignas(64) char tx_buf[4096];
-                std::size_t hdr_len = serialize_http_headers_fast(
-                    req, resp, cs.keep_alive, impl_->alt_svc_header, tx_buf, sizeof(tx_buf));
+                std::size_t hdr_len = serialize_http_headers_cached(
+                    cs, req, resp, cs.keep_alive, impl_->alt_svc_header, tx_buf, sizeof(tx_buf));
                 const char* hdr_ptr = tx_buf;
                 bool used_heap_hdr = false;
                 if (hdr_len == 0) [[unlikely]] {
@@ -4430,12 +4661,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
                 const auto dispatch = [&](std::uint32_t stream_id, Request& request) -> std::optional<Response> {
                     impl_->server_stats.add(ServerStat::H2Streams);
-                    request.remote_ip = cs.remote_ip;
+                    assign_if_changed(request.remote_ip, cs.remote_ip);
                     request.remote_ipv4 = cs.remote_ipv4;
                     request.has_remote_ipv4 = cs.has_ipv4;
                     request.peer_is_loopback = cs.is_loopback;
                     if (cs.tls) {
-                        request.scheme = "https";
+                        assign_if_changed(request.scheme, "https");
                         request.is_https = true;
                     }
                     auto matched = impl_->router.match(request.method, request.path, request.route_params);
@@ -4705,7 +4936,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 if (body.size() >= limit) return false;
                 if (!pipeline_scratch) pipeline_scratch = std::make_unique_for_overwrite<char[]>(TcpTls::kBurstPlaintext);
                 auto* dst = pipeline_scratch.get() + batch.bytes;
-                const auto hdr = serialize_http_headers_fast(req, resp, true, impl_->alt_svc_header, dst, limit - body.size());
+                const auto hdr = serialize_http_headers_cached(
+                    cs, req, resp, true, impl_->alt_svc_header, dst, limit - body.size());
                 if (!hdr) return false;
                 if (!body.empty()) std::memcpy(dst + hdr, body.data(), body.size());
                 batch.bytes += hdr + body.size();
@@ -4716,7 +4948,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             auto dispatch_parsed_http1 = [&](ConnState& cs, Request& req, std::int64_t now_ns, bool& stop_loop,
                                              HttpBatch& batch, bool more) -> bool {
                 if (cs.tls) {
-                    req.scheme = "https";
+                    assign_if_changed(req.scheme, "https");
                     req.is_https = true;
                 }
                 // WebSocket Upgrade (HTTP/1.1 only)
@@ -4865,7 +5097,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         upload_slot.release(cs.fd);
                         cs.pending_body_size = 0;
                     } else {
-                        step = try_parse_http_view(cs, input.data(), input.size(), consumed, req);
+                        const bool allow_identical_header_skip =
+                            reusable_req_owner == cs.conn_id && &req == &reusable_req;
+                        step = try_parse_http_view(cs, input.data(), input.size(), consumed, req,
+                                                   allow_identical_header_skip);
+                        if (step == ParseStep::Ready || step == ParseStep::AwaitBody) {
+                            reusable_req_owner = cs.conn_id;
+                        }
                         if (step == ParseStep::Incomplete || step == ParseStep::AwaitBody) {
                             if (step == ParseStep::AwaitBody) {
                                 cs.pending_request = acquire_work_req(req);
@@ -6260,11 +6498,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto make_dispatch = [&](H3PeerState& peer, std::int64_t now_ns) {
                     return [&, peer_ptr = &peer, now_ns](std::uint64_t stream_id, Request& request) -> std::optional<Response> {
                         H3PeerState& p = *peer_ptr;
-                        request.remote_ip = p.remote_ip;
+                        assign_if_changed(request.remote_ip, p.remote_ip);
                         request.remote_ipv4 = p.remote_ipv4;
                         request.has_remote_ipv4 = p.has_ipv4;
                         request.peer_is_loopback = p.is_loopback;
-                        request.scheme = "https";
+                        assign_if_changed(request.scheme, "https");
                         request.is_https = true;
                         auto matched = impl_->router.match(request.method, request.path, request.route_params);
                         const bool can_try_inline =

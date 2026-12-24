@@ -131,7 +131,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             return make_site_session_response(runtime.capabilities, *reader);
         }
         throw BusinessError(Rejection::Unauthorized, "Authentication required.");
-    }, {.rate_policy = RatePolicy::Query, .nonblocking_fast_path = true});
+    }, {.rate_policy = RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
 
     router.add(Method::Get, wire::routes::SiteRefreshAuthority, [&runtime](const http::Request& req) {
         const auto& caps = runtime.capabilities;
@@ -149,7 +149,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             resp.set_header(wire::headers::SitePasskeyAvailable, site_passkey_configured(caps) ? "1" : "0");
         }
         return resp;
-    }, {.rate_policy = RatePolicy::Query, .nonblocking_fast_path = true});
+    }, {.rate_policy = RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
 
     add_admin_cached_route(router, runtime, Method::Get, wire::routes::AuthoringSession, [](const AuthenticatedActor& admin, const http::Request&) {
         wire::Session s{admin.handle_or_name, admin.generation, true};

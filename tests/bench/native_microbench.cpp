@@ -24,6 +24,7 @@ import fsus.http3.connection;
 import fsus.quic.wire;
 import fsus.quic.connection;
 import fsus.markdown;
+import fsus.server.context;
 import fsus.test.http;
 
 using namespace fsus;
@@ -115,7 +116,7 @@ void run_transport_benchmarks() {
         const auto size = request.route_i32("size").value_or(0);
         if (size != 1536 && size != 48 * 1024) return http::Response::text("Bad size", 400);
         return http::Response::aeds_shared(body, std::span(*body).first(size));
-    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
     http::RequestPipelineConfig cfg;
     cfg.enable_http2 = true;
     cfg.enable_tcp_tls = true;
@@ -231,7 +232,7 @@ void run_http1_benchmarks() {
         const auto id = static_cast<std::size_t>(req.route_i32("id").value_or(-1));
         if (id >= max_depth || !req.on_reactor_thread) return http::Response::text("Invalid page", 400);
         return http::Response::aeds_shared(data, std::span(*data).subspan(id * page, page));
-    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
     router.add(http::Method::Post, "/upload/{bytes:int}", [data](const http::Request& req) {
         const auto size = static_cast<std::size_t>(req.route_i32("bytes").value_or(-1));
         if (size > data->size() || req.on_reactor_thread ||
@@ -391,10 +392,10 @@ void run_tls_fairness_benchmarks() {
     http::Router router;
     router.add(http::Method::Get, "/bulk", [body](const http::Request&) {
         return http::Response::aeds_shared(body, *body);
-    }, {.nonblocking_fast_path = true});
+    }, {.nonblocking_fast_path = true, .noexcept_fast_path = true});
     router.add(http::Method::Get, "/probe", [body](const http::Request&) {
         return http::Response::aeds_shared(body, std::span(*body).first(probe_size));
-    }, {.nonblocking_fast_path = true});
+    }, {.nonblocking_fast_path = true, .noexcept_fast_path = true});
     http::RequestPipelineConfig cfg;
     cfg.enable_tcp_tls = true;
     cfg.tls_pq_only = true;
@@ -768,7 +769,7 @@ void run_http3_udp_benchmarks(UdpWorkload mode) {
         if (index < 0 || index > static_cast<int>(depth_limit)) return http::Response::text("Bad index", 400);
         const auto size = index == static_cast<int>(depth_limit) ? bulk : 1536;
         return http::Response::aeds_shared(content, std::span(*content).subspan(index, size));
-    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
     if (uploading) {
         router.add(http::Method::Post, "/upload/{bytes:int}", [content](const http::Request& req) {
             const auto size = static_cast<std::size_t>(req.route_i32("bytes").value_or(-1));
@@ -1553,7 +1554,7 @@ void run_microbenchmarks() {
     r.add(http::Method::Get, "/api/binary/article/{id:int}.aeds", dummy_h);
     r.add(http::Method::Get, "/api/v2/public/search.aeds", dummy_h);
     r.add(http::Method::Get, "/public-media/{articleId:int}/{publicationId:long}/{digest}", dummy_h);
-    std::vector<std::pair<std::string, std::string>> params;
+    http::RouteParams params;
     t0 = monotonic_ns();
     for (int i = 0; i < 200000; ++i) {
         auto m = r.match(http::Method::Get, "/api/binary/article/12345.aeds", params);
@@ -1731,6 +1732,782 @@ void run_search_worker_compare() {
                              samples[0][1], samples[1][1], samples[0][1] / samples[1][1]);
 }
 
+void set_bench_article_text(contracts::PublishedArticleRecord& article, std::string title) {
+    article.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+        contracts::PublishedRevisionText{std::move(title), {}, {}});
+}
+
+void run_gzip_page_benchmarks() {
+    for (const std::size_t size : {4096, 65536, 262144, 1048576}) {
+        std::vector<std::uint8_t> raw(size);
+        for (std::size_t i = 0; i < size; ++i) raw[i] = static_cast<std::uint8_t>((i * 17) ^ (i >> 5));
+        const auto gz = zip::gzip_compress(raw, 1);
+        if (gz.size() + 64 >= raw.size()) throw std::runtime_error("gzip page fixture was not profitable");
+        const auto count = std::max<std::size_t>(8, (8 * 1024 * 1024) / size);
+        std::vector<std::uint8_t> copy(gz.size());
+        const auto copy_start = monotonic_ns();
+        for (std::size_t i = 0; i < count; ++i) {
+            std::memcpy(copy.data(), gz.data(), gz.size());
+            copy[i % copy.size()] ^= 0;
+        }
+        const auto copy_ns = static_cast<double>(monotonic_ns() - copy_start) / count;
+        const auto gz_start = monotonic_ns();
+        std::size_t sink = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            sink += zip::gzip_compress(raw, 1).size();
+        }
+        const auto gz_ns = static_cast<double>(monotonic_ns() - gz_start) / count;
+        if (sink == 0) throw std::runtime_error("gzip page benchmark produced no output");
+        std::cout << std::format("GzipPage bytes={} gzip_bytes={} n={} copy={:.1f} ns gzip={:.1f} ns ratio={:.2f}x\n",
+            size, gz.size(), count, copy_ns, gz_ns, gz_ns / copy_ns);
+    }
+}
+
+void run_related_put_benchmarks() {
+    server::RelatedReadingLru lru;
+    std::vector<std::shared_ptr<const server::PrecompressedBlob>> blobs;
+    blobs.reserve(256);
+    for (int i = 1; i <= 256; ++i) {
+        auto blob = std::make_shared<server::PrecompressedBlob>();
+        blob->raw.assign(64, static_cast<std::uint8_t>(i));
+        blobs.push_back(blob);
+        lru.put_blob(i, blob);
+    }
+    constexpr int kIters = 200'000;
+    const auto start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const int id = (i % 256) + 1;
+        lru.put_blob(id, blobs[static_cast<std::size_t>(id - 1)]);
+    }
+    const auto ns = static_cast<double>(monotonic_ns() - start) / kIters;
+    if (!lru.get(256)) throw std::runtime_error("related LRU put lost a resident entry");
+    std::cout << std::format("RelatedPut entries=256 n={} {:.1f} ns/op\n", kIters, ns);
+}
+
+void run_related_get_benchmarks() {
+    server::RelatedReadingLru lru;
+    for (int i = 1; i <= 256; ++i) {
+        auto blob = std::make_shared<server::PrecompressedBlob>();
+        blob->raw.assign(64, static_cast<std::uint8_t>(i));
+        lru.put_blob(i, blob);
+    }
+    constexpr int kIters = 2'000'000;
+    std::size_t shared_sink = 0;
+    const auto shared_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const int id = (i % 256) + 1;
+        auto hit = lru.try_get_blob_nonblocking(id);
+        if (!hit) throw std::runtime_error("related LRU shared get missed a resident entry");
+        shared_sink += hit->raw.size();
+    }
+    const auto shared_ns = static_cast<double>(monotonic_ns() - shared_start) / kIters;
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const int id = (i % 256) + 1;
+        auto hit = lru.try_borrow_nonblocking(id);
+        if (!hit) throw std::runtime_error("related LRU borrow missed a resident entry");
+        borrow_sink += hit.get()->raw.size();
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kIters;
+    if (shared_sink == 0 || borrow_sink == 0) throw std::runtime_error("related LRU get produced no bytes");
+    std::cout << std::format("RelatedGet entries=256 n={} shared={:.1f} ns borrow={:.1f} ns\n",
+                             kIters, shared_ns, borrow_ns);
+}
+
+void run_filtered_get_benchmarks() {
+    server::FilteredListFrameCache cache;
+    std::vector<server::FilteredListFrameCache::Key> keys;
+    std::vector<std::string> scopes;
+    scopes.reserve(256);
+    keys.reserve(64);
+    std::array<bool, 64> occupied{};
+    for (int i = 0; keys.size() < 64 && i < 4096; ++i) {
+        scopes.push_back("archive|latest|filtered-get|" + std::to_string(i));
+        server::FilteredListFrameCache::Key key{scopes.back(), 0, 20, {}, {}};
+        const std::size_t slot = key.hash() & 63u;
+        if (occupied[slot]) continue;
+        occupied[slot] = true;
+        keys.push_back(key);
+        (void)cache.add(key, std::vector<std::uint8_t>(64, static_cast<std::uint8_t>(keys.size())));
+    }
+    if (keys.size() != 64) throw std::runtime_error("filtered list fixture could not fill every slot");
+    constexpr int kIters = 2'000'000;
+    std::size_t shared_sink = 0;
+    const auto shared_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const auto& key = keys[static_cast<std::size_t>(i) & 63u];
+        auto hit = cache.find(key);
+        auto owner = cache.find_owner(key);
+        if (!hit || !owner) throw std::runtime_error("filtered list shared get missed a resident entry");
+        shared_sink += hit->size();
+    }
+    const auto shared_ns = static_cast<double>(monotonic_ns() - shared_start) / kIters;
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        auto hit = cache.try_borrow(keys[static_cast<std::size_t>(i) & 63u]);
+        if (!hit) throw std::runtime_error("filtered list borrow missed a resident entry");
+        borrow_sink += hit.frame()->size();
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kIters;
+    if (shared_sink == 0 || borrow_sink == 0) throw std::runtime_error("filtered list get produced no bytes");
+    constexpr int kAdmitIters = 200'000;
+    std::size_t admit_shared_sink = 0;
+    const auto admit_shared_start = monotonic_ns();
+    for (int i = 0; i < kAdmitIters; ++i) {
+        const auto& key = keys[static_cast<std::size_t>(i) & 63u];
+        auto stored = cache.add(key, std::vector<std::uint8_t>(64, static_cast<std::uint8_t>(i)));
+        auto owner = cache.find_owner(key);
+        if (!stored || !owner) throw std::runtime_error("filtered list shared admit missed a resident entry");
+        admit_shared_sink += stored->size();
+    }
+    const auto admit_shared_ns = static_cast<double>(monotonic_ns() - admit_shared_start) / kAdmitIters;
+    std::size_t admit_borrow_sink = 0;
+    const auto admit_borrow_start = monotonic_ns();
+    for (int i = 0; i < kAdmitIters; ++i) {
+        const auto& key = keys[static_cast<std::size_t>(i) & 63u];
+        (void)cache.add(key, std::vector<std::uint8_t>(64, static_cast<std::uint8_t>(i)));
+        auto hit = cache.try_borrow(key);
+        if (!hit) throw std::runtime_error("filtered list borrow admit missed a resident entry");
+        admit_borrow_sink += hit.frame()->size();
+    }
+    const auto admit_borrow_ns = static_cast<double>(monotonic_ns() - admit_borrow_start) / kAdmitIters;
+    if (admit_shared_sink == 0 || admit_borrow_sink == 0) {
+        throw std::runtime_error("filtered list admit produced no bytes");
+    }
+    std::cout << std::format(
+        "FilteredGet slots=64 n={} shared={:.1f} ns borrow={:.1f} ns admit_shared={:.1f} ns admit_borrow={:.1f} ns\n",
+        kIters, shared_ns, borrow_ns, admit_shared_ns, admit_borrow_ns);
+}
+
+void run_neighbor_encode_benchmarks() {
+    contracts::PublishedArticleRecord prev{};
+    contracts::PublishedArticleRecord next{};
+    prev.id = 2;
+    next.id = 1;
+    prev.created_at_ms = 2;
+    next.created_at_ms = 1;
+    set_bench_article_text(prev, "Previous neighbor title");
+    set_bench_article_text(next, "Next neighbor title");
+    const auto chronological = [](const contracts::PublishedArticleRecord& article) {
+        return contracts::RelatedReadingEntry{
+            article.id, article.created_at_ms, article.title(), std::nullopt, "chronological"};
+    };
+    const auto encoded = contracts::encode_related_reading_frame(
+        1, chronological(prev), chronological(next), {});
+    constexpr int kIters = 500'000;
+    std::size_t encode_sink = 0;
+    const auto encode_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        encode_sink += contracts::encode_related_reading_frame(
+            1, chronological(prev), chronological(next), {}).size();
+    }
+    const auto encode_ns = static_cast<double>(monotonic_ns() - encode_start) / kIters;
+    std::vector<std::uint8_t> borrowed(encoded.size());
+    std::size_t borrow_sink = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        std::memcpy(borrowed.data(), encoded.data(), encoded.size());
+        borrow_sink += borrowed.size();
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kIters;
+    if (encode_sink == 0 || borrow_sink == 0) throw std::runtime_error("neighbor encode benchmark produced no output");
+    std::cout << std::format("NeighborEncode n={} encode={:.1f} ns borrow={:.1f} ns bytes={}\n",
+        kIters, encode_ns, borrow_ns, encoded.size());
+}
+
+void run_cold_lookup_benchmarks() {
+    server::ColdArticleCache cache(32 * 1024 * 1024);
+    const auto shard_of = [](int id) {
+        return static_cast<std::size_t>(static_cast<std::uint32_t>(id) * 2654435761u) &
+            (server::ColdArticleCache::NumShards - 1);
+    };
+    std::vector<int> ids;
+    const auto target = shard_of(1000);
+    for (int id = 1000; ids.size() < 256; ++id) {
+        if (shard_of(id) == target) ids.push_back(id);
+    }
+    for (int id : ids) {
+        (void)cache.get_or_render(id, server::ArticleArtifactFormat::Aeds, [] {
+            auto art = std::make_shared<server::PublishedArticleArtifact>();
+            art->detail_aeds = {1, 2, 3, 4};
+            return art;
+        });
+    }
+    constexpr int kIters = 2'000'000;
+    std::uint64_t shared_hits = 0;
+    const auto shared_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const int id = ids[static_cast<std::size_t>(i) & 255];
+        shared_hits += cache.try_get_nonblocking(id, server::ArticleArtifactFormat::Aeds) ? 1u : 0u;
+    }
+    const auto shared_ns = static_cast<double>(monotonic_ns() - shared_start) / kIters;
+    std::uint64_t borrow_hits = 0;
+    const auto borrow_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const int id = ids[static_cast<std::size_t>(i) & 255];
+        borrow_hits += cache.try_borrow_nonblocking(id, server::ArticleArtifactFormat::Aeds) ? 1u : 0u;
+    }
+    const auto borrow_ns = static_cast<double>(monotonic_ns() - borrow_start) / kIters;
+    if (shared_hits != static_cast<std::uint64_t>(kIters) || borrow_hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("cold lookup missed a resident shard entry");
+    }
+    std::cout << std::format("ColdLookup shard_entries=256 n={} shared={:.2f} ns borrow={:.2f} ns hits={}\n",
+                             kIters, shared_ns, borrow_ns, borrow_hits);
+}
+
+void run_route_match_benchmarks() {
+    http::Router router;
+    router.add(http::Method::Get, "/api/binary/article/{id:int}.aeds",
+               [](const http::Request&) { return http::Response::text("ok"); });
+    router.add(http::Method::Get, "/blob/{size:int}",
+               [](const http::Request&) { return http::Response::text("ok"); });
+    std::array<std::string, 256> changing;
+    for (std::size_t i = 0; i < changing.size(); ++i) {
+        changing[i] = std::format("/api/binary/article/{}.aeds", 1000 + i);
+    }
+    const std::string stable = "/blob/1536";
+    http::RouteParams params;
+    params.reserve(4);
+    constexpr int kIters = 2'000'000;
+    std::uint64_t stable_hits = 0;
+    const auto stable_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const auto matched = router.match(http::Method::Get, stable, params);
+        stable_hits += matched.handler != nullptr && params.size() == 1 && params.value(0, stable) == "1536" ? 1u : 0u;
+    }
+    const auto stable_ns = static_cast<double>(monotonic_ns() - stable_start) / kIters;
+    std::uint64_t changing_hits = 0;
+    const auto changing_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const auto& path = changing[static_cast<std::size_t>(i) & 255];
+        const auto matched = router.match(http::Method::Get, path, params);
+        changing_hits += matched.handler != nullptr && params.size() == 1 && !params.value(0, path).empty() ? 1u : 0u;
+    }
+    const auto changing_ns = static_cast<double>(monotonic_ns() - changing_start) / kIters;
+    if (stable_hits != static_cast<std::uint64_t>(kIters) || changing_hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("route match missed a parameterized path");
+    }
+    std::cout << std::format("RouteMatch n={} stable={:.2f} ns changing={:.2f} ns hits={}\n",
+                             kIters, stable_ns, changing_ns, changing_hits);
+}
+
+void run_fast_header_benchmarks() {
+    constexpr int kIters = 2'000'000;
+    const auto fill_index_headers = [](http::Response& resp, bool five) {
+        resp.set_no_store();
+        resp.set_header("X-Fsus-Search-Index-Generation", "42");
+        resp.set_header("X-Fsus-Search-Index-Pages", "3");
+        resp.set_header("Content-Encoding", "gzip");
+        if (five) resp.set_header("Vary", "Accept-Encoding");
+    };
+    std::uint64_t four_hits = 0;
+    const auto four_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        http::Response resp;
+        fill_index_headers(resp, false);
+        four_hits += resp.headers.empty() && resp.fast_headers().size() == 4 &&
+                             resp.header("Vary") == std::nullopt
+                         ? 1u
+                         : 0u;
+    }
+    const auto four_ns = static_cast<double>(monotonic_ns() - four_start) / kIters;
+    std::uint64_t five_hits = 0;
+    const auto five_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        http::Response resp;
+        fill_index_headers(resp, true);
+        five_hits += resp.header("Vary") == "Accept-Encoding" &&
+                             resp.header("X-Fsus-Search-Index-Pages") == "3"
+                         ? 1u
+                         : 0u;
+    }
+    const auto five_ns = static_cast<double>(monotonic_ns() - five_start) / kIters;
+    if (four_hits != static_cast<std::uint64_t>(kIters) || five_hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("fast header fixture missed a public index header");
+    }
+
+    const auto raw = std::make_shared<std::vector<std::uint8_t>>(1536, 7);
+    const auto gzip = std::make_shared<std::vector<std::uint8_t>>(768, 9);
+    http::Router router;
+    router.add(http::Method::Get, "/index", [raw, gzip](const http::Request&) {
+        auto resp = http::Response::aeds_shared_gz(raw, *raw, *gzip);
+        resp.set_no_store();
+        resp.set_header("X-Fsus-Search-Index-Generation", "42");
+        resp.set_header("X-Fsus-Search-Index-Pages", "3");
+        return resp;
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+    const std::string req =
+        "GET /index HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n";
+    std::vector<std::uint8_t> plain;
+    plain.reserve(4096);
+    std::array<std::uint8_t, 4096> buf{};
+    auto exchange = [&] {
+        sock.write_all(as_bytes(req));
+        plain.clear();
+        for (;;) {
+            const auto n = sock.read_some(buf);
+            if (n == 0) throw std::runtime_error("fast header live bench closed");
+            plain.insert(plain.end(), buf.begin(), buf.begin() + n);
+            const std::string_view view(reinterpret_cast<const char*>(plain.data()), plain.size());
+            const auto hdr_end = view.find("\r\n\r\n");
+            if (hdr_end == std::string_view::npos) continue;
+            const auto headers = view.substr(0, hdr_end);
+            if (!headers.starts_with("HTTP/1.1 200 ") ||
+                !headers.contains("X-Fsus-Search-Index-Pages: 3") ||
+                !headers.contains("Content-Encoding: gzip") ||
+                !headers.contains("Vary: Accept-Encoding")) {
+                throw std::runtime_error("fast header live bench missed a public index header");
+            }
+            const auto length_pos = headers.find("Content-Length: ");
+            if (length_pos == std::string_view::npos) throw std::runtime_error("fast header live bench missed length");
+            const auto length = std::stoul(std::string(headers.substr(length_pos + 16)));
+            if (plain.size() >= hdr_end + 4 + length) return;
+        }
+    };
+    for (int i = 0; i < 128; ++i) exchange();
+    constexpr int kLive = 4096;
+    std::vector<double> samples;
+    samples.reserve(kLive);
+    const auto live_start = monotonic_ns();
+    for (int i = 0; i < kLive; ++i) {
+        const auto t0 = monotonic_ns();
+        exchange();
+        samples.push_back(static_cast<double>(monotonic_ns() - t0) / 1000.0);
+    }
+    const auto live_ns = monotonic_ns() - live_start;
+    std::sort(samples.begin(), samples.end());
+    const double req_s = static_cast<double>(kLive) * 1e9 / static_cast<double>(live_ns);
+    std::cout << std::format(
+        "FastHeaders n={} four={:.2f} ns five={:.2f} ns live={:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+        kIters, four_ns, five_ns, req_s, samples[kLive / 2], samples[static_cast<std::size_t>(kLive * 0.99)]);
+    server.stop();
+}
+
+void run_digest_header_benchmarks() {
+    constexpr int kIters = 2'000'000;
+    const std::string digest(64, 'a');
+    std::uint64_t set_hits = 0;
+    const auto set_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        http::Response resp;
+        resp.set_no_store();
+        resp.set_header("X-Fsus-Search-Index-Generation", "42");
+        resp.set_header("X-Fsus-Search-Index-Pages", "3");
+        resp.set_header("X-Fsus-Search-Corpus-Digest", digest);
+        set_hits += resp.header("X-Fsus-Search-Corpus-Digest") == digest ? 1u : 0u;
+    }
+    const auto set_ns = static_cast<double>(monotonic_ns() - set_start) / kIters;
+    if (set_hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("digest header fixture missed the corpus digest");
+    }
+
+    const auto raw = std::make_shared<std::vector<std::uint8_t>>(1536, 7);
+    const auto gzip = std::make_shared<std::vector<std::uint8_t>>(768, 9);
+    http::Router router;
+    router.add(http::Method::Get, "/manifest", [raw, gzip, digest](const http::Request&) {
+        auto resp = http::Response::aeds_shared_gz(raw, *raw, *gzip);
+        resp.set_no_store();
+        resp.set_header("X-Fsus-Search-Index-Generation", "42");
+        resp.set_header("X-Fsus-Search-Corpus-Digest", digest);
+        resp.set_header("X-Fsus-Search-Index-Pages", "3");
+        return resp;
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+    const std::string req =
+        "GET /manifest HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n";
+    std::vector<std::uint8_t> plain;
+    plain.reserve(4096);
+    std::array<std::uint8_t, 4096> buf{};
+    auto exchange = [&] {
+        sock.write_all(as_bytes(req));
+        plain.clear();
+        for (;;) {
+            const auto n = sock.read_some(buf);
+            if (n == 0) throw std::runtime_error("digest header live bench closed");
+            plain.insert(plain.end(), buf.begin(), buf.begin() + n);
+            const std::string_view view(reinterpret_cast<const char*>(plain.data()), plain.size());
+            const auto hdr_end = view.find("\r\n\r\n");
+            if (hdr_end == std::string_view::npos) continue;
+            const auto headers = view.substr(0, hdr_end);
+            if (!headers.starts_with("HTTP/1.1 200 ") ||
+                !headers.contains("X-Fsus-Search-Corpus-Digest: ") ||
+                !headers.contains(digest) ||
+                !headers.contains("Content-Encoding: gzip") ||
+                !headers.contains("Vary: Accept-Encoding")) {
+                throw std::runtime_error("digest header live bench missed a corpus header");
+            }
+            const auto length_pos = headers.find("Content-Length: ");
+            if (length_pos == std::string_view::npos) throw std::runtime_error("digest header live bench missed length");
+            const auto length = std::stoul(std::string(headers.substr(length_pos + 16)));
+            if (plain.size() >= hdr_end + 4 + length) return;
+        }
+    };
+    for (int i = 0; i < 128; ++i) exchange();
+    constexpr int kLive = 4096;
+    std::vector<double> samples;
+    samples.reserve(kLive);
+    const auto live_start = monotonic_ns();
+    for (int i = 0; i < kLive; ++i) {
+        const auto t0 = monotonic_ns();
+        exchange();
+        samples.push_back(static_cast<double>(monotonic_ns() - t0) / 1000.0);
+    }
+    const auto live_ns = monotonic_ns() - live_start;
+    std::sort(samples.begin(), samples.end());
+    const double req_s = static_cast<double>(kLive) * 1e9 / static_cast<double>(live_ns);
+    std::cout << std::format(
+        "DigestHeaders n={} set={:.2f} ns live={:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+        kIters, set_ns, req_s, samples[kLive / 2], samples[static_cast<std::size_t>(kLive * 0.99)]);
+    server.stop();
+}
+
+void run_delta_header_benchmarks() {
+    constexpr int kIters = 2'000'000;
+    constexpr std::string_view kDelta = "fspt-v4";
+    constexpr std::string_view kEtag = "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"";
+    std::uint64_t set_hits = 0;
+    const auto set_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        http::Response resp;
+        resp.set_no_store();
+        resp.set_header("X-Fsus-Search-Corpus-Delta", kDelta);
+        resp.set_header("X-Fsus-Search-Index-Generation", "42");
+        resp.set_header("X-Fsus-Search-Index-Pages", "3");
+        resp.set_header("ETag", kEtag);
+        set_hits += resp.header("X-Fsus-Search-Corpus-Delta") == kDelta ? 1u : 0u;
+    }
+    const auto set_ns = static_cast<double>(monotonic_ns() - set_start) / kIters;
+    if (set_hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("delta header fixture missed the corpus delta");
+    }
+
+    const auto raw = std::make_shared<std::vector<std::uint8_t>>(1536, 7);
+    const auto gzip = std::make_shared<std::vector<std::uint8_t>>(768, 9);
+    http::Router router;
+    router.add(http::Method::Get, "/delta", [raw, gzip, kDelta, kEtag](const http::Request&) {
+        auto resp = http::Response::aeds_shared_gz(raw, *raw, *gzip);
+        resp.set_no_store();
+        resp.set_header("X-Fsus-Search-Corpus-Delta", kDelta);
+        resp.set_header("X-Fsus-Search-Index-Generation", "42");
+        resp.set_header("X-Fsus-Search-Index-Pages", "3");
+        resp.set_header("ETag", kEtag);
+        return resp;
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+    const std::string req =
+        "GET /delta HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n";
+    std::vector<std::uint8_t> plain;
+    plain.reserve(4096);
+    std::array<std::uint8_t, 4096> buf{};
+    auto exchange = [&] {
+        sock.write_all(as_bytes(req));
+        plain.clear();
+        for (;;) {
+            const auto n = sock.read_some(buf);
+            if (n == 0) throw std::runtime_error("delta header live bench closed");
+            plain.insert(plain.end(), buf.begin(), buf.begin() + n);
+            const std::string_view view(reinterpret_cast<const char*>(plain.data()), plain.size());
+            const auto hdr_end = view.find("\r\n\r\n");
+            if (hdr_end == std::string_view::npos) continue;
+            const auto headers = view.substr(0, hdr_end);
+            if (!headers.starts_with("HTTP/1.1 200 ") ||
+                !headers.contains("X-Fsus-Search-Corpus-Delta: fspt-v4") ||
+                !headers.contains("Content-Encoding: gzip") ||
+                !headers.contains("Vary: Accept-Encoding")) {
+                throw std::runtime_error("delta header live bench missed a corpus delta header");
+            }
+            const auto length_pos = headers.find("Content-Length: ");
+            if (length_pos == std::string_view::npos) throw std::runtime_error("delta header live bench missed length");
+            const auto length = std::stoul(std::string(headers.substr(length_pos + 16)));
+            if (plain.size() >= hdr_end + 4 + length) return;
+        }
+    };
+    for (int i = 0; i < 128; ++i) exchange();
+    constexpr int kLive = 4096;
+    std::vector<double> samples;
+    samples.reserve(kLive);
+    const auto live_start = monotonic_ns();
+    for (int i = 0; i < kLive; ++i) {
+        const auto t0 = monotonic_ns();
+        exchange();
+        samples.push_back(static_cast<double>(monotonic_ns() - t0) / 1000.0);
+    }
+    const auto live_ns = monotonic_ns() - live_start;
+    std::sort(samples.begin(), samples.end());
+    const double req_s = static_cast<double>(kLive) * 1e9 / static_cast<double>(live_ns);
+    std::cout << std::format(
+        "DeltaHeaders n={} set={:.2f} ns live={:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+        kIters, set_ns, req_s, samples[kLive / 2], samples[static_cast<std::size_t>(kLive * 0.99)]);
+    server.stop();
+}
+
+void run_referrer_header_benchmarks() {
+    constexpr int kIters = 2'000'000;
+    constexpr std::string_view kReferrer = "no-referrer";
+    std::uint64_t set_hits = 0;
+    const auto set_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        http::Response resp;
+        resp.set_no_store();
+        resp.set_header("X-Robots-Tag", "noindex, nofollow");
+        resp.set_header("Referrer-Policy", kReferrer);
+        set_hits += resp.header("Referrer-Policy") == kReferrer ? 1u : 0u;
+    }
+    const auto set_ns = static_cast<double>(monotonic_ns() - set_start) / kIters;
+    if (set_hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("referrer header fixture missed the override");
+    }
+
+    const auto raw = std::make_shared<std::vector<std::uint8_t>>(1536, 7);
+    const auto gzip = std::make_shared<std::vector<std::uint8_t>>(768, 9);
+    http::Router router;
+    router.add(http::Method::Get, "/shell", [raw, gzip, kReferrer](const http::Request&) {
+        auto resp = http::Response::aeds_shared_gz(raw, *raw, *gzip);
+        resp.set_content_type("text/html; charset=utf-8");
+        resp.set_no_store();
+        resp.set_header("X-Robots-Tag", "noindex, nofollow");
+        resp.set_header("Referrer-Policy", kReferrer);
+        return resp;
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+    const std::string req =
+        "GET /shell HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n";
+    std::vector<std::uint8_t> plain;
+    plain.reserve(4096);
+    std::array<std::uint8_t, 4096> buf{};
+    auto exchange = [&] {
+        sock.write_all(as_bytes(req));
+        plain.clear();
+        for (;;) {
+            const auto n = sock.read_some(buf);
+            if (n == 0) throw std::runtime_error("referrer header live bench closed");
+            plain.insert(plain.end(), buf.begin(), buf.begin() + n);
+            const std::string_view view(reinterpret_cast<const char*>(plain.data()), plain.size());
+            const auto hdr_end = view.find("\r\n\r\n");
+            if (hdr_end == std::string_view::npos) continue;
+            const auto headers = view.substr(0, hdr_end);
+            if (!headers.starts_with("HTTP/1.1 200 ") ||
+                !headers.contains("Referrer-Policy: no-referrer") ||
+                headers.contains("Referrer-Policy: same-origin") ||
+                !headers.contains("X-Robots-Tag: noindex, nofollow") ||
+                !headers.contains("Content-Encoding: gzip")) {
+                throw std::runtime_error("referrer header live bench missed the override");
+            }
+            const auto length_pos = headers.find("Content-Length: ");
+            if (length_pos == std::string_view::npos) throw std::runtime_error("referrer header live bench missed length");
+            const auto length = std::stoul(std::string(headers.substr(length_pos + 16)));
+            if (plain.size() >= hdr_end + 4 + length) return;
+        }
+    };
+    for (int i = 0; i < 128; ++i) exchange();
+    constexpr int kLive = 4096;
+    std::vector<double> samples;
+    samples.reserve(kLive);
+    const auto live_start = monotonic_ns();
+    for (int i = 0; i < kLive; ++i) {
+        const auto t0 = monotonic_ns();
+        exchange();
+        samples.push_back(static_cast<double>(monotonic_ns() - t0) / 1000.0);
+    }
+    const auto live_ns = monotonic_ns() - live_start;
+    std::sort(samples.begin(), samples.end());
+    const double req_s = static_cast<double>(kLive) * 1e9 / static_cast<double>(live_ns);
+    std::cout << std::format(
+        "ReferrerHeaders n={} set={:.2f} ns live={:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+        kIters, set_ns, req_s, samples[kLive / 2], samples[static_cast<std::size_t>(kLive * 0.99)]);
+    server.stop();
+}
+
+void run_session_hash_benchmarks() {
+    constexpr int kIters = 2'000'000;
+    const std::string token(64, 'a');
+    std::uint64_t hits = 0;
+    const auto start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const auto digest = crypto::hash_session_token_384(token);
+        hits += digest.has_value() ? digest->front() : 0u;
+    }
+    const auto hash_ns = static_cast<double>(monotonic_ns() - start) / kIters;
+    std::uint64_t reuse_hits = 0;
+    const auto reuse_start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        const auto digest = server::reuse_session_token_digest_384(token);
+        reuse_hits += digest.has_value() ? digest->front() : 0u;
+    }
+    const auto reuse_ns = static_cast<double>(monotonic_ns() - reuse_start) / kIters;
+    if (hits == 0 || reuse_hits == 0) throw std::runtime_error("session hash fixture produced an empty digest");
+    std::cout << std::format("SessionHash n={} hash={:.2f} ns reuse={:.2f} ns\n", kIters, hash_ns, reuse_ns);
+}
+
+void run_ua_classify_benchmarks() {
+    constexpr int kIters = 2'000'000;
+    std::string chrome =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36";
+    const char* chrome_ptr = chrome.data();
+    const std::size_t chrome_len = chrome.size();
+    std::uint64_t hits = 0;
+    const auto start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        asm volatile("" : "+r"(chrome_ptr));
+        const auto client = server::classify_user_agent(std::string_view(chrome_ptr, chrome_len));
+        hits += client.browser == server::TrafficBrowser::Chrome ? 1u : 0u;
+    }
+    const auto classify_ns = static_cast<double>(monotonic_ns() - start) / kIters;
+    if (hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("ua classify fixture missed Chrome");
+    }
+    std::cout << std::format("UaClassify n={} classify={:.2f} ns\n", kIters, classify_ns);
+}
+
+void run_referrer_classify_benchmarks() {
+    constexpr int kIters = 2'000'000;
+    std::string referer = "https://www.google.com/search?q=fsusblog";
+    std::string host = "blog.example.com";
+    const char* referer_ptr = referer.data();
+    const char* host_ptr = host.data();
+    const std::size_t referer_len = referer.size();
+    const std::size_t host_len = host.size();
+    char buf[128];
+    server::TrafficChannel channel = server::TrafficChannel::Direct;
+    std::uint64_t hits = 0;
+    const auto start = monotonic_ns();
+    for (int i = 0; i < kIters; ++i) {
+        asm volatile("" : "+r"(referer_ptr), "+r"(host_ptr));
+        const auto domain = server::classify_referrer_into(
+            std::string_view(referer_ptr, referer_len),
+            std::string_view(host_ptr, host_len),
+            buf, channel);
+        hits += channel == server::TrafficChannel::Search && domain == "google.com" ? 1u : 0u;
+    }
+    const auto classify_ns = static_cast<double>(monotonic_ns() - start) / kIters;
+    if (hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("referrer classify fixture missed google.com");
+    }
+    std::cout << std::format("ReferrerClassify n={} classify={:.2f} ns\n", kIters, classify_ns);
+}
+
+void run_cookie_query_benchmarks() {
+    constexpr std::string_view cookie = "sid=prev; theme=dark; locale=zh-CN";
+    constexpr std::string_view target = "/reuse-probe?name=secret&lang=zh-CN";
+    constexpr int kIters = 2'000'000;
+    http::CookieParams cookies;
+    const auto parse_cookie_start = monotonic_ns();
+    std::uint64_t parse_cookie_hits = 0;
+    for (int i = 0; i < kIters; ++i) {
+        cookies.clear();
+        http::parse_cookies(cookie, cookies);
+        parse_cookie_hits += cookies.size() == 3 && cookies.value(0) == "prev" ? 1u : 0u;
+    }
+    const auto parse_cookie_ns = static_cast<double>(monotonic_ns() - parse_cookie_start) / kIters;
+    cookies.clear();
+    http::parse_cookies(cookie, cookies);
+    const std::string previous_cookie(cookie);
+    const auto reuse_cookie_start = monotonic_ns();
+    std::uint64_t reuse_cookie_hits = 0;
+    for (int i = 0; i < kIters; ++i) {
+        reuse_cookie_hits += previous_cookie.size() == cookie.size() &&
+            std::memcmp(previous_cookie.data(), cookie.data(), cookie.size()) == 0 &&
+            cookies.size() == 3 && cookies.value(static_cast<std::size_t>(i) % 3).size() != 0 ? 1u : 0u;
+    }
+    const auto reuse_cookie_ns = static_cast<double>(monotonic_ns() - reuse_cookie_start) / kIters;
+
+    http::Request parsed;
+    const auto parse_query_start = monotonic_ns();
+    std::uint64_t parse_query_hits = 0;
+    for (int i = 0; i < kIters; ++i) {
+        parsed.query_params.clear();
+        if (!http::assign_request_target(target, parsed)) throw std::runtime_error("query parse target rejected");
+        parse_query_hits += parsed.query_params.size() == 2 && parsed.query_params.value(0, parsed.raw_query) == "secret" ? 1u : 0u;
+    }
+    const auto parse_query_ns = static_cast<double>(monotonic_ns() - parse_query_start) / kIters;
+    http::Request reused;
+    if (!http::assign_request_target(target, reused)) throw std::runtime_error("query reuse target rejected");
+    const auto reuse_query_start = monotonic_ns();
+    std::uint64_t reuse_query_hits = 0;
+    for (int i = 0; i < kIters; ++i) {
+        if (!http::assign_request_target(target, reused)) throw std::runtime_error("query reuse target rejected");
+        reuse_query_hits += reused.query_params.size() == 2 && reused.query_params.value(0, reused.raw_query) == "secret" ? 1u : 0u;
+    }
+    const auto reuse_query_ns = static_cast<double>(monotonic_ns() - reuse_query_start) / kIters;
+    if (parse_cookie_hits != static_cast<std::uint64_t>(kIters) ||
+        reuse_cookie_hits != static_cast<std::uint64_t>(kIters) ||
+        parse_query_hits != static_cast<std::uint64_t>(kIters) ||
+        reuse_query_hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("cookie or query reuse missed a parsed field");
+    }
+    std::cout << std::format(
+        "CookieQuery n={} cookie_parse={:.2f} ns cookie_reuse={:.2f} ns query_parse={:.2f} ns query_reuse={:.2f} ns hits={}\n",
+        kIters, parse_cookie_ns, reuse_cookie_ns, parse_query_ns, reuse_query_ns, reuse_query_hits);
+}
+
+void refill_h2_fields(std::vector<http2::hpack::Header>& fields, std::string_view cookie, std::string_view path) {
+    fields[0].name = ":method";
+    fields[0].value = "GET";
+    fields[1].name = ":scheme";
+    fields[1].value = "http";
+    fields[2].name = ":authority";
+    fields[2].value = "localhost";
+    fields[3].name = ":path";
+    fields[3].value = path;
+    fields[4].name = "cookie";
+    fields[4].value = cookie;
+}
+
+void run_h2_parse_benchmarks() {
+    constexpr std::string_view cookie = "sid=prev; theme=dark; locale=zh-CN";
+    constexpr std::string_view path = "/reuse-probe?name=secret&lang=zh-CN";
+    constexpr int kIters = 500'000;
+    std::vector<http2::hpack::Header> fields(5);
+    http::Request req;
+    std::optional<std::size_t> length;
+    refill_h2_fields(fields, cookie, path);
+    if (http::prepare_h2c_request(fields, true, req, length) != http::H2RequestStatus::Ok) {
+        throw std::runtime_error("h2 parse warmup rejected");
+    }
+    const auto stable_start = monotonic_ns();
+    std::uint64_t stable_hits = 0;
+    for (int i = 0; i < kIters; ++i) {
+        refill_h2_fields(fields, cookie, path);
+        stable_hits += http::prepare_h2c_request(fields, true, req, length) == http::H2RequestStatus::Ok &&
+            req.cookie("sid") == "prev" && req.query_bounded("name", 32) == "secret" ? 1u : 0u;
+    }
+    const auto stable_ns = static_cast<double>(monotonic_ns() - stable_start) / kIters;
+    std::array<std::string, 256> changing;
+    for (std::size_t i = 0; i < changing.size(); ++i) changing[i] = std::format("sid={}", 1000 + i);
+    const auto changing_start = monotonic_ns();
+    std::uint64_t changing_hits = 0;
+    for (int i = 0; i < kIters; ++i) {
+        refill_h2_fields(fields, changing[static_cast<std::size_t>(i) & 255], path);
+        changing_hits += http::prepare_h2c_request(fields, true, req, length) == http::H2RequestStatus::Ok &&
+            req.cookie("sid").has_value() ? 1u : 0u;
+    }
+    const auto changing_ns = static_cast<double>(monotonic_ns() - changing_start) / kIters;
+    if (stable_hits != static_cast<std::uint64_t>(kIters) || changing_hits != static_cast<std::uint64_t>(kIters)) {
+        throw std::runtime_error("h2 parse missed a cookie or query field");
+    }
+    std::cout << std::format("H2Parse n={} stable={:.2f} ns changing={:.2f} ns hits={}\n",
+                             kIters, stable_ns, changing_ns, changing_hits);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1742,6 +2519,70 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[i]) == "--crc16") {
             run_crc16_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--cold-lookup") {
+            run_cold_lookup_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--gzip-page") {
+            run_gzip_page_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--related-put") {
+            run_related_put_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--related-get") {
+            run_related_get_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--filtered-get") {
+            run_filtered_get_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--neighbor-encode") {
+            run_neighbor_encode_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--route-match") {
+            run_route_match_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--cookie-query") {
+            run_cookie_query_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--h2-parse") {
+            run_h2_parse_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--fast-headers") {
+            run_fast_header_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--digest-headers") {
+            run_digest_header_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--delta-headers") {
+            run_delta_header_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--referrer-headers") {
+            run_referrer_header_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--session-hash") {
+            run_session_hash_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--ua-classify") {
+            run_ua_classify_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--referrer-classify") {
+            run_referrer_classify_benchmarks();
             return 0;
         }
         if (std::string_view(argv[i]) == "--h3-udp") {

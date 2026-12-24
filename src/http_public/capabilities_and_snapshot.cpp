@@ -1479,8 +1479,60 @@ SiteCapabilities SiteCapabilities::from_environment() {
 // =============================================================================
 // ColdArticleCache (64-Shard Wait-Free RCU Reactor Probe + WorkPool SingleFlight)
 // =============================================================================
+namespace {
+
+[[nodiscard]] std::uint32_t mix_shard_key(std::uint64_t x) noexcept {
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return static_cast<std::uint32_t>(x);
+}
+
+} // namespace
+
 ColdArticleCache::ColdArticleCache(std::size_t max_bytes)
     : max_bytes_per_shard_(std::max<std::size_t>(64 * 1024, max_bytes / NumShards)) {}
+
+void ColdArticleCache::rebuild_lookup(ShardIndex& idx) {
+    const std::size_t n = idx.keys.size();
+    if (n == 0) {
+        idx.slots.clear();
+        idx.mask = 0;
+        return;
+    }
+    std::size_t cap = 8;
+    while (cap < n * 2) cap *= 2;
+    idx.slots.assign(cap, 0);
+    idx.mask = static_cast<std::uint32_t>(cap - 1);
+    for (std::uint32_t i = 0; i < n; ++i) {
+        std::uint32_t h = mix_shard_key(idx.keys[i]) & idx.mask;
+        while (idx.slots[h] != 0) h = (h + 1) & idx.mask;
+        idx.slots[h] = i + 1;
+    }
+}
+
+const std::shared_ptr<const PublishedArticleArtifact>* ColdArticleCache::find_art(
+    const ShardIndex& idx, std::uint64_t key) noexcept {
+    const std::size_t n = idx.keys.size();
+    if (n == 0) return nullptr;
+    if (!idx.slots.empty()) {
+        std::uint32_t h = mix_shard_key(key) & idx.mask;
+        for (;;) {
+            const std::uint32_t slot = idx.slots[h];
+            if (slot == 0) return nullptr;
+            const std::uint32_t i = slot - 1;
+            if (i < n && idx.keys[i] == key) return &idx.arts[i];
+            h = (h + 1) & idx.mask;
+        }
+    }
+    const std::uint64_t* const keys = idx.keys.data();
+    for (std::size_t i = 0; i < n; ++i) {
+        if (keys[i] == key) return &idx.arts[i];
+    }
+    return nullptr;
+}
 
 std::size_t ColdArticleCache::artifact_bytes(const PublishedArticleArtifact& artifact) noexcept {
     return artifact.detail_aeds.size() + artifact.detail_aeds_gzip.size() +
@@ -1521,6 +1573,7 @@ void ColdArticleCache::reuse_artifacts_from(
                 bytes += entry_bytes;
             }
             if (read_index) {
+                rebuild_lookup(*read_index);
                 shard.lru.swap(lru);
                 shard.index.swap(index);
                 shard.current_bytes = bytes;
@@ -1540,12 +1593,23 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::try_get_nonblo
     const auto guard = sh.read_index.read_guard();
     if (!guard) return nullptr;
     const ShardIndex& idx = *guard.get();
-    const std::uint64_t* const keys = idx.keys.data();
-    const std::size_t n = idx.keys.size();
-    for (std::size_t i = 0; i < n; ++i) {
-        if (keys[i] == key) return idx.arts[i];
-    }
+    if (const auto* art = find_art(idx, key)) return *art;
     return nullptr;
+}
+
+ColdArticleCache::Borrow ColdArticleCache::try_borrow_nonblocking(
+    std::int32_t article_id, ArticleArtifactFormat format) noexcept {
+    Borrow out;
+    const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(article_id)) << 1) |
+        static_cast<std::uint8_t>(format);
+    const Shard& sh = shards_[static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) * 2654435761u) & (NumShards - 1)];
+    auto guard = sh.read_index.read_guard();
+    if (!guard) return out;
+    if (const auto* art = find_art(*guard.get(), key); art && *art) {
+        out.art_ = art->get();
+        out.pin_ = guard.detach_pin();
+    }
+    return out;
 }
 
 std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
@@ -1645,6 +1709,7 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
                         next_idx->keys.push_back(item.key);
                         next_idx->arts.push_back(item.art);
                     }
+                    rebuild_lookup(*next_idx);
                     sh.read_index.store(std::move(next_idx), [&](std::shared_ptr<const ShardIndex> old) noexcept {
                         try { retired_indices.push_back(std::move(old)); } catch (...) {}
                     });
@@ -1676,6 +1741,20 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
 // =============================================================================
 // RelatedReadingLru (64-Shard 4-Way Wait-Free Striped RCU Cache)
 // =============================================================================
+void RelatedReadingLru::release_table_buckets(const Table* table) noexcept {
+    if (!table) return;
+    for (Bucket* bucket : table->ptrs) {
+        if (bucket && --bucket->table_refs == 0) delete bucket;
+    }
+}
+
+RelatedReadingLru::~RelatedReadingLru() {
+    table_rcu_.reset_all([](std::shared_ptr<const Table> retired) noexcept {
+        release_table_buckets(retired.get());
+    });
+    canonical_.reset();
+}
+
 std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::get_blob(std::int32_t article_id) const noexcept {
     return try_get_blob_nonblocking(article_id);
 }
@@ -1683,32 +1762,58 @@ std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::get_blob(std::int32_
 std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::try_get_blob_nonblocking(std::int32_t article_id) const noexcept {
     auto g = table_rcu_.read_guard();
     if (!g) return nullptr;
-    for (const auto& e : (*g.get())[shard_index(article_id)]) {
+    const Bucket* bucket = g.get()->ptrs[shard_index(article_id)];
+    if (!bucket) return nullptr;
+    for (const auto& e : bucket->ways) {
         if (e.article_id == article_id && e.blob) return e.blob;
     }
     return nullptr;
 }
 
+RelatedReadingLru::Borrow RelatedReadingLru::try_borrow_nonblocking(std::int32_t article_id) const noexcept {
+    Borrow out;
+    out.guard_ = table_rcu_.read_guard();
+    if (!out.guard_) return out;
+    const Bucket* bucket = out.guard_.get()->ptrs[shard_index(article_id)];
+    if (!bucket) return out;
+    for (const auto& e : bucket->ways) {
+        if (e.article_id == article_id && e.blob) {
+            out.blob_ = e.blob.get();
+            return out;
+        }
+    }
+    return out;
+}
+
 void RelatedReadingLru::put_blob(std::int32_t article_id, std::shared_ptr<const PrecompressedBlob> blob) {
     if (!blob) return;
     std::lock_guard lk(writer_mu_);
-    auto next = canonical_
-        ? std::make_shared<Table>(*canonical_)
-        : std::make_shared<Table>();
-    auto& bucket = (*next)[shard_index(article_id)];
+    auto next = std::make_shared<Table>();
+    if (canonical_) next->ptrs = canonical_->ptrs;
+    const auto shard = shard_index(article_id);
+    auto* bucket = next->ptrs[shard] ? new Bucket(*next->ptrs[shard]) : new Bucket();
     std::size_t pos = Ways - 1;
     for (std::size_t i = 0; i < Ways; ++i) {
-        if (bucket[i].article_id == article_id || !bucket[i].blob) {
+        if (bucket->ways[i].article_id == article_id || !bucket->ways[i].blob) {
             pos = i;
             break;
         }
     }
     for (std::size_t i = pos; i > 0; --i) {
-        bucket[i] = std::move(bucket[i - 1]);
+        bucket->ways[i] = std::move(bucket->ways[i - 1]);
     }
-    bucket[0] = Entry{article_id, std::move(blob)};
+    bucket->ways[0] = Entry{article_id, std::move(blob)};
+    bucket->table_refs = 1;
+    next->ptrs[shard] = bucket;
+    if (canonical_) {
+        for (std::size_t i = 0; i < NumShards; ++i) {
+            if (i != shard && next->ptrs[i]) ++next->ptrs[i]->table_refs;
+        }
+    }
     canonical_ = next;
-    table_rcu_.store(std::move(next));
+    table_rcu_.store(std::move(next), [](std::shared_ptr<const Table> retired) noexcept {
+        release_table_buckets(retired.get());
+    });
 }
 
 std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int32_t article_id) const noexcept {
@@ -3158,6 +3263,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         snap->compliance = prev_snap->compliance;
         snap->prewarmed_articles = prev_snap->prewarmed_articles;
         snap->cold_article_cache = prev_snap->cold_article_cache;
+        snap->preencoded_neighbor_aeds = prev_snap->preencoded_neighbor_aeds;
         snap->preencoded_home_10 = prev_snap->preencoded_home_10;
         snap->preencoded_home_20 = prev_snap->preencoded_home_20;
         snap->preencoded_archive_10 = prev_snap->preencoded_archive_10;
@@ -3165,6 +3271,8 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         snap->preencoded_categories_gzip = prev_snap->preencoded_categories_gzip;
         snap->preencoded_tags_aeds = prev_snap->preencoded_tags_aeds;
         snap->preencoded_tags_gzip = prev_snap->preencoded_tags_gzip;
+        snap->preencoded_category_metadata = prev_snap->preencoded_category_metadata;
+        snap->preencoded_tag_metadata = prev_snap->preencoded_tag_metadata;
         snap->preencoded_seo_aeds = prev_snap->preencoded_seo_aeds;
         snap->preencoded_compliance_aeds = prev_snap->preencoded_compliance_aeds;
         snap->preencoded_rss = prev_snap->preencoded_rss;
@@ -3882,6 +3990,30 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             snap->preencoded_archive_10 = preencode_list_page("archive", 10);
         }
 
+        const bool same_neighbor_inputs = prev_snap &&
+            prev_snap->preencoded_neighbor_aeds.size() == snap->articles.size() &&
+            prev_snap->articles.size() == snap->articles.size() &&
+            std::ranges::equal(snap->articles, prev_snap->articles, [](const auto& a, const auto& b) {
+                return a.id == b.id && a.created_at_ms == b.created_at_ms && a.title() == b.title();
+            });
+        if (same_neighbor_inputs) [[likely]] {
+            snap->preencoded_neighbor_aeds = prev_snap->preencoded_neighbor_aeds;
+        } else {
+            snap->preencoded_neighbor_aeds.resize(snap->articles.size());
+            for (std::size_t i = 0; i < snap->articles.size(); ++i) {
+                const auto chronological = [](const contracts::PublishedArticleRecord& article) {
+                    return contracts::RelatedReadingEntry{
+                        article.id, article.created_at_ms, article.title(), std::nullopt, "chronological"};
+                };
+                const auto previous = i + 1 < snap->articles.size()
+                    ? std::optional{chronological(snap->articles[i + 1])} : std::nullopt;
+                const auto next = i > 0
+                    ? std::optional{chronological(snap->articles[i - 1])} : std::nullopt;
+                snap->preencoded_neighbor_aeds[i] = contracts::encode_related_reading_frame(
+                    snap->generation, previous, next, {});
+            }
+        }
+
         const bool same_categories_frame = prev_snap && !prev_snap->preencoded_categories_aeds.empty() &&
             prev_snap->categories.size() == snap->categories.size() &&
             std::ranges::equal(snap->categories, prev_snap->categories, [](const auto& a, const auto& b) {
@@ -3906,6 +4038,40 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         } else {
             snap->preencoded_tags_aeds = contracts::encode_tag_list_frame(snap->generation, snap->tags, snap->tag_counts);
             snap->preencoded_tags_gzip = maybe_precompress_gzip(snap->preencoded_tags_aeds);
+        }
+        const bool same_category_metadata = prev_snap &&
+            prev_snap->preencoded_category_metadata.size() == snap->categories.size() &&
+            std::ranges::equal(snap->categories, prev_snap->categories, [](const auto& a, const auto& b) {
+                return a.id == b.id && a.name == b.name && a.description == b.description;
+            });
+        if (same_category_metadata) [[likely]] {
+            snap->preencoded_category_metadata = prev_snap->preencoded_category_metadata;
+        } else {
+            snap->preencoded_category_metadata.resize(snap->categories.size());
+            for (std::size_t i = 0; i < snap->categories.size(); ++i) {
+                const auto& c = snap->categories[i];
+                snap->preencoded_category_metadata[i] = make_precompressed(
+                    contracts::encode_taxonomy_exact_metadata_frame(
+                        snap->generation, c.id, false, c.name, c.description, c.article_count));
+            }
+        }
+        const bool same_tag_metadata = prev_snap &&
+            prev_snap->preencoded_tag_metadata.size() == snap->tags.size() &&
+            prev_snap->tag_counts == snap->tag_counts &&
+            std::ranges::equal(snap->tags, prev_snap->tags, [](const auto& a, const auto& b) {
+                return a.id == b.id && a.name == b.name && a.description == b.description;
+            });
+        if (same_tag_metadata) [[likely]] {
+            snap->preencoded_tag_metadata = prev_snap->preencoded_tag_metadata;
+        } else {
+            snap->preencoded_tag_metadata.resize(snap->tags.size());
+            for (std::size_t i = 0; i < snap->tags.size(); ++i) {
+                const auto& t = snap->tags[i];
+                const std::int32_t count = i < snap->tag_counts.size() ? snap->tag_counts[i] : 0;
+                snap->preencoded_tag_metadata[i] = make_precompressed(
+                    contracts::encode_taxonomy_exact_metadata_frame(
+                        snap->generation, t.id, true, t.name, t.description, count));
+            }
         }
         if (same_seo && !prev_snap->preencoded_seo_aeds.empty()) {
             snap->preencoded_seo_aeds = prev_snap->preencoded_seo_aeds;
@@ -4733,7 +4899,7 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     pg::PgConnection& db,
     const http::Request& req) const {
     auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
+    auto dig_opt = tok ? reuse_session_token_digest_384(*tok) : std::nullopt;
     if (!dig_opt) return std::nullopt;
     return optional_reader_with_digest(db, *dig_opt, true);
 }
@@ -4743,7 +4909,7 @@ ServerRuntimeContext::ParsedAdminPrecheck ServerRuntimeContext::precheck_admin_r
         throw BusinessError(Rejection::NotFound, "Not found.");
     }
     auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
+    auto dig_opt = tok ? reuse_session_token_digest_384(*tok) : std::nullopt;
     if (!dig_opt) {
         throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
     }
@@ -4760,7 +4926,7 @@ ServerRuntimeContext::ParsedAdminPrecheck ServerRuntimeContext::precheck_admin_r
 ServerRuntimeContext::CachedAuthResult ServerRuntimeContext::try_reader_cached_nonblocking(
     const http::Request& req) const noexcept {
     auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
+    auto dig_opt = tok ? reuse_session_token_digest_384(*tok) : std::nullopt;
     if (!dig_opt) return {CachedAuthStatus::Hit, std::nullopt};
     if (session_cache) {
         auto cached = session_cache->try_lookup(*dig_opt);
@@ -4776,7 +4942,7 @@ ServerRuntimeContext::CachedAuthResult ServerRuntimeContext::try_admin_cached_no
         return {CachedAuthStatus::NotFound, std::nullopt};
     }
     auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
+    auto dig_opt = tok ? reuse_session_token_digest_384(*tok) : std::nullopt;
     if (!dig_opt) {
         return {CachedAuthStatus::Unauthorized, std::nullopt};
     }
@@ -4803,7 +4969,7 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader_pooled(
     const http::Request& req,
     pg::DbClass cls) const {
     auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
+    auto dig_opt = tok ? reuse_session_token_digest_384(*tok) : std::nullopt;
     if (!dig_opt) return std::nullopt;
     if (session_cache) {
         auto cached = session_cache->lookup(*dig_opt);

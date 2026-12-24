@@ -330,6 +330,7 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
 void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_triplets, bool url_safe) noexcept;
 [[nodiscard]] bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t quads, bool url_safe) noexcept;
 [[nodiscard]] std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept;
+[[nodiscard]] std::size_t find_crlf_simd(const char* data, std::size_t len) noexcept;
 #endif
 
 } // namespace detail
@@ -623,6 +624,18 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
     }
 #endif
     return sv.find("\r\n\r\n", from);
+}
+
+[[nodiscard]] inline std::size_t find_crlf(std::string_view sv, std::size_t from = 0) noexcept {
+    if (from >= sv.size() || sv.size() - from < 2) return std::string_view::npos;
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+    const std::size_t rem = sv.size() - from;
+    if (rem >= 17) {
+        const std::size_t pos = detail::find_crlf_simd(sv.data() + from, rem);
+        return (pos == std::string_view::npos) ? std::string_view::npos : (from + pos);
+    }
+#endif
+    return sv.find("\r\n", from);
 }
 
 [[nodiscard]] inline std::string to_lower_hex(std::span<const std::uint8_t> data) {
@@ -956,6 +969,7 @@ public:
     // Strictly wait-free O(1) RAII borrow guard (zero loops, zero spin, zero CAS, zero shared_ptr refcount touch!)
     class ReadGuard {
     public:
+        ReadGuard() noexcept = default;
         ReadGuard(const State* st_ptr, std::size_t stripe, std::size_t slot_idx, const T* ptr) noexcept
             : state_(st_ptr), stripe_(stripe), slot_idx_(slot_idx), ptr_(ptr) {}
         ~ReadGuard() noexcept {
@@ -967,6 +981,18 @@ public:
         ReadGuard& operator=(const ReadGuard&) = delete;
         ReadGuard(ReadGuard&& o) noexcept
             : state_(std::exchange(o.state_, nullptr)), stripe_(o.stripe_), slot_idx_(o.slot_idx_), ptr_(o.ptr_) {}
+        ReadGuard& operator=(ReadGuard&& o) noexcept {
+            if (this != &o) {
+                if (state_) {
+                    state_->stripes[stripe_].exits[slot_idx_].fetch_add(1ULL, std::memory_order_release);
+                }
+                state_ = std::exchange(o.state_, nullptr);
+                stripe_ = o.stripe_;
+                slot_idx_ = o.slot_idx_;
+                ptr_ = o.ptr_;
+            }
+            return *this;
+        }
 
         [[nodiscard]] const T* get() const noexcept { return ptr_; }
         [[nodiscard]] const T* operator->() const noexcept { return ptr_; }

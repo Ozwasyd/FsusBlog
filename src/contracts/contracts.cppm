@@ -571,6 +571,10 @@ public:
             return std::span<const std::uint8_t>(gzip_);
         }
 
+        [[nodiscard]] bool gzip_resolved() const noexcept {
+            return gzip_resolved_.load(std::memory_order_acquire);
+        }
+
     private:
         friend class PublicSearchEngine;
         mutable std::once_flag gzip_once_;
@@ -580,6 +584,26 @@ public:
 
     // Raw and compressed bytes share the same bounded 512-entry / 8 MiB LRU.
     [[nodiscard]] std::shared_ptr<const CachedFrame> try_get_cached_frame_nonblocking(
+        std::string_view cache_key) const noexcept;
+
+    class CachedFrameBorrow {
+    public:
+        CachedFrameBorrow() noexcept = default;
+        CachedFrameBorrow(CachedFrameBorrow&&) noexcept = default;
+        CachedFrameBorrow& operator=(CachedFrameBorrow&&) noexcept = default;
+        CachedFrameBorrow(const CachedFrameBorrow&) = delete;
+        CachedFrameBorrow& operator=(const CachedFrameBorrow&) = delete;
+
+        [[nodiscard]] const CachedFrame* get() const noexcept { return frame_; }
+        [[nodiscard]] explicit operator bool() const noexcept { return frame_ != nullptr; }
+        [[nodiscard]] RcuBorrowPin detach_pin() noexcept { return std::move(pin_); }
+
+    private:
+        friend class PublicSearchEngine;
+        RcuBorrowPin pin_{};
+        const CachedFrame* frame_ = nullptr;
+    };
+    [[nodiscard]] CachedFrameBorrow try_borrow_cached_frame_nonblocking(
         std::string_view cache_key) const noexcept;
     [[nodiscard]] std::shared_ptr<const CachedFrame> get_or_compute_cached_frame(
         std::string_view cache_key,
@@ -623,6 +647,7 @@ public:
     [[nodiscard]] std::string_view wide_manifest_digest() const noexcept;
     [[nodiscard]] std::size_t wide_shard_page_count() const noexcept;
     [[nodiscard]] std::optional<std::span<const std::uint8_t>> wide_shard_page(std::size_t page_index) const noexcept;
+    [[nodiscard]] std::span<const std::uint8_t> wide_shard_page_gzip(std::size_t page_index) const noexcept;
     [[nodiscard]] std::optional<WideSpoolSlice> wide_shard_spool_slice(std::size_t page_index) const noexcept;
     [[nodiscard]] std::optional<std::vector<std::uint8_t>> read_wide_shard_page_bytes(std::size_t page_index) const;
     [[nodiscard]] std::string_view wide_shard_page_sha256(std::size_t page_index) const noexcept;

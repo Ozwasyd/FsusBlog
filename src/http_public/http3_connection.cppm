@@ -232,7 +232,7 @@ private:
             frame_remaining = 0;
             partial_headers.clear();
             if (partial_headers.capacity() > 4096) std::vector<std::uint8_t>{}.swap(partial_headers);
-            request.reset_non_headers_for_reuse();
+            request.reset_framed_parse_for_reuse(true);
             request_cost = 0;
             if (request.headers.size() > 32) request.headers.resize(16);
             declared_length.reset();

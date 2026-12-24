@@ -1189,7 +1189,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         auto r = http::Response::aeds_shared(encoded, *encoded);
         r.set_no_store();
         return r;
-    }, http::RouteMetadata{.rate_policy = RatePolicy::Query, .nonblocking_fast_path = true});
+    }, http::RouteMetadata{.rate_policy = RatePolicy::Query, .nonblocking_fast_path = true, .noexcept_fast_path = true});
 
     router.add(Method::Get, "/internal/public-aot/manifest", [&runtime](const http::Request& /*req*/) {
         auto snap = runtime.publications.current();

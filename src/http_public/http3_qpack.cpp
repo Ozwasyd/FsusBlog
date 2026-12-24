@@ -434,7 +434,7 @@ struct Cursor {
         pos += len;
         if (!huffman) {
             if (len > limit) return DecodeStatus::LimitExceeded;
-            dst.assign(reinterpret_cast<const char*>(raw.data()), len);
+            http::assign_if_changed(dst, std::string_view(reinterpret_cast<const char*>(raw.data()), len));
             return DecodeStatus::Ok;
         }
         const auto hs = http2::hpack::huffman_decode(raw, dst, limit);
@@ -548,8 +548,8 @@ DecodeStatus decode_field_section(
                 return fail(DecodeStatus::LimitExceeded);
             }
             remaining -= entry.name.size() + entry.value.size();
-            h.name.assign(entry.name);
-            h.value.assign(entry.value);
+            http::assign_if_changed(h.name, entry.name);
+            http::assign_if_changed(h.value, entry.value);
         } else if ((first & 0xC0u) == 0x40u) {
             // Literal Field Line With Name Reference: 01 | N | T | NameIndex(4+)
             const bool never_index = (first & 0x20u) != 0;
@@ -561,7 +561,7 @@ DecodeStatus decode_field_section(
             const auto& entry = kStaticTable[idx];
             if (entry.name.size() > remaining) return fail(DecodeStatus::LimitExceeded);
             remaining -= entry.name.size();
-            h.name.assign(entry.name);
+            http::assign_if_changed(h.name, entry.name);
             h.never_index = never_index;
 
             if (in.pos >= in.bytes.size()) return fail(DecodeStatus::DecompressionFailed);

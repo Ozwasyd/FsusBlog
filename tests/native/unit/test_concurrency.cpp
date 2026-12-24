@@ -854,14 +854,32 @@ void test_lock_free_primitives_and_hot_paths() {
         router.add(http::Method::Get, "/r/{a}/{b}/{c}/{d}", [](const http::Request&) {
             return http::Response::text("ok", 200);
         });
-        std::vector<std::pair<std::string, std::string>> hparams;
-        auto hm = router.match(http::Method::Head, "/r/aa%201/bb%202/cc%203/dd%204", hparams);
+        http::RouteParams hparams;
+        constexpr std::string_view encoded_path = "/r/aa%201/bb%202/cc%203/dd%204";
+        auto hm = router.match(http::Method::Head, encoded_path, hparams);
         check(hm.handler != nullptr && hparams.size() == 4 &&
-              hparams[0] == std::pair<std::string, std::string>{"a", "aa 1"} &&
-              hparams[1] == std::pair<std::string, std::string>{"b", "bb 2"} &&
-              hparams[2] == std::pair<std::string, std::string>{"c", "cc 3"} &&
-              hparams[3] == std::pair<std::string, std::string>{"d", "dd 4"},
+              hparams.name(0) == "a" && hparams.value(0, encoded_path) == "aa 1" &&
+              hparams.name(1) == "b" && hparams.value(1, encoded_path) == "bb 2" &&
+              hparams.name(2) == "c" && hparams.value(2, encoded_path) == "cc 3" &&
+              hparams.name(3) == "d" && hparams.value(3, encoded_path) == "dd 4",
               "Router HEAD fallback preserves all percent-encoded SSO params across decoded_pool growth");
+        http::Request moved;
+        moved.path = "/blob/1536";
+        http::Router blob_router;
+        blob_router.add(http::Method::Get, "/blob/{size:int}", [](const http::Request&) {
+            return http::Response::text("ok", 200);
+        });
+        (void)blob_router.match(http::Method::Get, moved.path, moved.route_params);
+        http::Request after_move = std::move(moved);
+        check(after_move.route_param("size") == "1536",
+              "Route param path offsets survive Request SSO move");
+        http::Request cookie_query;
+        check(http::assign_request_target("/reuse-probe?name=secret", cookie_query),
+              "Cookie/query move fixture parses the query target");
+        http::parse_cookies("sid=prev", cookie_query.cookies);
+        http::Request moved_fields = std::move(cookie_query);
+        check(moved_fields.query_bounded("name", 32) == "secret" && moved_fields.cookie("sid") == "prev",
+              "Query and cookie offsets survive Request SSO move");
     }
 
     // 5. PersistentCpuBatchPool: repeated batches, nested re-entrancy & worker exception propagation

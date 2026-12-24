@@ -716,7 +716,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             auto rdig = rtok ? crypto::hash_session_token_384(*rtok) : std::nullopt;
             if (!rdig) return http::Response::aeds_error(401, "REFRESH_EXPIRED_OR_UNKNOWN", {}, req.trace_id);
             auto atok = req.cookie(runtime.capabilities.session_cookie_name());
-            auto adig = atok ? crypto::hash_session_token_384(*atok) : std::nullopt;
+            auto adig = atok ? reuse_session_token_digest_384(*atok) : std::nullopt;
 
             enum class RStatus { Rotated, Contention, Rejected, Compromised };
             RStatus status = RStatus::Rejected;
@@ -958,7 +958,7 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             auto rtok = req.cookie(runtime.capabilities.site_refresh_cookie_name(req.is_https));
             auto rdig = rtok ? crypto::hash_session_token_384(*rtok) : std::nullopt;
             auto atok = req.cookie(runtime.capabilities.session_cookie_name());
-            auto adig = atok ? crypto::hash_session_token_384(*atok) : std::nullopt;
+            auto adig = atok ? reuse_session_token_digest_384(*atok) : std::nullopt;
 
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {

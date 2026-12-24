@@ -128,7 +128,7 @@ private:
         Stream& operator=(const Stream&) = delete;
 
         void reset_for_reuse() noexcept {
-            request.reset_non_headers_for_reuse();
+            request.reset_framed_parse_for_reuse(true);
             if (request.headers.size() > 32) request.headers.resize(16);
             length.reset();
             response.reset();

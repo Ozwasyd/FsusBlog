@@ -398,6 +398,28 @@ void test_http2_request_and_response_fields() {
     auto response = srv.dispatch_through_pipeline(req);
     check(response.status == 200 && std::ranges::equal(response.owned_body, as_bytes("yes")),
           "HTTP/2 HEAD reaches the existing GET fallback route");
+    req.reset_framed_parse_for_reuse(true);
+    fields = ordinary();
+    check(http::prepare_h2c_request(fields, true, req, length) == Status::Ok &&
+          req.query_bounded("name", 64) == "A B" && req.cookie("a") == "one" && req.cookie("b") == "two",
+          "HTTP/2 stream reuse keeps identical cookie and query bytes");
+    req.reset_framed_parse_for_reuse(true);
+    fields = {{":method", "GET"}, {":scheme", "http"}, {":authority", "localhost"}, {":path", "/hello"}};
+    check(http::prepare_h2c_request(fields, true, req, length) == Status::Ok &&
+          req.method == http::Method::Get && req.path == "/hello" && req.host == "localhost" &&
+          req.raw_query.empty() && !req.cookie("a") && !req.cookie("b") && req.header_count("cookie") == 0,
+          "HTTP/2 stream reuse drops previous query, cookie, and host bytes");
+    req.reset_framed_parse_for_reuse(true);
+    fields = ordinary();
+    fields[1].value = "https";
+    check(http::prepare_h3_request(fields, true, req, length) == Status::Ok &&
+          req.query_bounded("name", 64) == "A B" && req.cookie("a") == "one" && req.cookie("b") == "two",
+          "HTTP/3 stream reuse keeps identical cookie and query bytes");
+    req.reset_framed_parse_for_reuse(true);
+    fields = {{":method", "GET"}, {":scheme", "https"}, {":authority", "localhost"}, {":path", "/hello"}};
+    check(http::prepare_h3_request(fields, true, req, length) == Status::Ok &&
+          req.raw_query.empty() && !req.cookie("a") && !req.cookie("b") && req.header_count("cookie") == 0,
+          "HTTP/3 stream reuse drops previous query and cookie bytes");
 
     for (const bool secure : {false, true}) {
         fields = ordinary();
@@ -1896,7 +1918,7 @@ void test_http2_phase12_slab_shared_pin_and_fast_headers() {
               "Shared Response owner releases cleanly once Frame::pin drains");
     }
 
-    // 3. Response inline zero-alloc fast headers (set, overwrite, overflow >38B, >4 slots, remove)
+    // 3. Response inline zero-alloc fast headers (set, overwrite, overflow >48B, >8 slots, remove)
     {
         http::Response r;
         r.set_header("X-Fsus-Search-Index-Generation", "42");
@@ -1932,6 +1954,64 @@ void test_http2_phase12_slab_shared_pin_and_fast_headers() {
         r.remove_header("Content-Encoding");
         check(!r.has_fast_content_encoding() && !r.header("Content-Encoding").has_value(),
               "remove_header clears inline Content-Encoding slot and mask bit");
+        http::Response index;
+        index.set_no_store();
+        index.set_header("X-Fsus-Search-Index-Generation", "42");
+        index.set_header("X-Fsus-Search-Index-Pages", "3");
+        index.set_header("Content-Encoding", "gzip");
+        index.set_header("Vary", "Accept-Encoding");
+        check(index.headers.empty() && index.fast_headers().size() == 5 &&
+                  index.header("X-Fsus-Search-Index-Pages") == "3" &&
+                  index.header("Vary") == "Accept-Encoding",
+              "Public index gzip headers stay inline without spilling the fifth field");
+        index.set_header("X-Fsus-Search-Total", "9");
+        index.set_header("X-Fsus-Public-Article-Media", "1");
+        index.set_header("Cache-Control", "no-store");
+        index.set_header("Retry-After", "1");
+        check(index.headers.empty() && index.fast_headers().size() == 8,
+              "Eight distinct fast headers stay inline");
+        index.set_header("Pragma", "no-cache");
+        check(index.fast_headers().size() == 8 && index.headers.size() == 1 &&
+                  index.header("Pragma") == "no-cache",
+              "A ninth fast header spills to the owned header vector");
+        http::Response corpus;
+        const std::string digest(64, 'a');
+        corpus.set_no_store();
+        corpus.set_header("X-Fsus-Search-Index-Generation", "42");
+        corpus.set_header("X-Fsus-Search-Corpus-Digest", digest);
+        corpus.set_header("X-Fsus-Search-Index-Pages", "3");
+        corpus.set_header("Content-Encoding", "gzip");
+        corpus.set_header("Vary", "Accept-Encoding");
+        check(corpus.headers.empty() && corpus.fast_digest() == digest &&
+                  corpus.header("x-fsus-search-corpus-digest") == digest &&
+                  corpus.fast_headers().size() == 5,
+              "A 64 B corpus digest stays inline beside the public gzip header set");
+        corpus.set_header("X-Fsus-Search-Corpus-Target-Digest", digest);
+        check(corpus.headers.empty() && corpus.fast_digest() == digest &&
+                  corpus.header("X-Fsus-Search-Corpus-Target-Digest") == digest &&
+                  !corpus.header("X-Fsus-Search-Corpus-Digest").has_value(),
+              "Replacing the inline digest switches the corpus digest header name");
+        const std::string oversized_digest(http::Response::kInlineDigestMaxVal + 1, 'b');
+        corpus.set_header("X-Fsus-Search-Corpus-Digest", oversized_digest);
+        check(corpus.fast_digest().empty() && corpus.headers.size() == 1 &&
+                  corpus.header("X-Fsus-Search-Corpus-Digest") == oversized_digest,
+              "An oversized corpus digest spills to the owned header vector");
+        http::Response delta;
+        delta.set_no_store();
+        delta.set_header("X-Fsus-Search-Corpus-Delta", "fspt-v4");
+        delta.set_header("X-Fsus-Search-Index-Generation", "42");
+        delta.set_header("X-Fsus-Search-Index-Pages", "3");
+        delta.set_header("ETag", "\"abc\"");
+        check(delta.headers.empty() && delta.header("x-fsus-search-corpus-delta") == "fspt-v4" &&
+                  delta.fast_headers().size() == 4,
+              "A corpus delta header stays in an inline fast slot");
+        http::Response shell;
+        shell.set_no_store();
+        shell.set_header("X-Robots-Tag", "noindex, nofollow");
+        shell.set_header("Referrer-Policy", "no-referrer");
+        check(shell.headers.empty() && shell.header("referrer-policy") == "no-referrer" &&
+                  shell.has_fast_header(http::Response::FastHeaderId::ReferrerPolicy),
+              "A Referrer-Policy override stays in an inline fast slot");
     }
 
     // 4. HPACK fast known-header encoders parity & recycled Decoder vector across alternating header counts

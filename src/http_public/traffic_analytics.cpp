@@ -325,10 +325,10 @@ std::string normalize_traffic_host(std::string_view raw_host) {
     return normalize_host_for_compare(raw_host);
 }
 
-std::string_view classify_referrer_into(std::string_view referer_hdr,
-                                        std::string_view normalized_public_host,
-                                        char (&buf)[128],
-                                        TrafficChannel& out_channel) noexcept {
+std::string_view classify_referrer_into_uncached(std::string_view referer_hdr,
+                                                std::string_view normalized_public_host,
+                                                char (&buf)[128],
+                                                TrafficChannel& out_channel) noexcept {
     out_channel = TrafficChannel::Direct;
     while (!referer_hdr.empty() && (referer_hdr.front() == ' ' || referer_hdr.front() == '\t')) {
         referer_hdr.remove_prefix(1);
@@ -392,6 +392,50 @@ std::string_view classify_referrer_into(std::string_view referer_hdr,
     return host;
 }
 
+std::string_view classify_referrer_into(std::string_view referer_hdr,
+                                        std::string_view normalized_public_host,
+                                        char (&buf)[128],
+                                        TrafficChannel& out_channel) noexcept {
+    constexpr std::size_t kRefererMax = 256;
+    constexpr std::size_t kHostMax = 128;
+    thread_local bool cached_valid = false;
+    thread_local std::uint16_t cached_referer_len = 0;
+    thread_local std::uint8_t cached_host_len = 0;
+    thread_local std::uint8_t cached_domain_len = 0;
+    thread_local TrafficChannel cached_channel = TrafficChannel::Direct;
+    thread_local char cached_referer[kRefererMax]{};
+    thread_local char cached_host[kHostMax]{};
+    thread_local char cached_domain[kHostMax]{};
+    if (cached_valid && cached_referer_len == referer_hdr.size() &&
+        cached_host_len == normalized_public_host.size() &&
+        referer_hdr.size() <= kRefererMax && normalized_public_host.size() <= kHostMax &&
+        std::memcmp(cached_referer, referer_hdr.data(), referer_hdr.size()) == 0 &&
+        std::memcmp(cached_host, normalized_public_host.data(), normalized_public_host.size()) == 0) {
+        out_channel = cached_channel;
+        if (cached_domain_len == 6 && std::memcmp(cached_domain, "direct", 6) == 0) return "direct";
+        std::memcpy(buf, cached_domain, cached_domain_len);
+        return std::string_view(buf, cached_domain_len);
+    }
+
+    const auto domain = classify_referrer_into_uncached(referer_hdr, normalized_public_host, buf, out_channel);
+    if (referer_hdr.size() <= kRefererMax && normalized_public_host.size() <= kHostMax &&
+        domain.size() <= kHostMax) {
+        if (!referer_hdr.empty()) std::memcpy(cached_referer, referer_hdr.data(), referer_hdr.size());
+        if (!normalized_public_host.empty()) {
+            std::memcpy(cached_host, normalized_public_host.data(), normalized_public_host.size());
+        }
+        std::memcpy(cached_domain, domain.data(), domain.size());
+        cached_referer_len = static_cast<std::uint16_t>(referer_hdr.size());
+        cached_host_len = static_cast<std::uint8_t>(normalized_public_host.size());
+        cached_domain_len = static_cast<std::uint8_t>(domain.size());
+        cached_channel = out_channel;
+        cached_valid = true;
+    } else {
+        cached_valid = false;
+    }
+    return domain;
+}
+
 TrafficReferrerInfo classify_referrer(std::string_view referer_hdr, std::string_view public_host) {
     char own_buf[128];
     std::string_view raw = public_host;
@@ -417,46 +461,63 @@ TrafficReferrerInfo classify_referrer(std::string_view referer_hdr, std::string_
 }
 
 TrafficClientInfo classify_user_agent(std::string_view ua) noexcept {
-    if (ua.empty()) {
-        return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::Bot, true};
+    constexpr std::size_t kCacheMax = 256;
+    thread_local bool cached_valid = false;
+    thread_local std::uint16_t cached_len = 0;
+    thread_local char cached_ua[kCacheMax]{};
+    thread_local TrafficClientInfo cached_info{};
+    if (cached_valid && cached_len == ua.size() && ua.size() <= kCacheMax &&
+        std::memcmp(cached_ua, ua.data(), ua.size()) == 0) {
+        return cached_info;
     }
 
-    std::uint16_t index = 0;
-    std::uint16_t matches = 0;
-    for (unsigned char c : ua) {
-        index = kUserAgentDfa[index].next[kUserAgentAlphabet.column[c]];
-        matches |= kUserAgentDfa[index].matches;
+    TrafficClientInfo info{TrafficDevice::Other, TrafficBrowser::Bot, true};
+    if (!ua.empty()) {
+        std::uint16_t index = 0;
+        std::uint16_t matches = 0;
+        for (unsigned char c : ua) {
+            index = kUserAgentDfa[index].next[kUserAgentAlphabet.column[c]];
+            matches |= kUserAgentDfa[index].matches;
+        }
+
+        if ((matches & UaFeed) != 0) {
+            info = TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::FeedReader, true};
+        } else if ((matches & UaBot) != 0) {
+            info = TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::Bot, true};
+        } else {
+            const bool mobile = (matches & UaMobile) != 0;
+            TrafficDevice dev = TrafficDevice::Other;
+            if ((matches & UaTablet) != 0 || ((matches & UaAndroid) != 0 && !mobile)) {
+                dev = TrafficDevice::Tablet;
+            } else if (mobile || (matches & UaHandheld) != 0) {
+                dev = TrafficDevice::Mobile;
+            } else if ((matches & UaDesktop) != 0) {
+                dev = TrafficDevice::Desktop;
+            }
+
+            TrafficBrowser br = TrafficBrowser::Other;
+            if ((matches & UaEdge) != 0) {
+                br = TrafficBrowser::Edge;
+            } else if ((matches & UaFirefox) != 0) {
+                br = TrafficBrowser::Firefox;
+            } else if ((matches & UaChrome) != 0) {
+                br = TrafficBrowser::Chrome;
+            } else if ((matches & UaSafari) != 0) {
+                br = TrafficBrowser::Safari;
+            }
+            info = TrafficClientInfo{dev, br, false};
+        }
     }
 
-    if ((matches & UaFeed) != 0) {
-        return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::FeedReader, true};
+    if (ua.size() <= kCacheMax) {
+        if (!ua.empty()) std::memcpy(cached_ua, ua.data(), ua.size());
+        cached_len = static_cast<std::uint16_t>(ua.size());
+        cached_info = info;
+        cached_valid = true;
+    } else {
+        cached_valid = false;
     }
-    if ((matches & UaBot) != 0) {
-        return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::Bot, true};
-    }
-
-    const bool mobile = (matches & UaMobile) != 0;
-    TrafficDevice dev = TrafficDevice::Other;
-    if ((matches & UaTablet) != 0 || ((matches & UaAndroid) != 0 && !mobile)) {
-        dev = TrafficDevice::Tablet;
-    } else if (mobile || (matches & UaHandheld) != 0) {
-        dev = TrafficDevice::Mobile;
-    } else if ((matches & UaDesktop) != 0) {
-        dev = TrafficDevice::Desktop;
-    }
-
-    TrafficBrowser br = TrafficBrowser::Other;
-    if ((matches & UaEdge) != 0) {
-        br = TrafficBrowser::Edge;
-    } else if ((matches & UaFirefox) != 0) {
-        br = TrafficBrowser::Firefox;
-    } else if ((matches & UaChrome) != 0) {
-        br = TrafficBrowser::Chrome;
-    } else if ((matches & UaSafari) != 0) {
-        br = TrafficBrowser::Safari;
-    }
-
-    return TrafficClientInfo{dev, br, false};
+    return info;
 }
 
 // =============================================================================
@@ -802,6 +863,19 @@ std::uint64_t SiteTrafficAggregator::hash_visitor_daily(std::int64_t utc_day,
         }
     }
 
+    thread_local bool cached_valid = false;
+    thread_local std::int64_t cached_day = 0;
+    thread_local TrafficDevice cached_device{};
+    thread_local TrafficBrowser cached_browser{};
+    thread_local std::uint8_t cached_ip_len = 0;
+    thread_local char cached_ip[64]{};
+    thread_local std::uint64_t cached_hash = 0;
+    if (cached_valid && cached_day == utc_day && cached_device == device && cached_browser == browser &&
+        cached_ip_len == remote_ip.size() && remote_ip.size() <= sizeof(cached_ip) &&
+        std::memcmp(cached_ip, remote_ip.data(), remote_ip.size()) == 0) [[likely]] {
+        return cached_hash;
+    }
+
     crypto::Sha256 sha;
     sha.update(daily_salts_[parity]);
     const std::uint8_t meta[3] = {
@@ -814,7 +888,17 @@ std::uint64_t SiteTrafficAggregator::hash_visitor_daily(std::int64_t utc_day,
         sha.update(as_bytes(remote_ip));
     }
     const auto digest = sha.finalize();
-    return read_u64_le(digest.data());
+    const std::uint64_t hash = read_u64_le(digest.data());
+    if (remote_ip.size() <= sizeof(cached_ip)) {
+        cached_day = utc_day;
+        cached_device = device;
+        cached_browser = browser;
+        cached_ip_len = static_cast<std::uint8_t>(remote_ip.size());
+        if (!remote_ip.empty()) std::memcpy(cached_ip, remote_ip.data(), remote_ip.size());
+        cached_hash = hash;
+        cached_valid = true;
+    }
+    return hash;
 }
 
 void SiteTrafficAggregator::record_observation(const TrafficObservation& obs) noexcept {
@@ -1620,11 +1704,43 @@ bool AdminSessionDigestTracker::contains(const Digest& digest) const noexcept {
     return std::binary_search(g.get()->begin(), g.get()->end(), digest);
 }
 
+std::optional<std::array<std::uint8_t, 48>>
+reuse_session_token_digest_384(std::string_view tok) noexcept {
+    if (tok.empty() || tok.size() > 256) return std::nullopt;
+    struct Cache {
+        bool valid = false;
+        std::uint16_t len = 0;
+        char tok[256]{};
+        std::array<std::uint8_t, 48> digest{};
+        void wipe() noexcept {
+            sec::secure_zero(tok, sizeof(tok));
+            sec::secure_zero(digest.data(), digest.size());
+            valid = false;
+            len = 0;
+        }
+        ~Cache() { wipe(); }
+    };
+    thread_local Cache cache;
+    if (cache.valid && cache.len == tok.size() &&
+        sec::ct_equal(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(cache.tok), cache.len),
+                      as_bytes(tok))) {
+        return cache.digest;
+    }
+    cache.wipe();
+    auto dig = crypto::hash_session_token_384(tok);
+    if (!dig) return std::nullopt;
+    std::memcpy(cache.tok, tok.data(), tok.size());
+    cache.len = static_cast<std::uint16_t>(tok.size());
+    cache.digest = *dig;
+    cache.valid = true;
+    return cache.digest;
+}
+
 bool ServerRuntimeContext::is_active_admin_request(const http::Request& req) const noexcept {
     if (!capabilities.admin_enabled || !admin_session_digests) return false;
     auto tok = req.cookie(capabilities.session_cookie_name());
     if (!tok || tok->empty()) return false;
-    auto dig = crypto::hash_session_token_384(*tok);
+    auto dig = reuse_session_token_digest_384(*tok);
     if (!dig) return false;
     return admin_session_digests->contains(*dig);
 }
