@@ -1055,17 +1055,38 @@ void test_tiered_caches_and_projections() {
         auto blob = std::make_shared<server::PrecompressedBlob>();
         blob->raw.assign(16, 7);
         concurrent.put_blob(7, blob);
+        std::atomic<bool> reader_ready{false};
         std::atomic<bool> stop{false};
         std::atomic<int> hits{0};
         std::jthread reader([&] {
-            while (!stop.load(std::memory_order_relaxed)) {
+            reader_ready.store(true, std::memory_order_release);
+            while (!stop.load(std::memory_order_acquire)) {
                 if (concurrent.try_get_blob_nonblocking(7)) hits.fetch_add(1, std::memory_order_relaxed);
             }
         });
+        const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!reader_ready.load(std::memory_order_acquire)) {
+            check(std::chrono::steady_clock::now() < ready_deadline,
+                  "RelatedReadingLru concurrent reader starts before bucket replacement");
+            std::this_thread::yield();
+        }
+        const auto hit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (hits.load(std::memory_order_relaxed) == 0) {
+            check(std::chrono::steady_clock::now() < hit_deadline,
+                  "RelatedReadingLru concurrent reader observes the resident key");
+            std::this_thread::yield();
+        }
+        const int hits_before = hits.load(std::memory_order_relaxed);
         for (int i = 0; i < 2000; ++i) concurrent.put_blob(7, blob);
-        stop.store(true, std::memory_order_relaxed);
+        const auto overlap_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (hits.load(std::memory_order_relaxed) <= hits_before) {
+            check(std::chrono::steady_clock::now() < overlap_deadline,
+                  "RelatedReadingLru concurrent reader continues through bucket replacement");
+            std::this_thread::yield();
+        }
+        stop.store(true, std::memory_order_release);
         reader.join();
-        check(hits.load(std::memory_order_relaxed) > 0 && concurrent.get(7) != nullptr,
+        check(hits.load(std::memory_order_relaxed) > hits_before && concurrent.get(7) != nullptr,
               "RelatedReadingLru wait-free readers survive concurrent bucket replacement");
     }
     {
