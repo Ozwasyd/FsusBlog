@@ -1713,6 +1713,8 @@ struct H2ConnState {
     void reset_for_reuse(http2::ConnectionConfig cfg) noexcept {
         in_flight_cancels.cancel_all();
         pending_completions.clear();
+        retained.reset();
+        retained_cap = 0;
         input_end = 0;
         consumed = 0;
         connection.reset_for_reuse(std::move(cfg));
@@ -1723,8 +1725,10 @@ struct H2ConnState {
         closing = false;
     }
 
-    // Leave receive buffer uninitialized: only bytes written by recv/handoff are read.
-    std::array<std::uint8_t, InputCap> input;
+    // Incomplete frame tails live in a reactor-leased slab between turns.
+    // Steady-state complete-frame reads parse from the reactor scratch buffer.
+    std::unique_ptr<std::uint8_t[]> retained;
+    std::uint32_t retained_cap = 0;
     std::size_t input_end = 0;
     std::size_t consumed = 0;
     http2::Connection connection;
@@ -3870,6 +3874,74 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             constexpr auto head_capacity = 2 * record_wire;
             auto tls_scratch = impl_->cfg.enable_tcp_tls
                 ? std::make_unique_for_overwrite<std::uint8_t[]>(TcpTls::kBurstWireBytes + head_capacity) : nullptr;
+            alignas(64) std::array<std::uint8_t, H2ConnState::InputCap> h2_rx_scratch{};
+            constexpr std::size_t kH2PartialTierCap[3] = {4096, 16384, H2ConnState::InputCap};
+            constexpr std::size_t kH2PartialMaxPerTier = 32;
+            struct H2PartialPool {
+                std::vector<std::unique_ptr<std::uint8_t[]>> free[3];
+
+                static std::size_t tier_for(std::size_t n) noexcept {
+                    if (n <= kH2PartialTierCap[0]) return 0;
+                    if (n <= kH2PartialTierCap[1]) return 1;
+                    return 2;
+                }
+
+                void release(H2ConnState& h2) noexcept {
+                    if (!h2.retained) {
+                        h2.retained_cap = 0;
+                        return;
+                    }
+                    const auto tier = tier_for(h2.retained_cap == 0 ? 1 : h2.retained_cap);
+                    if (h2.retained_cap == kH2PartialTierCap[tier] && free[tier].size() < kH2PartialMaxPerTier) {
+                        free[tier].push_back(std::move(h2.retained));
+                    } else {
+                        h2.retained.reset();
+                    }
+                    h2.retained_cap = 0;
+                }
+
+                [[nodiscard]] bool retain(H2ConnState& h2, const std::uint8_t* src, std::size_t n) {
+                    if (n == 0) {
+                        release(h2);
+                        h2.input_end = 0;
+                        h2.consumed = 0;
+                        return true;
+                    }
+                    if (n > H2ConnState::InputCap || src == nullptr) return false;
+                    const auto tier = tier_for(n);
+                    const auto cap = kH2PartialTierCap[tier];
+                    if (!h2.retained || h2.retained_cap < n) {
+                        release(h2);
+                        if (!free[tier].empty()) {
+                            h2.retained = std::move(free[tier].back());
+                            free[tier].pop_back();
+                        } else {
+                            h2.retained = std::make_unique_for_overwrite<std::uint8_t[]>(cap);
+                        }
+                        h2.retained_cap = static_cast<std::uint32_t>(cap);
+                    }
+                    std::memcpy(h2.retained.get(), src, n);
+                    h2.consumed = 0;
+                    h2.input_end = n;
+                    return true;
+                }
+
+                [[nodiscard]] bool load(H2ConnState& h2, std::uint8_t* scratch) noexcept {
+                    if (h2.input_end < h2.consumed || h2.input_end > H2ConnState::InputCap) return false;
+                    const auto n = h2.input_end - h2.consumed;
+                    if (n == 0) {
+                        release(h2);
+                        h2.input_end = 0;
+                        h2.consumed = 0;
+                        return true;
+                    }
+                    if (!h2.retained || h2.retained_cap < h2.input_end) return false;
+                    std::memcpy(scratch, h2.retained.get() + h2.consumed, n);
+                    h2.consumed = 0;
+                    h2.input_end = n;
+                    return true;
+                }
+            } h2_partial_pool;
             struct TlsHttpInput {
                 std::uint8_t* data;
                 std::size_t used = 0;
@@ -3916,6 +3988,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             auto close_conn = [&](int cfd) {
                 upload_slot.release(cfd);
                 if (ConnState* cs = conns.find(cfd)) {
+                    if (cs->h2) h2_partial_pool.release(*cs->h2);
                     if (cs->deferred_stop) cs->deferred_stop->request_stop();
                     if (cs->is_websocket && cs->ws_conn) {
                         cs->ws_conn->mark_closed();
@@ -4054,7 +4127,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 if (buffered_now == 0) {
                     h2.input_end = h2.consumed = 0;
                 } else if (h2.consumed > 0 && (H2ConnState::InputCap - h2.input_end) < 16384) {
-                    std::memmove(h2.input.data(), h2.input.data() + h2.consumed, buffered_now);
+                    std::memmove(h2_rx_scratch.data(), h2_rx_scratch.data() + h2.consumed, buffered_now);
                     h2.input_end = buffered_now;
                     h2.consumed = 0;
                 }
@@ -4069,7 +4142,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 conns.touch_activity(cs, now_ns);
                 if (!cs.tls->feed_encrypted_into(
                         std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
-                        h2.input.data(), h2.input_end, H2ConnState::InputCap,
+                        h2_rx_scratch.data(), h2.input_end, H2ConnState::InputCap,
                         cs.in_buf, cs.wire_tx)) {
                     (void)flush_wire_tx(cs, now_ns);
                     return -1;
@@ -4655,6 +4728,28 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             auto drive_h2 = [&](ConnState& cs, bool readable, bool writable, std::int64_t now_ns) -> bool {
                 auto& h2 = *cs.h2;
+                if (!h2_partial_pool.load(h2, h2_rx_scratch.data())) return false;
+                struct H2RxCommit {
+                    H2PartialPool& pool;
+                    H2ConnState& h2;
+                    std::uint8_t* scratch;
+                    bool done = false;
+                    ~H2RxCommit() {
+                        if (!done) {
+                            try { (void)commit(); } catch (...) {}
+                        }
+                    }
+                    bool commit() {
+                        done = true;
+                        if (h2.consumed >= h2.input_end) {
+                            pool.release(h2);
+                            h2.consumed = 0;
+                            h2.input_end = 0;
+                            return true;
+                        }
+                        return pool.retain(h2, scratch + h2.consumed, h2.input_end - h2.consumed);
+                    }
+                } h2_rx_commit{h2_partial_pool, h2, h2_rx_scratch.data()};
                 const int fd = cs.fd;
                 const auto sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                     return h2.output.push(header, payload, owner);
@@ -4721,14 +4816,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (buffered_now == 0) {
                             h2.input_end = h2.consumed = 0;
                         } else if (avail_room > H2ConnState::InputCap - h2.input_end) {
-                            std::memmove(h2.input.data(), h2.input.data() + h2.consumed, buffered_now);
+                            std::memmove(h2_rx_scratch.data(), h2_rx_scratch.data() + h2.consumed, buffered_now);
                             h2.input_end = buffered_now;
                             h2.consumed = 0;
                         }
                         const auto take = std::min<std::size_t>(
                             cs.in_buf.size() - cs.in_consumed, H2ConnState::InputCap - h2.input_end);
                         if (take == 0) break;
-                        std::memcpy(h2.input.data() + h2.input_end, cs.in_buf.data() + cs.in_consumed, take);
+                        std::memcpy(h2_rx_scratch.data() + h2.input_end, cs.in_buf.data() + cs.in_consumed, take);
                         h2.input_end += take;
                         cs.in_consumed += take;
                         drained = true;
@@ -4764,12 +4859,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (buffered == 0) {
                             h2.input_end = h2.consumed = 0;
                         } else if (limit > H2ConnState::InputCap - h2.input_end) {
-                            std::memmove(h2.input.data(), h2.input.data() + h2.consumed, buffered);
+                            std::memmove(h2_rx_scratch.data(), h2_rx_scratch.data() + h2.consumed, buffered);
                             h2.input_end = buffered;
                             h2.consumed = 0;
                         }
                         bool blocked = false;
-                        const auto n = sys::recv_nonblocking(fd, std::span(h2.input).subspan(h2.input_end, limit), blocked);
+                        const auto n = sys::recv_nonblocking(
+                            fd, std::span(h2_rx_scratch).subspan(h2.input_end, limit), blocked);
                         if (n < 0 && !blocked) return false;
                         if (n == 0 && !blocked) {
                             h2.read_eof = true;
@@ -4810,7 +4906,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     while (!h2.closing && h2.consumed < h2.input_end && h2.output.can_accept()) {
                         http2::FrameView frame;
                         const auto state = http2::read_frame(
-                            std::span(h2.input).subspan(h2.consumed, h2.input_end - h2.consumed),
+                            std::span(h2_rx_scratch).subspan(h2.consumed, h2.input_end - h2.consumed),
                             http2::DefaultMaxFramePayload, frame);
                         if (state == http2::FrameState::Incomplete) {
                             incomplete_frame = true;
@@ -4908,7 +5004,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     (!cs.tls || (cs.in_buf.empty() && h2.input_end - h2.consumed < H2ConnState::InputCap));
                 const bool want_w = tx_pending || (!h2.closing && more_buffered_work);
                 set_interest(cs, want_r, want_w);
-                return true;
+                return h2_rx_commit.commit();
             };
 
             Request reusable_req;
@@ -5868,8 +5964,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                         .inline_single_frame_data = true,
                                     });
                                     if (tail > 0) {
-                                        std::memcpy(cs.h2->input.data(), ptr + http2::ClientPreface.size(), tail);
-                                        cs.h2->input_end = tail;
+                                        if (!h2_partial_pool.retain(
+                                                *cs.h2,
+                                                reinterpret_cast<const std::uint8_t*>(ptr + http2::ClientPreface.size()),
+                                                tail)) {
+                                            close_conn(cfd);
+                                            continue;
+                                        }
                                     }
                                     const auto begin_sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                                         return cs.h2->output.push(header, payload, owner);
@@ -5958,8 +6059,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 .inline_single_frame_data = true,
                             });
                             if (tail > 0) {
-                                std::memcpy(cs.h2->input.data(), cs.in_buf.data() + http2::ClientPreface.size(), tail);
-                                cs.h2->input_end = tail;
+                                if (!h2_partial_pool.retain(
+                                        *cs.h2,
+                                        reinterpret_cast<const std::uint8_t*>(cs.in_buf.data() + http2::ClientPreface.size()),
+                                        tail)) {
+                                    close_conn(cfd);
+                                    continue;
+                                }
                             }
                             std::string{}.swap(cs.in_buf);
                             cs.in_consumed = 0;
