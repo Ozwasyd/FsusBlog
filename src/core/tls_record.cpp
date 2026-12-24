@@ -648,6 +648,9 @@ Tls13TcpServer::~Tls13TcpServer() noexcept {
     tx_hs_keys_.wipe();
     rx_app_keys_.wipe();
     tx_app_keys_.wipe();
+    ktls_tx_offloaded_ = false;
+    ktls_tx_rekey_ = false;
+    ktls_tx_control_type_ = 0;
 }
 
 void Tls13TcpServer::reset_for_reuse(TlsTcpServerConfig cfg) noexcept {
@@ -679,6 +682,9 @@ void Tls13TcpServer::reset_for_reuse(TlsTcpServerConfig cfg) noexcept {
     error_.clear();
     peer_closed_ = false;
     resumed_psk_ = false;
+    ktls_tx_offloaded_ = false;
+    ktls_tx_rekey_ = false;
+    ktls_tx_control_type_ = 0;
 }
 
 void Tls13TcpServer::compute_transcript_hash(std::span<std::uint8_t> out) const noexcept {
@@ -745,7 +751,10 @@ bool Tls13TcpServer::fail_with_alert(std::uint8_t alert_desc, std::string_view r
     state_ = State::Failed;
     error_ = std::string(reason);
     const std::array<std::uint8_t, 2> alert_msg = {2u, alert_desc}; // fatal
-    if (tx_app_keys_.active) write_encrypted_record(tx_app_keys_, kRecAlert, alert_msg, out_tx);
+    if (ktls_tx_offloaded_ && tx_app_keys_.active) {
+        out_tx.insert(out_tx.end(), alert_msg.begin(), alert_msg.end());
+        ktls_tx_control_type_ = kRecAlert;
+    } else if (tx_app_keys_.active) write_encrypted_record(tx_app_keys_, kRecAlert, alert_msg, out_tx);
     else if (tx_hs_keys_.active) write_encrypted_record(tx_hs_keys_, kRecAlert, alert_msg, out_tx);
     else write_plaintext_record(kRecAlert, alert_msg, out_tx);
     return false;
@@ -815,7 +824,59 @@ std::size_t Tls13TcpServer::encrypt_app_data_burst(
 void Tls13TcpServer::append_close_notify(std::vector<std::uint8_t>& out_wire_tx) {
     if (!tx_app_keys_.active) return;
     const std::array<std::uint8_t, 2> cn = {1u, kAlertCloseNotify};
+    if (ktls_tx_offloaded_) {
+        out_wire_tx.insert(out_wire_tx.end(), cn.begin(), cn.end());
+        ktls_tx_control_type_ = kRecAlert;
+        return;
+    }
     write_encrypted_record(tx_app_keys_, kRecAlert, cn, out_wire_tx);
+}
+
+bool Tls13TcpServer::export_ktls_tx_keys(KtlsTxKeys& out) const noexcept {
+    out.wipe();
+    if (state_ != State::Complete || !tx_app_keys_.active) return false;
+    if (cipher_ != kCipherAes128GcmSha256 && cipher_ != kCipherAes256GcmSha384) return false;
+    out.cipher = cipher_;
+    out.iv = tx_app_keys_.iv;
+    out.seq = tx_app_keys_.seq;
+    HkdfPrkAny prk(cipher_, std::span(tx_app_keys_.traffic_secret).first(tx_app_keys_.hash_len));
+    if (cipher_ == kCipherAes256GcmSha384) {
+        out.key_len = 32;
+        prk.expand_label("key", {}, out.key);
+    } else {
+        out.key_len = 16;
+        prk.expand_label("key", {}, std::span<std::uint8_t>(out.key.data(), 16));
+    }
+    return true;
+}
+
+void Tls13TcpServer::set_ktls_tx_offload(bool enabled) noexcept {
+    ktls_tx_offloaded_ = enabled;
+    if (!enabled) {
+        ktls_tx_rekey_ = false;
+        ktls_tx_control_type_ = 0;
+    }
+}
+
+std::uint8_t Tls13TcpServer::take_ktls_tx_control_type() noexcept {
+    return std::exchange(ktls_tx_control_type_, 0);
+}
+
+bool Tls13TcpServer::take_ktls_tx_rekey() noexcept {
+    return std::exchange(ktls_tx_rekey_, false);
+}
+
+bool Tls13TcpServer::ktls_tx_needs_key_update(std::uint64_t records_sent) const noexcept {
+    return ktls_tx_offloaded_ && records_sent >= kRotateAfterRecords;
+}
+
+void Tls13TcpServer::emit_ktls_tx_key_update(std::vector<std::uint8_t>& out_wire_tx) {
+    if (!ktls_tx_offloaded_ || !tx_app_keys_.active) return;
+    constexpr std::array<std::uint8_t, 5> message{kHsKeyUpdate, 0, 0, 1, 0};
+    out_wire_tx.insert(out_wire_tx.end(), message.begin(), message.end());
+    ktls_tx_control_type_ = kRecHandshake;
+    tx_app_keys_.rotate(cipher_);
+    ktls_tx_rekey_ = true;
 }
 
 Tls13TcpServer::ClientHelloStage Tls13TcpServer::stage_client_hello(
@@ -1050,7 +1111,10 @@ bool Tls13TcpServer::process_handshake_bytes(std::span<const std::uint8_t> data,
                     return fail_with_alert(kAlertIllegalParameter, "Invalid TLS KeyUpdate", out_tx);
                 }
                 rx_app_keys_.rotate(cipher_);
-                if (body[0] == 1) append_key_update(tx_app_keys_, out_tx);
+                if (body[0] == 1) {
+                    if (ktls_tx_offloaded_) emit_ktls_tx_key_update(out_tx);
+                    else append_key_update(tx_app_keys_, out_tx);
+                }
             } else {
                 return fail_with_alert(kAlertUnexpectedMessage, "Unexpected post-handshake message", out_tx);
             }

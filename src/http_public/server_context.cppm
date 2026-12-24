@@ -59,6 +59,8 @@ struct SiteCapabilities {
     int reactor_affinity = -1;
     // -1 auto, 0 off, >0 explicit microseconds.
     int busy_poll_us = -1;
+    // -1 auto, 0 off, 1 on. Auto probes Linux TCP_ULP tls at bind.
+    int ktls_tx = -1;
     bool reader_registration = false;
     bool site_persistent_refresh = false;
     PublicSearchMode public_search_mode = PublicSearchMode::Server;

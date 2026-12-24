@@ -305,6 +305,7 @@ int main(int argc, char** argv) {
         pipe_cfg.adaptive_transport = adaptive_transport;
         pipe_cfg.reactor_affinity = caps.reactor_affinity;
         pipe_cfg.busy_poll_us = caps.busy_poll_us;
+        pipe_cfg.ktls_tx = caps.ktls_tx;
         pipe_cfg.h2_max_concurrent_streams = static_cast<std::uint32_t>(h2_max_streams);
         pipe_cfg.work_threads = work_threads;
 
