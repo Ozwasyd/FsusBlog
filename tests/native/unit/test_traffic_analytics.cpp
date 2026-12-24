@@ -116,6 +116,12 @@ void test_path_referrer_ua_classifiers() {
     check(r_search.channel == server::TrafficChannel::Search && r_search.domain == "google.com", "Google -> search, strips path/query/www");
     auto r_ext = server::classify_referrer("https://github.com/Ozwasyd/FsusBlogV3/issues/1", "blog.example.com");
     check(r_ext.channel == server::TrafficChannel::Referral && r_ext.domain == "github.com", "GitHub -> referral domain only");
+    auto r_search_again = server::classify_referrer("https://www.google.com/search?q=fsusblog", "blog.example.com");
+    check(r_search_again.channel == server::TrafficChannel::Search && r_search_again.domain == "google.com",
+          "Repeated Google referer reuses the previous classification");
+    auto r_direct_again = server::classify_referrer("", "blog.example.com");
+    check(r_direct_again.channel == server::TrafficChannel::Direct && r_direct_again.domain == "direct",
+          "A different referer replaces the cached classification");
 
     // UA classification
     auto u_chrome = server::classify_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36");
@@ -126,6 +132,14 @@ void test_path_referrer_ua_classifiers() {
     check(u_bot.is_bot && u_bot.browser == server::TrafficBrowser::Bot, "Googlebot classified as bot");
     auto u_feed = server::classify_user_agent("NetNewsWire (RSS Reader; https://netnewswire.com/)");
     check(u_feed.is_bot && u_feed.browser == server::TrafficBrowser::FeedReader, "NetNewsWire classified as feed reader");
+    auto u_chrome_again = server::classify_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36");
+    check(!u_chrome_again.is_bot && u_chrome_again.device == server::TrafficDevice::Desktop &&
+              u_chrome_again.browser == server::TrafficBrowser::Chrome,
+          "Repeated Chrome User-Agent reuses the previous classification");
+    auto u_iphone_again = server::classify_user_agent("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1");
+    check(!u_iphone_again.is_bot && u_iphone_again.device == server::TrafficDevice::Mobile &&
+              u_iphone_again.browser == server::TrafficBrowser::Safari,
+          "A different User-Agent replaces the cached classification");
 }
 
 void test_user_agent_matches_independent_reference() {
@@ -307,6 +321,20 @@ void test_aggregator_and_admin_exclusion_tracker() {
     check(!tracker.contains(d1) && tracker.contains(d2), "Evicted digest removed immediately");
     tracker.replace_all({d1});
     check(tracker.contains(d1) && !tracker.contains(d2), "replace_all swaps active set atomically");
+
+    const std::string token_a(64, 'a');
+    const std::string token_b(64, 'b');
+    const auto first = server::reuse_session_token_digest_384(token_a);
+    const auto again = server::reuse_session_token_digest_384(token_a);
+    const auto other = server::reuse_session_token_digest_384(token_b);
+    const auto restored = server::reuse_session_token_digest_384(token_a);
+    require(first && again && other && restored, "Session digest reuse returns a digest for valid tokens");
+    check(*first == *again && *first == crypto::hash_session_token_384(token_a),
+          "Repeated session tokens reuse the same SHA-384 digest");
+    check(*other == crypto::hash_session_token_384(token_b) && *other != *first,
+          "A different session token replaces the cached digest");
+    check(*restored == *first, "Returning to the previous session token recomputes the matching digest");
+    check(!server::reuse_session_token_digest_384(""), "An empty session token is rejected");
 }
 
 const fsus::test::Registrar reg_hll{"traffic", "hll4096_accuracy_and_merge", fsus::test::Tier::Fast, test_hll4096_accuracy_and_merge};

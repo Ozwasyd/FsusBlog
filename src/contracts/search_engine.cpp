@@ -2448,6 +2448,22 @@ struct BoundedSearchFrameCache {
         return lookup_waitfree(shards_[h & (NumShards - 1)], h, key);
     }
 
+    [[nodiscard]] const Frame* borrow_frame_nonblocking(std::string_view key, RcuBorrowPin& pin) noexcept {
+        const std::size_t h = std::hash<std::string_view>{}(key);
+        const Shard& sh = shards_[h & (NumShards - 1)];
+        auto g = sh.rcu.read_guard();
+        const auto* snap = g.get();
+        if (!snap) return nullptr;
+        const std::size_t n = snap->count;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (snap->hashes[i] == h && *snap->entries[i].key == key) [[likely]] {
+                pin = g.detach_pin();
+                return snap->entries[i].value.get();
+            }
+        }
+        return nullptr;
+    }
+
     template <typename ComputeFn>
     std::shared_ptr<const Frame> get_or_compute(std::string_view key, ComputeFn&& compute_fn) {
         const std::size_t h = std::hash<std::string_view>{}(key);
@@ -2534,7 +2550,7 @@ struct WideSpoolFile {
 struct SharedPageRecord {
     std::shared_ptr<const PageCacheKey> key;
     std::shared_ptr<const std::vector<std::uint8_t>> ram_bytes; // empty when spooled to disk
-    std::shared_ptr<const std::vector<std::uint8_t>> gzip_bytes; // precompressed level-1 gzip for the local corpus
+    std::shared_ptr<const std::vector<std::uint8_t>> gzip_bytes; // precompressed level-1 gzip for resident corpus pages
     std::shared_ptr<const WideSpoolFile> spool;
     std::uint64_t spool_offset = 0;
     std::size_t byte_length = 0;
@@ -3292,7 +3308,6 @@ void PublicSearchEngine::build_incremental(
         built_pages.resize(slices.size());
         const bool may_build_local = build_local_corpus &&
             slices.size() <= wire::limits::SearchCorpusMaxPages;
-        const bool previous_had_local = prev_impl && !prev_impl->local_pages.empty();
         auto gzip_eligible = [](std::size_t size) noexcept {
             return size >= 1024 && size <= 4 * 1024 * 1024;
         };
@@ -3331,8 +3346,7 @@ void PublicSearchEngine::build_incremental(
                             rec.spool = disk->spool;
                             rec.spool_offset = disk->spool_offset;
                         }
-                        if (!may_build_local) rec.gzip_bytes.reset();
-                        if (resident && may_build_local && !previous_had_local &&
+                        if ((may_build_local || build_wide_corpus) &&
                             !rec.gzip_bytes && gzip_eligible(rec.byte_length)) {
                             pages_to_prepare.push_back(i);
                         }
@@ -3383,12 +3397,17 @@ void PublicSearchEngine::build_incremental(
             logical_bytes <= wire::limits::SearchWideCorpusTotalBytes;
         const bool spool_wide = keep_wide && logical_bytes > wide_ram_cap_bytes;
 
-        // Only admitted local pages need gzip. A matched disk page is added
-        // to this pass only when the current build needs its resident bytes.
-        if (keep_local || (keep_wide && !spool_wide)) {
+        // Local pages and wide pages share one gzip copy. Disk-spooled wide
+        // pages keep that gzip after the raw bytes move to the spool file.
+        if (keep_local || keep_wide) {
             if (!keep_local) pages_to_prepare.clear();
+            std::vector<char> queued(built_pages.size(), 0);
+            for (const auto i : pages_to_prepare) queued[i] = 1;
             for (std::size_t i = 0; i < built_pages.size(); ++i) {
-                if (!built_pages[i].ram_bytes) pages_to_prepare.push_back(i);
+                if ((!built_pages[i].ram_bytes || !built_pages[i].gzip_bytes) && !queued[i]) {
+                    pages_to_prepare.push_back(i);
+                    queued[i] = 1;
+                }
             }
             sys::run_heavy_cpu_batch(pages_to_prepare.size(), analysis_workers, [&](std::size_t job) {
                 auto& page = built_pages[pages_to_prepare[job]];
@@ -3397,7 +3416,7 @@ void PublicSearchEngine::build_incremental(
                     if (!read_spooled_page(page, *raw)) throw std::runtime_error("Short read restoring a wide search shard");
                     page.ram_bytes = std::move(raw);
                 }
-                if (keep_local && !page.gzip_bytes) precompress_local(page);
+                if ((keep_local || keep_wide) && !page.gzip_bytes) precompress_local(page);
             });
         }
 
@@ -3548,9 +3567,11 @@ void PublicSearchEngine::build_incremental(
                 next->stats.wide_spooled_to_disk = true;
             }
             for (auto& page : built_pages) {
-                if (spool_wide) page.ram_bytes.reset();
-                else page.spool.reset();
-                page.gzip_bytes.reset();
+                if (spool_wide) {
+                    page.ram_bytes.reset();
+                } else {
+                    page.spool.reset();
+                }
             }
             next->wide_pages = std::move(built_pages);
         }
@@ -4586,6 +4607,16 @@ std::shared_ptr<const PublicSearchEngine::CachedFrame> PublicSearchEngine::try_g
     return cache->try_get_nonblocking(cache_key);
 }
 
+PublicSearchEngine::CachedFrameBorrow PublicSearchEngine::try_borrow_cached_frame_nonblocking(
+    std::string_view cache_key) const noexcept {
+    CachedFrameBorrow out;
+    if (!impl_) return out;
+    auto* cache = impl_->frame_cache_ptr.load(std::memory_order_acquire);
+    if (!cache) return out;
+    out.frame_ = cache->borrow_frame_nonblocking(cache_key, out.pin_);
+    return out;
+}
+
 std::shared_ptr<const PublicSearchEngine::CachedFrame> PublicSearchEngine::get_or_compute_cached_frame(
     std::string_view cache_key,
     const std::function<std::vector<std::uint8_t>()>& compute_fn) const {
@@ -4973,6 +5004,11 @@ std::optional<std::span<const std::uint8_t>> PublicSearchEngine::wide_shard_page
     const auto& pg = impl_->wide_pages[page_index];
     if (!pg.ram_bytes) return std::nullopt;
     return std::span<const std::uint8_t>(*pg.ram_bytes);
+}
+
+std::span<const std::uint8_t> PublicSearchEngine::wide_shard_page_gzip(std::size_t page_index) const noexcept {
+    if (!impl_ || page_index >= impl_->wide_pages.size() || !impl_->wide_pages[page_index].gzip_bytes) return {};
+    return *impl_->wide_pages[page_index].gzip_bytes;
 }
 
 std::optional<WideSpoolSlice> PublicSearchEngine::wide_shard_spool_slice(std::size_t page_index) const noexcept {

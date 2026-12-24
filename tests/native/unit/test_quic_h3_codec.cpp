@@ -3307,6 +3307,13 @@ void test_phase47_huffman_hpack_qpack_and_tls_cert() {
         require(http2::hpack::huffman_decode(all_enc, decoded_all, 1024) == http2::hpack::DecodeStatus::Ok &&
                 decoded_all == all_bytes,
                 "All 256 byte values round-trip bit-exact through RFC 7541 Huffman codec");
+        require(http2::hpack::huffman_decode(all_enc, decoded_all, 1024) == http2::hpack::DecodeStatus::Ok &&
+                decoded_all == all_bytes,
+                "Huffman decode reuse keeps identical bytes in the destination string");
+        const auto other = from_hex("f1e3c2e5f23a6ba0ab90f4ff").value();
+        require(http2::hpack::huffman_decode(other, decoded_all, 1024) == http2::hpack::DecodeStatus::Ok &&
+                decoded_all == "www.example.com",
+                "Huffman decode reuse replaces the destination when the next literal differs");
     }
 
     // 2. HPACK ResponseEncoder Huffman compression & BREACH/CRIME never-index non-compression invariant
@@ -3358,6 +3365,12 @@ void test_phase47_huffman_hpack_qpack_and_tls_cert() {
                 find_h2("set-cookie") && find_h2("set-cookie")->never_index && find_h2("set-cookie")->value == secret &&
                 find_h2("content-security-policy") && find_h2("content-security-policy")->value == http::kStaticCspHeader,
                 "HPACK Huffman-encoded response round-trips with exact field values and never_index flag");
+        require(dec.decode(h2_block, fields) == http2::hpack::DecodeStatus::Ok &&
+                find_h2(":status") && find_h2(":status")->value == "200" &&
+                find_h2("x-custom-huffman-header") &&
+                find_h2("x-custom-huffman-header")->value == "public, max-age=31536000, immutable" &&
+                find_h2("set-cookie") && find_h2("set-cookie")->value == secret,
+                "HPACK reused decode slots keep identical field bytes");
     }
 
     // 3. QPACK ResponseEncoder Huffman compression & BREACH/CRIME never-index non-compression invariant
@@ -3405,6 +3418,11 @@ void test_phase47_huffman_hpack_qpack_and_tls_cert() {
                 find_h3("set-cookie") && find_h3("set-cookie")->never_index && find_h3("set-cookie")->value == secret &&
                 find_h3("content-security-policy") && find_h3("content-security-policy")->value == http::kStaticCspHeader,
                 "QPACK Huffman-encoded response round-trips with exact field values and never_index flag");
+        require(qpack::decode_field_section(h3_block, fields) == qpack::DecodeStatus::Ok &&
+                find_h3("x-custom-huffman-header") &&
+                find_h3("x-custom-huffman-header")->value == "public, max-age=31536000, immutable" &&
+                find_h3("set-cookie") && find_h3("set-cookie")->value == secret,
+                "QPACK reused decode slots keep identical Huffman field bytes");
     }
 
     // 4. Pre-serialized RFC 8446 Certificate handshake message parity (P-256 & ML-DSA-65)
@@ -3647,7 +3665,7 @@ void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
         r.add(http::Method::Get, "/api/binary/tag/by-name.aeds", mk(6), fast_meta);
         r.add(http::Method::Get, "/api/binary/tag/{id:int}.aeds", mk(7), fast_meta);
 
-        std::vector<std::pair<std::string, std::string>> params;
+        http::RouteParams params;
         auto check_route = [&](std::string_view path, int expect_tag, std::size_t expect_nparams,
                                std::string_view k0 = {}, std::string_view v0 = {},
                                std::string_view k1 = {}, std::string_view v1 = {},
@@ -3660,9 +3678,9 @@ void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
             require(std::string_view(reinterpret_cast<const char*>(resp.owned_body.data()), resp.owned_body.size()) == std::to_string(expect_tag),
                     "Multi-tail route dispatches expected handler");
             require(params.size() == expect_nparams, "Multi-tail route param count matches");
-            if (expect_nparams >= 1) require(params[0].first == k0 && params[0].second == v0, "Param 0 matches");
-            if (expect_nparams >= 2) require(params[1].first == k1 && params[1].second == v1, "Param 1 matches");
-            if (expect_nparams >= 3) require(params[2].first == k2 && params[2].second == v2, "Param 2 matches");
+            if (expect_nparams >= 1) require(params.name(0) == k0 && params.value(0, path) == v0, "Param 0 matches");
+            if (expect_nparams >= 2) require(params.name(1) == k1 && params.value(1, path) == v1, "Param 1 matches");
+            if (expect_nparams >= 3) require(params.name(2) == k2 && params.value(2, path) == v2, "Param 2 matches");
         };
         check_route("/api/binary/article/123.aeds", 1, 1, "id", "123");
         check_route("/api/binary/article/hot/10.aeds", 2, 1, "size", "10");

@@ -451,6 +451,29 @@ std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {
     return std::string_view::npos;
 }
 
+std::size_t find_crlf_simd(const char* data, std::size_t len) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(data);
+    const uint8x16_t cr = vdupq_n_u8('\r');
+    std::size_t i = 0;
+    while (i + 17 <= len) {
+        const uint8x16_t v = vld1q_u8(p + i);
+        const uint8x16_t eq = vceqq_u8(v, cr);
+        const uint8x8_t packed = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+        std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(packed), 0);
+        while (mask != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask)) >> 2;
+            const std::size_t pos = i + bit;
+            if (pos + 1 < len && p[pos + 1] == '\n') return pos;
+            mask &= ~(0xFULL << (bit * 4));
+        }
+        i += 16;
+    }
+    for (; i + 2 <= len; ++i) {
+        if (p[i] == '\r' && p[i + 1] == '\n') return i;
+    }
+    return std::string_view::npos;
+}
+
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -907,6 +930,27 @@ std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {
     }
     for (; i + 4 <= len; ++i) {
         if (p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r' && p[i + 3] == '\n') return i;
+    }
+    return std::string_view::npos;
+}
+
+std::size_t find_crlf_simd(const char* data, std::size_t len) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(data);
+    const __m128i cr = _mm_set1_epi8('\r');
+    std::size_t i = 0;
+    while (i + 17 <= len) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, cr)));
+        while (mask != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask));
+            const std::size_t pos = i + bit;
+            if (pos + 1 < len && p[pos + 1] == '\n') return pos;
+            mask &= (mask - 1u);
+        }
+        i += 16;
+    }
+    for (; i + 2 <= len; ++i) {
+        if (p[i] == '\r' && p[i + 1] == '\n') return i;
     }
     return std::string_view::npos;
 }

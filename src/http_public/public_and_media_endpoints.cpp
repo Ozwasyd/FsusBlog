@@ -174,8 +174,9 @@ enum class FastQueryResult : std::uint8_t { Missing, Ok, Duplicate, TooLong };
     const http::Request& req, std::string_view name, std::size_t max_chars, std::string_view& out) noexcept {
     if (req.query_params.empty()) [[likely]] return FastQueryResult::Missing;
     bool found = false;
-    for (const auto& [k, v] : req.query_params) {
-        if (k == name) {
+    for (std::size_t i = 0; i < req.query_params.size(); ++i) {
+        if (req.query_params.key(i, req.raw_query) == name) {
+            const auto v = req.query_params.value(i, req.raw_query);
             if (found) return FastQueryResult::Duplicate;
             if (utf8_codepoints(v) > max_chars) return FastQueryResult::TooLong;
             out = v;
@@ -308,7 +309,6 @@ enum class FastQueryResult : std::uint8_t { Missing, Ok, Duplicate, TooLong };
 
     auto finish = [&](http::Response resp) {
         if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
-        resp.allow_dynamic_gzip = true;
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         return resp;
     };
@@ -317,8 +317,36 @@ enum class FastQueryResult : std::uint8_t { Missing, Ok, Duplicate, TooLong };
     FilteredListFrameCache::Key cache_key{};
     if (reuse) {
         cache_key = FilteredListFrameCache::Key{get_full_scope(), start_idx, size, filter_cat, filter_tag};
-        if (auto frame = snap->filtered_list_frames.find(cache_key)) {
-            return finish(http::Response::aeds_shared(frame, *frame));
+        if (req.on_reactor_thread) {
+            auto borrowed = snap->filtered_list_frames.try_borrow(cache_key);
+            if (borrowed) {
+                const auto* frame = borrowed.frame();
+                const bool wants_gzip = req.method == http::Method::Get && req.accepts_gzip() &&
+                    http::dynamic_gzip_size_eligible(frame->size());
+                if (wants_gzip && !borrowed.gzip_resolved()) {
+                    return http::Response::defer_to_work_pool();
+                }
+                const auto* gzip = wants_gzip ? borrowed.gzip() : nullptr;
+                auto resp = !gzip
+                    ? http::Response::aeds_shared_pinned(borrowed.detach_pin(), *frame)
+                    : http::Response::aeds_shared_gz_pinned(borrowed.detach_pin(), *frame, *gzip);
+                resp.allow_dynamic_gzip = false;
+                return finish(std::move(resp));
+            }
+        } else if (auto frame = snap->filtered_list_frames.find(cache_key)) {
+            const bool wants_gzip = req.method == http::Method::Get && req.accepts_gzip() &&
+                http::dynamic_gzip_size_eligible(frame->size());
+            if (wants_gzip && !snap->filtered_list_frames.gzip_resolved(cache_key)) {
+                snap->filtered_list_frames.prepare_gzip(cache_key);
+            }
+            const auto gzip = wants_gzip ? snap->filtered_list_frames.find_gzip(cache_key)
+                                         : FilteredListFrameCache::Frame{};
+            auto owner = snap->filtered_list_frames.find_owner(cache_key);
+            auto resp = (!gzip || gzip->empty())
+                ? http::Response::aeds_shared(std::move(owner), *frame)
+                : http::Response::aeds_shared_gz(std::move(owner), *frame, *gzip);
+            resp.allow_dynamic_gzip = false;
+            return finish(std::move(resp));
         }
     }
 
@@ -439,9 +467,34 @@ enum class FastQueryResult : std::uint8_t { Missing, Ok, Duplicate, TooLong };
         snap->generation, static_cast<std::int32_t>(total), slice, next_cursor);
     if (admit && frame.capacity() <= FilteredListFrameCache::kMaxFrameCapacity) {
         auto shared = snap->filtered_list_frames.add(cache_key, std::move(frame));
-        return finish(http::Response::aeds_shared(shared, *shared));
+        const bool wants_gzip = req.method == http::Method::Get && req.accepts_gzip() &&
+            http::dynamic_gzip_size_eligible(shared->size());
+        if (wants_gzip && !req.on_reactor_thread) {
+            snap->filtered_list_frames.prepare_gzip(cache_key);
+            const auto gzip = snap->filtered_list_frames.find_gzip(cache_key);
+            if (gzip && !gzip->empty()) {
+                auto owner = snap->filtered_list_frames.find_owner(cache_key);
+                return finish(http::Response::aeds_shared_gz(std::move(owner), *shared, *gzip));
+            }
+            auto resp = http::Response::aeds_shared(shared, *shared);
+            resp.allow_dynamic_gzip = false;
+            return finish(std::move(resp));
+        }
+        if (req.on_reactor_thread) {
+            if (auto borrowed = snap->filtered_list_frames.try_borrow(cache_key)) {
+                const auto* cached = borrowed.frame();
+                auto resp = http::Response::aeds_shared_pinned(borrowed.detach_pin(), *cached);
+                resp.allow_dynamic_gzip = http::dynamic_gzip_size_eligible(cached->size());
+                return finish(std::move(resp));
+            }
+        }
+        auto resp = http::Response::aeds_shared(shared, *shared);
+        resp.allow_dynamic_gzip = http::dynamic_gzip_size_eligible(shared->size());
+        return finish(std::move(resp));
     }
-    return finish(http::Response::aeds_owned(std::move(frame)));
+    auto resp = http::Response::aeds_owned(std::move(frame));
+    resp.allow_dynamic_gzip = true;
+    return finish(std::move(resp));
 }
 
 struct PrivateMediaQuery {
@@ -574,11 +627,14 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             resp = make_aeds_borrowed_gz(req, guard, art->detail_aeds, art->detail_aeds_gzip);
         } else if (req.on_reactor_thread) {
             // Strictly wait-free reactor fast path: NEVER acquires render_sem_, NEVER waits on SingleFlight CV, NEVER renders!
-            if (auto art = snap->cold_article_cache ? snap->cold_article_cache->try_get_nonblocking(*id_opt, ArticleArtifactFormat::Aeds) : nullptr) {
+            if (auto borrowed = snap->cold_article_cache
+                    ? snap->cold_article_cache->try_borrow_nonblocking(*id_opt, ArticleArtifactFormat::Aeds)
+                    : ColdArticleCache::Borrow{}) {
                 if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
-                const PublishedArticleArtifact* ap = art.get();
+                const PublishedArticleArtifact* ap = borrowed.get();
                 has_cover = ap->has_cover;
-                resp = http::Response::aeds_shared_gz(std::move(art), ap->detail_aeds, ap->detail_aeds_gzip);
+                resp = http::Response::aeds_shared_gz_pinned(
+                    borrowed.detach_pin(), ap->detail_aeds, ap->detail_aeds_gzip);
             } else if (auto it = snap->preencoded_article_detail_aeds.find(*id_opt);
                        it != snap->preencoded_article_detail_aeds.end()) {
                 if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
@@ -735,16 +791,17 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }
 
         const auto encode_reading = [&](std::span<const contracts::RelatedReadingEntry> related, bool include_summaries) {
-            const auto chronological = [include_summaries](const contracts::PublishedArticleRecord& article) {
+            constexpr std::string_view chronological_reason = "chronological";
+            const auto chronological = [include_summaries, chronological_reason](const contracts::PublishedArticleRecord& article) {
                 return contracts::RelatedReadingEntry{
                     article.id, article.created_at_ms, article.title(),
                     include_summaries ? std::optional{article.summary()} : std::nullopt,
-                    "chronological"};
+                    chronological_reason};
             };
-            const auto previous = idx + 1 < snap->articles.size()
-                ? std::optional{chronological(snap->articles[idx + 1])} : std::nullopt;
-            const auto next = idx > 0
-                ? std::optional{chronological(snap->articles[idx - 1])} : std::nullopt;
+            std::optional<contracts::RelatedReadingEntry> previous;
+            std::optional<contracts::RelatedReadingEntry> next;
+            if (idx + 1 < snap->articles.size()) previous = chronological(snap->articles[idx + 1]);
+            if (idx > 0) next = chronological(snap->articles[idx - 1]);
             return contracts::encode_related_reading_frame(snap->generation, previous, next, related);
         };
 
@@ -754,17 +811,34 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (neigh_res == FastQueryResult::Ok) {
             if (neigh_sv != "1") return make_fast_aeds_error(req, 400, "Invalid neighbors selector.");
             if (!has_pub) return make_fast_aeds_error(req, 400, "Neighbors require a publication coordinate.");
-            auto resp = http::Response::aeds_owned(encode_reading({}, false));
+            http::Response resp;
+            if (idx < snap->preencoded_neighbor_aeds.size() && !snap->preencoded_neighbor_aeds[idx].empty()) {
+                resp = make_aeds_borrowed(req, guard, snap->preencoded_neighbor_aeds[idx]);
+            } else {
+                resp = http::Response::aeds_owned(encode_reading({}, false));
+            }
             if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
             resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
             return resp;
         }
 
         // Strictly wait-free 64-shard 4-way RCU probe (zero mutex locks on reactor or worker).
-        std::shared_ptr<const PrecompressedBlob> cached_blob = snap->related_lru.try_get_blob_nonblocking(article_id);
-        if (req.on_reactor_thread && !cached_blob) {
-            return http::Response::defer_to_work_pool();
+        if (req.on_reactor_thread) {
+            auto borrowed = snap->related_lru.try_borrow_nonblocking(article_id);
+            if (!borrowed) return http::Response::defer_to_work_pool();
+            if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+            const auto* bp = borrowed.get();
+            http::Response resp;
+            if (!bp->gzip.empty()) {
+                resp = http::Response::aeds_shared_gz_pinned(borrowed.detach_pin(), bp->raw, bp->gzip);
+            } else {
+                resp = http::Response::aeds_shared_pinned(borrowed.detach_pin(), bp->raw);
+                resp.allow_dynamic_gzip = false;
+            }
+            resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+            return resp;
         }
+        std::shared_ptr<const PrecompressedBlob> cached_blob = snap->related_lru.try_get_blob_nonblocking(article_id);
         if (!cached_blob) {
             // Related reading visits only the latest positions in each taxonomy list.
             const auto window = [](std::span<const std::uint32_t> positions) {
@@ -863,17 +937,29 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (!guard) [[unlikely]] return make_unavailable_error(req);
         const PublicSnapshot* snap = guard.get();
         if (auto it = snap->category_index_by_id.find(cid); it != snap->category_index_by_id.end()) {
-            const auto& c = snap->categories[it->second];
+            const std::size_t i = it->second;
+            if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+            if (i < snap->preencoded_category_metadata.size() &&
+                !snap->preencoded_category_metadata[i].raw.empty()) {
+                const auto& blob = snap->preencoded_category_metadata[i];
+                return make_aeds_borrowed_gz(req, guard, blob.raw, blob.gzip);
+            }
+            const auto& c = snap->categories[i];
             auto frame = contracts::encode_taxonomy_exact_metadata_frame(
                 snap->generation, c.id, false, c.name, c.description, c.article_count);
-            if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
             return http::Response::aeds_owned(std::move(frame));
         }
-        for (const auto& c : snap->categories) {
+        for (std::size_t i = 0; i < snap->categories.size(); ++i) {
+            const auto& c = snap->categories[i];
             if (c.id == cid) {
+                if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+                if (i < snap->preencoded_category_metadata.size() &&
+                    !snap->preencoded_category_metadata[i].raw.empty()) {
+                    const auto& blob = snap->preencoded_category_metadata[i];
+                    return make_aeds_borrowed_gz(req, guard, blob.raw, blob.gzip);
+                }
                 auto frame = contracts::encode_taxonomy_exact_metadata_frame(
                     snap->generation, c.id, false, c.name, c.description, c.article_count);
-                if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
                 return http::Response::aeds_owned(std::move(frame));
             }
         }
@@ -887,16 +973,24 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         const PublicSnapshot* snap = guard.get();
         if (auto it = snap->tag_index_by_id.find(tid); it != snap->tag_index_by_id.end()) {
             std::size_t i = it->second;
+            if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+            if (i < snap->preencoded_tag_metadata.size() && !snap->preencoded_tag_metadata[i].raw.empty()) {
+                const auto& blob = snap->preencoded_tag_metadata[i];
+                return make_aeds_borrowed_gz(req, guard, blob.raw, blob.gzip);
+            }
             auto frame = contracts::encode_taxonomy_exact_metadata_frame(
                 snap->generation, tid, true, snap->tags[i].name, snap->tags[i].description, snap->tag_counts[i]);
-            if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
             return http::Response::aeds_owned(std::move(frame));
         }
         for (std::size_t i = 0; i < snap->tags.size(); ++i) {
             if (snap->tags[i].id == tid) {
+                if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+                if (i < snap->preencoded_tag_metadata.size() && !snap->preencoded_tag_metadata[i].raw.empty()) {
+                    const auto& blob = snap->preencoded_tag_metadata[i];
+                    return make_aeds_borrowed_gz(req, guard, blob.raw, blob.gzip);
+                }
                 auto frame = contracts::encode_taxonomy_exact_metadata_frame(
                     snap->generation, tid, true, snap->tags[i].name, snap->tags[i].description, snap->tag_counts[i]);
-                if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
                 return http::Response::aeds_owned(std::move(frame));
             }
         }
@@ -916,16 +1010,24 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         const PublicSnapshot* snap = guard.get();
         if (auto it = snap->tag_index_by_name.find(name_sv); it != snap->tag_index_by_name.end()) {
             std::size_t i = it->second;
+            if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+            if (i < snap->preencoded_tag_metadata.size() && !snap->preencoded_tag_metadata[i].raw.empty()) {
+                const auto& blob = snap->preencoded_tag_metadata[i];
+                return make_aeds_borrowed_gz(req, guard, blob.raw, blob.gzip);
+            }
             auto frame = contracts::encode_taxonomy_exact_metadata_frame(
                 snap->generation, snap->tags[i].id, true, snap->tags[i].name, snap->tags[i].description, snap->tag_counts[i]);
-            if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
             return http::Response::aeds_owned(std::move(frame));
         }
         for (std::size_t i = 0; i < snap->tags.size(); ++i) {
             if (snap->tags[i].name == name_sv) {
+                if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+                if (i < snap->preencoded_tag_metadata.size() && !snap->preencoded_tag_metadata[i].raw.empty()) {
+                    const auto& blob = snap->preencoded_tag_metadata[i];
+                    return make_aeds_borrowed_gz(req, guard, blob.raw, blob.gzip);
+                }
                 auto frame = contracts::encode_taxonomy_exact_metadata_frame(
                     snap->generation, snap->tags[i].id, true, snap->tags[i].name, snap->tags[i].description, snap->tag_counts[i]);
-                if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
                 return http::Response::aeds_owned(std::move(frame));
             }
         }
@@ -1023,6 +1125,8 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto guard = runtime.publications.current_guard();
         if (!guard) [[unlikely]] return make_unavailable_error(req);
         const PublicSnapshot* snap = guard.get();
+        // BM25 + FAS4 encode stay off the reactor, matching PublicSearchV2 miss handling.
+        if (req.on_reactor_thread) return http::Response::defer_to_work_pool();
         const std::size_t offset = paginated ? static_cast<std::size_t>(page - 1) * static_cast<std::size_t>(size) : 0;
         const bool sort_latest = (sort_mode == "latest");
 
@@ -1037,7 +1141,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         resp.set_header(wire::headers::SearchTotal, std::string_view(tot_buf, static_cast<std::size_t>(tep - tot_buf)));
         return resp;
-    }, {RatePolicy::Query});
+    }, kFastQueryNoexcept);
 
     router.add(Method::Get, wire::routes::PublicSearchV2, [&runtime](const http::Request& req) {
         std::string_view q_sv;
@@ -1131,34 +1235,43 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             }
         }
 
-        std::shared_ptr<const contracts::PublicSearchEngine::CachedFrame> cached_frame;
         if (req.on_reactor_thread) {
-            cached_frame = snap->search_engine.try_get_cached_frame_nonblocking(cache_key);
-            if (!cached_frame) return http::Response::defer_to_work_pool();
+            auto borrowed = snap->search_engine.try_borrow_cached_frame_nonblocking(cache_key);
+            if (!borrowed) return http::Response::defer_to_work_pool();
+            const auto* cached_frame = borrowed.get();
             const bool need_worker_gz = cached_frame->may_cache_gzip && !cached_frame->gzip() &&
                 http::dynamic_gzip_size_eligible(cached_frame->raw.size()) &&
                 req.method == Method::Get && req.accepts_gzip();
             if (need_worker_gz) return http::Response::defer_to_work_pool();
-        } else {
-            cached_frame = snap->search_engine.get_or_compute_cached_frame(cache_key, [&]() {
-                auto sr = snap->search_engine.search_page(keyword, std::nullopt, std::nullopt, sort_latest, offset, static_cast<std::size_t>(size));
-                std::string next_cursor;
-                if (sr.has_more && !sr.page_hits.empty()) {
-                    next_cursor = make_search_cursor(
-                        runtime.cursor_key, snap->generation, keyword, sort_mode,
-                        static_cast<std::int32_t>(offset + sr.page_hits.size()));
-                }
-                return snap->search_engine.encode_public_search_v2_frame(
-                    snap->generation, sr.total_matches, sr.page_hits, snap->articles, next_cursor,
-                    sr.total_relation, sr.primary_count, sr.relaxed_count);
-            });
+            if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+            const std::span<const std::uint8_t> raw = cached_frame->raw;
+            auto gzip = cached_frame->gzip();
+            auto resp = http::Response::aeds_shared_gz_pinned(
+                borrowed.detach_pin(), raw, gzip.value_or(std::span<const std::uint8_t>{}));
+            resp.allow_dynamic_gzip = !gzip && http::dynamic_gzip_size_eligible(raw.size());
+            resp.set_no_store();
+            resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+            return resp;
         }
+
+        auto cached_frame = snap->search_engine.get_or_compute_cached_frame(cache_key, [&]() {
+            auto sr = snap->search_engine.search_page(keyword, std::nullopt, std::nullopt, sort_latest, offset, static_cast<std::size_t>(size));
+            std::string next_cursor;
+            if (sr.has_more && !sr.page_hits.empty()) {
+                next_cursor = make_search_cursor(
+                    runtime.cursor_key, snap->generation, keyword, sort_mode,
+                    static_cast<std::int32_t>(offset + sr.page_hits.size()));
+            }
+            return snap->search_engine.encode_public_search_v2_frame(
+                snap->generation, sr.total_matches, sr.page_hits, snap->articles, next_cursor,
+                sr.total_relation, sr.primary_count, sr.relaxed_count);
+        });
 
         if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
         const std::span<const std::uint8_t> raw = cached_frame->raw;
         auto gzip = cached_frame->gzip();
         bool allow_dynamic_gzip = !gzip && http::dynamic_gzip_size_eligible(raw.size());
-        if (allow_dynamic_gzip && cached_frame->may_cache_gzip && !req.on_reactor_thread && req.method == Method::Get) {
+        if (allow_dynamic_gzip && cached_frame->may_cache_gzip && req.method == Method::Get) {
             if (req.accepts_gzip()) {
                 snap->search_engine.prepare_cached_frame_gzip(cache_key, *cached_frame);
                 gzip = cached_frame->gzip();
@@ -1459,8 +1572,21 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             }
 
             if (auto shard = snap->search_engine.wide_shard_page(idx)) {
-                auto resp = make_aeds_borrowed(req, guard, *shard);
-                resp.allow_dynamic_gzip = true;
+                auto resp = make_aeds_borrowed_gz(
+                    req, guard, *shard, snap->search_engine.wide_shard_page_gzip(idx));
+                resp.set_no_store();
+                resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
+                resp.set_header(wire::headers::SearchCorpusDigest, snap->search_engine.wide_manifest_digest());
+                resp.set_header(wire::headers::SearchIndexPages, pages_sv);
+                resp.set_header("ETag", etag);
+                return resp;
+            }
+
+            // Disk-spooled identity still needs a worker pread. Gzip clients can
+            // borrow the retained representation on the reactor.
+            const auto spool_gzip = snap->search_engine.wide_shard_page_gzip(idx);
+            if (req.method == Method::Get && req.accepts_gzip() && !spool_gzip.empty()) {
+                auto resp = make_aeds_borrowed_gz(req, guard, {}, spool_gzip);
                 resp.set_no_store();
                 resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
                 resp.set_header(wire::headers::SearchCorpusDigest, snap->search_engine.wide_manifest_digest());
@@ -1674,12 +1800,15 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         bool has_cover = false;
         bool known_cover = false;
         if (req.on_reactor_thread) {
-            if (auto art = snap->cold_article_cache ? snap->cold_article_cache->try_get_nonblocking(id, ArticleArtifactFormat::Html) : nullptr) {
+            if (auto borrowed = snap->cold_article_cache
+                    ? snap->cold_article_cache->try_borrow_nonblocking(id, ArticleArtifactFormat::Html)
+                    : ColdArticleCache::Borrow{}) {
                 if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_text_error();
-                const PublishedArticleArtifact* ap = art.get();
+                const PublishedArticleArtifact* ap = borrowed.get();
                 has_cover = ap->has_cover;
                 known_cover = true;
-                resp = http::Response::html_shared_gz(std::move(art), ap->page_html, ap->page_html_gzip);
+                resp = http::Response::html_shared_gz_pinned(
+                    borrowed.detach_pin(), ap->page_html, ap->page_html_gzip);
             } else if (auto it = snap->preencoded_article_html.find(id); it != snap->preencoded_article_html.end()) {
                 if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_text_error();
                 resp = make_html_borrowed(req, guard, it->second);

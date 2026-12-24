@@ -96,6 +96,9 @@ void check_search_frame_gzip_cache(contracts::PublicSearchEngine& engine) {
     });
     require(pressure->raw.capacity() + frame->raw.capacity() == shard_bytes, "Pressure fills the shared shard budget");
     check(!frame->gzip(), "A raw owner starts without a gzip verdict");
+    auto borrowed = engine.try_borrow_cached_frame_nonblocking(key);
+    check(borrowed && borrowed.get() == frame.get() && borrowed.get()->raw.size() == frame_bytes,
+          "Search frame borrow returns the resident cached frame");
 
     std::array<const std::uint8_t*, 8> seen{};
     {
@@ -120,6 +123,11 @@ void check_search_frame_gzip_cache(contracts::PublicSearchEngine& engine) {
     });
     check(new_frame != frame && std::ranges::equal(*gzip, zip::gzip_compress(frame->raw, 1)),
           "Evicting a cached pair keeps its raw and gzip bytes alive for existing replies");
+    check(borrowed.get() == frame.get() && borrowed.get()->raw.size() == frame_bytes &&
+          borrowed.get()->raw.front() == static_cast<std::uint8_t>('x'),
+          "Search frame borrow keeps retired frame bytes alive through the RCU pin");
+    check(engine.try_borrow_cached_frame_nonblocking(key).get() == new_frame.get(),
+          "Search frame borrow returns the replacement owner after eviction");
     std::string replacement_key = "gzip-cache-replacement";
     while (shard(replacement_key) != shard(key) || replacement_key == pressure_key) replacement_key.push_back('a');
     (void)engine.get_or_compute_cached_frame(replacement_key, [] {
@@ -290,6 +298,33 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         check(bytes.has_value() && !bytes->empty(), "Disk-spooled wide shard pread succeeds");
         check(to_lower_hex(crypto::Sha256::hash(*bytes)) == eng1.wide_shard_page_sha256(p),
               "Disk-spooled wide shard SHA-256 bit-exact");
+        const auto spool_gzip = eng1.wide_shard_page_gzip(p);
+        const auto spool_plain = zip::gzip_decompress(spool_gzip);
+        check(!spool_gzip.empty() && spool_plain.has_value() && std::ranges::equal(*spool_plain, *bytes),
+              "Disk-spooled wide shards retain profitable gzip");
+    }
+    {
+        contracts::PublicSearchEngine ram;
+        ram.build_incremental(1, docs, nullptr, true, true);
+        check(!ram.build_stats().wide_spooled_to_disk && ram.wide_shard_page_count() >= 1,
+              "Default wide corpus stays resident under the RAM cap");
+        bool saw_wide_gzip = false;
+        for (std::size_t p = 0; p < ram.wide_shard_page_count(); ++p) {
+            const auto raw = ram.wide_shard_page(p);
+            const auto gzip = ram.wide_shard_page_gzip(p);
+            check(raw.has_value() && !raw->empty(), "Resident wide shard exposes raw bytes");
+            if (p < ram.local_fspk_page_count()) {
+                check(std::ranges::equal(gzip, ram.local_fspk_page_gzip(p)),
+                      "Resident wide shard reuses the local corpus gzip representation");
+            }
+            if (!gzip.empty()) {
+                saw_wide_gzip = true;
+                const auto plain = zip::gzip_decompress(gzip);
+                check(plain.has_value() && std::ranges::equal(*plain, *raw),
+                      "Resident wide shard gzip decompresses bit-exact");
+            }
+        }
+        check(saw_wide_gzip, "Resident wide corpus retains at least one profitable gzip shard");
     }
 
     // 2. Block-Max WAND multi-term + SC/TC search ("软体" matches Traditional "軟體" via BMP table!) + lazy snippet extraction
@@ -386,6 +421,8 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
               serial.wide_shard_page_count() == parallel.wide_shard_page_count(),
               "Serial and parallel search builds emit identical wide manifest and page count");
         for (std::size_t p = 0; p < serial.wide_shard_page_count(); ++p) {
+            check(std::ranges::equal(serial.wide_shard_page_gzip(p), parallel.wide_shard_page_gzip(p)),
+                  "Serial and parallel wide shard gzip bytes match");
             auto serial_page = serial.read_wide_shard_page_bytes(p);
             auto parallel_page = parallel.read_wide_shard_page_bytes(p);
             check(serial_page.has_value() && parallel_page.has_value() && serial_page == parallel_page &&
@@ -451,8 +488,8 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         check_worker_parity(serial, parallel, sharded, 1);
         check(!serial.wide_manifest_frame_gzip().empty() &&
               std::ranges::equal(serial.wide_manifest_frame_gzip(), parallel.wide_manifest_frame_gzip()) &&
-              !serial.local_fspk_page_gzip(0).empty(),
-              "Compressed wide manifest and local shard are exercised");
+              !serial.local_fspk_page_gzip(0).empty() && !serial.wide_shard_page_gzip(0).empty(),
+              "Compressed wide manifest and local shard are exercised; spooled wide pages retain gzip");
 
         for (std::size_t p = 0; p < kChangedPages; ++p) ++sharded[p * kDocsPerPage].revision;
         contracts::PublicSearchEngine serial_next, parallel_next;
@@ -810,6 +847,11 @@ void test_filtered_list_frame_cache() {
     check(!before.find(key) && before.observe_miss(key), "repeat list query may populate the cache");
     const auto frame = before.add(key, {1});
     check(before.find(key) == frame, "cached list frame shares ownership");
+    {
+        auto admitted = before.try_borrow(key);
+        check(admitted && admitted.frame() == frame.get() && admitted.frame()->size() == 1,
+              "FilteredListFrameCache borrow hits the frame just admitted by add");
+    }
     auto other = key;
     other.offset = 20;
     check(!before.find(other), "different list offset misses");
@@ -821,6 +863,37 @@ void test_filtered_list_frame_cache() {
     check(!before.find(other), "different filter misses");
     check(!after.find(key) && !after.observe_miss(key), "rebuilt snapshot starts with an empty list cache");
     check(before.find(key) == frame, "in-flight old snapshot retains its own frame");
+    const Cache::Key gzip_key{"archive|popular|gzip-fixture|0|0", 0, 20, {}, {}};
+    std::vector<std::uint8_t> compressible(2048, static_cast<std::uint8_t>('A'));
+    const auto gzip_frame = before.add(gzip_key, std::vector<std::uint8_t>(compressible));
+    check(gzip_frame && !before.gzip_resolved(gzip_key) && !before.find_gzip(gzip_key),
+          "filtered list cache stores the raw frame before gzip preparation");
+    before.prepare_gzip(gzip_key);
+    const auto gzip = before.find_gzip(gzip_key);
+    check(before.gzip_resolved(gzip_key) && gzip && gzip->size() + 64 < gzip_frame->size(),
+          "filtered list cache retains one profitable gzip representation");
+    before.prepare_gzip(gzip_key);
+    check(before.find_gzip(gzip_key) == gzip, "filtered list gzip preparation is idempotent");
+    {
+        auto borrowed = before.try_borrow(gzip_key);
+        check(borrowed && borrowed.frame() == gzip_frame.get() && borrowed.gzip_resolved() &&
+              borrowed.gzip() == gzip.get(),
+              "FilteredListFrameCache borrow returns the resident raw and gzip frames");
+        Cache::Key collide = gzip_key;
+        for (std::size_t offset = 1; offset < 4096; ++offset) {
+            collide.offset = offset;
+            if ((collide.hash() & (Cache::kNumSlots - 1)) == (gzip_key.hash() & (Cache::kNumSlots - 1))) break;
+        }
+        check((collide.hash() & (Cache::kNumSlots - 1)) == (gzip_key.hash() & (Cache::kNumSlots - 1)),
+              "FilteredListFrameCache fixture finds a colliding replacement key");
+        const auto replacement = before.add(collide, {7, 7, 7});
+        check(!before.find(gzip_key) && before.find(collide) == replacement,
+              "FilteredListFrameCache slot replacement hides the borrowed key from later lookups");
+        check(borrowed.frame() && borrowed.frame()->size() == gzip_frame->size() &&
+              borrowed.gzip() && borrowed.gzip()->size() == gzip->size(),
+              "FilteredListFrameCache borrow keeps retired frame bytes alive through the RCU pin");
+        check(!before.try_borrow(gzip_key), "FilteredListFrameCache borrow misses a replaced key");
+    }
     std::cout << "  [PASS] Filtered list reuse, exact keys and snapshot isolation\n";
 }
 
@@ -917,6 +990,58 @@ void test_tiered_caches_and_projections() {
     check(retried && cold.try_get_nonblocking(44, Format::Html) == retried,
           "A failed cold render can be retried and cached");
 
+    server::ColdArticleCache hashed(8 * 1024 * 1024);
+    std::vector<int> same_shard;
+    const auto shard_of = [](int id) {
+        return static_cast<std::size_t>(static_cast<std::uint32_t>(id) * 2654435761u) &
+            (server::ColdArticleCache::NumShards - 1);
+    };
+    const auto target_shard = shard_of(1000);
+    for (int id = 1000; same_shard.size() < 48; ++id) {
+        if (shard_of(id) == target_shard) same_shard.push_back(id);
+    }
+    for (int id : same_shard) {
+        auto art = hashed.get_or_render(id, Format::Aeds, [&] {
+            auto a = std::make_shared<server::PublishedArticleArtifact>();
+            a->detail_aeds = {static_cast<std::uint8_t>(id), 2, 3, 4};
+            return a;
+        });
+        check(art && hashed.try_get_nonblocking(id, Format::Aeds) == art,
+              "Hashed cold-shard lookup returns the inserted article");
+    }
+    int missing_id = same_shard.back() + 1;
+    while (shard_of(missing_id) != target_shard) ++missing_id;
+    check(!hashed.try_get_nonblocking(missing_id, Format::Aeds),
+          "Hashed cold-shard lookup misses an absent key");
+    check(!hashed.try_get_nonblocking(same_shard.back(), Format::Html),
+          "Hashed cold-shard lookup distinguishes artifact format");
+    {
+        server::ColdArticleCache borrow_cache(server::ColdArticleCache::NumShards * 64 * 1024);
+        const int borrowed_id = 44;
+        const auto borrowed_shard = shard_of(borrowed_id);
+        auto render_sized = [](std::size_t bytes) {
+            auto result = std::make_shared<server::PublishedArticleArtifact>();
+            result->detail_aeds.assign(bytes, 9);
+            return result;
+        };
+        (void)borrow_cache.get_or_render(borrowed_id, Format::Aeds, [&] { return render_sized(20 * 1024); });
+        auto borrowed = borrow_cache.try_borrow_nonblocking(borrowed_id, Format::Aeds);
+        check(borrowed && borrowed.get()->detail_aeds.size() == 20 * 1024 &&
+              borrowed.get()->detail_aeds.front() == 9,
+              "ColdArticleCache borrow returns the resident artifact");
+        for (int extra = 0, id = borrowed_id + 1; extra < 8; ++id) {
+            if (shard_of(id) != borrowed_shard) continue;
+            (void)borrow_cache.get_or_render(id, Format::Aeds, [&] { return render_sized(20 * 1024); });
+            ++extra;
+        }
+        check(!borrow_cache.try_get_nonblocking(borrowed_id, Format::Aeds),
+              "ColdArticleCache evicts the borrowed key from later lookups");
+        check(borrowed.get()->detail_aeds.size() == 20 * 1024 && borrowed.get()->detail_aeds.front() == 9,
+              "ColdArticleCache borrow keeps retired artifact bytes alive through the RCU pin");
+        check(!borrow_cache.try_borrow_nonblocking(borrowed_id, Format::Aeds),
+              "ColdArticleCache borrow misses an evicted key");
+    }
+
 
     // 2. RelatedReadingLru bounded eviction (MaxEntries = 256)
     server::RelatedReadingLru rlru;
@@ -925,6 +1050,63 @@ void test_tiered_caches_and_projections() {
     }
     check(rlru.get(1) == nullptr, "RelatedReadingLru evicted oldest entry past 256 cap");
     check(rlru.get(300) != nullptr, "RelatedReadingLru retained newest entry");
+    {
+        server::RelatedReadingLru concurrent;
+        auto blob = std::make_shared<server::PrecompressedBlob>();
+        blob->raw.assign(16, 7);
+        concurrent.put_blob(7, blob);
+        std::atomic<bool> reader_ready{false};
+        std::atomic<bool> stop{false};
+        std::atomic<int> hits{0};
+        std::jthread reader([&] {
+            reader_ready.store(true, std::memory_order_release);
+            while (!stop.load(std::memory_order_acquire)) {
+                if (concurrent.try_get_blob_nonblocking(7)) hits.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+        const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!reader_ready.load(std::memory_order_acquire)) {
+            check(std::chrono::steady_clock::now() < ready_deadline,
+                  "RelatedReadingLru concurrent reader starts before bucket replacement");
+            std::this_thread::yield();
+        }
+        const auto hit_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (hits.load(std::memory_order_relaxed) == 0) {
+            check(std::chrono::steady_clock::now() < hit_deadline,
+                  "RelatedReadingLru concurrent reader observes the resident key");
+            std::this_thread::yield();
+        }
+        const int hits_before = hits.load(std::memory_order_relaxed);
+        for (int i = 0; i < 2000; ++i) concurrent.put_blob(7, blob);
+        const auto overlap_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (hits.load(std::memory_order_relaxed) <= hits_before) {
+            check(std::chrono::steady_clock::now() < overlap_deadline,
+                  "RelatedReadingLru concurrent reader continues through bucket replacement");
+            std::this_thread::yield();
+        }
+        stop.store(true, std::memory_order_release);
+        reader.join();
+        check(hits.load(std::memory_order_relaxed) > hits_before && concurrent.get(7) != nullptr,
+              "RelatedReadingLru wait-free readers survive concurrent bucket replacement");
+    }
+    {
+        server::RelatedReadingLru borrowed;
+        auto blob = std::make_shared<server::PrecompressedBlob>();
+        blob->raw.assign(24, 9);
+        borrowed.put_blob(11, blob);
+        auto pin = borrowed.try_borrow_nonblocking(11);
+        check(pin && pin.get()->raw.size() == 24 && pin.get()->raw.front() == 9,
+              "RelatedReadingLru borrow returns the resident blob");
+        for (int i = 100; i < 400; ++i) {
+            auto next = std::make_shared<server::PrecompressedBlob>();
+            next->raw.assign(8, static_cast<std::uint8_t>(i));
+            borrowed.put_blob(i, next);
+        }
+        check(borrowed.get(11) == nullptr, "RelatedReadingLru evicts the borrowed key from later lookups");
+        check(pin.get()->raw.size() == 24 && pin.get()->raw.front() == 9,
+              "RelatedReadingLru borrow keeps retired blob bytes alive through the RCU pin");
+        check(!borrowed.try_borrow_nonblocking(11), "RelatedReadingLru borrow misses an evicted key");
+    }
 
     // 3. SessionProjection positive, negative, explicit digest & actor revocation
     server::SessionProjection sc;
@@ -998,6 +1180,11 @@ void test_search_disk_spool_over_cap() {
               unchanged.read_wide_shard_page_bytes(j) == base.read_wide_shard_page_bytes(j),
               "Default over-capacity rebuild keeps each file slice unchanged");
         bytes += a->length;
+        const auto gzip = base.wide_shard_page_gzip(j);
+        const auto raw = base.read_wide_shard_page_bytes(j);
+        const auto plain = zip::gzip_decompress(gzip);
+        check(!gzip.empty() && raw && plain && std::ranges::equal(*plain, *raw),
+              "Over-capacity wide shards retain gzip that decompresses to the spooled page");
     }
     check(bytes > wire::limits::SearchCorpusTotalBytes, "Fixture exceeds local artifact byte cap");
     base = contracts::PublicSearchEngine{};

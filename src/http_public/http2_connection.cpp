@@ -685,9 +685,16 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
             return stream_error(sink, id, Internal);
         }
     }
+    if (const auto digest = response.fast_digest(); !digest.empty()) {
+        if (!encoder.append_known_lower(http::Response::fast_header_lower_name(response.fast_digest_id()), digest)) {
+            return stream_error(sink, id, Internal);
+        }
+    }
 
     bool has_trace = false, has_alt_svc = false;
-    bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
+    bool ov_nosniff = false, ov_xfo = false;
+    bool ov_ref = response.has_fast_header(http::Response::FastHeaderId::ReferrerPolicy);
+    bool ov_perm = false, ov_csp = false, ov_hsts = false;
     if (!response.headers.empty()) {
         for (const auto& h : response.headers) {
             if (is_hop_by_hop_or_managed_response_header(h.name)) continue;
@@ -780,7 +787,7 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
     } else if (is_file) {
         buffered_ -= stream.received;
         stream.received = 0;
-        stream.request.reset_non_headers_for_reuse();
+        stream.request.reset_framed_parse_for_reuse(true);
         auto* cold = response.cold();
         stream.file = std::make_unique<FileStream>();
         stream.file->fd = std::make_shared<sys::FileFd>(std::move(cold->sendfile_fd));
@@ -832,7 +839,7 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
                     stream.owned_cost = owned_cost;
                     buffered_ -= stream.received;
                     stream.received = 0;
-                    stream.request.reset_non_headers_for_reuse();
+                    stream.request.reset_framed_parse_for_reuse(true);
                     if (is_shared) stream.shared_body = pinned_payload;
                     stream.response = std::move(pin);
                     stream.replied = true;
@@ -846,7 +853,7 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
         stream.owned_cost = owned_cost;
         buffered_ -= stream.received;
         stream.received = 0;
-        stream.request.reset_non_headers_for_reuse();
+        stream.request.reset_framed_parse_for_reuse(true);
         if (!response.shared_body.empty()) {
             // Promote any borrowed RcuBorrowPin before detaching into async H2 send queues!
             response.materialize_lifetime_guard();

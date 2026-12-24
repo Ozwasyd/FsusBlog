@@ -12,6 +12,14 @@ namespace fsus::http2::hpack {
 namespace {
 
 struct FieldView { std::string_view name, value; };
+
+void assign_if_changed(std::string& dst, std::string_view src) {
+    if (dst.size() == src.size() &&
+        (src.empty() || std::memcmp(dst.data(), src.data(), src.size()) == 0)) {
+        return;
+    }
+    dst.assign(src.data(), src.size());
+}
 constexpr std::string_view StaticCspName = "content-security-policy";
 constexpr std::uint16_t StaticCspEntryBytes = 32 + StaticCspName.size() + StaticCspValue.size();
 static_assert(StaticCspEntryBytes <= DynamicCapacity);
@@ -278,7 +286,7 @@ struct Cursor {
         pos += len;
         if (!huffman) {
             if (len > limit) return DecodeStatus::LimitExceeded;
-            dst.assign(reinterpret_cast<const char*>(encoded.data()), len);
+            assign_if_changed(dst, std::string_view(reinterpret_cast<const char*>(encoded.data()), len));
             return DecodeStatus::Ok;
         }
         return huffman_decode(encoded, dst, limit);
@@ -293,40 +301,51 @@ DecodeStatus huffman_decode(std::span<const std::uint8_t> encoded, std::string& 
     // HPACK/QPACK's shortest code is five bits. Write into one bounded
     // string buffer rather than growing it for each decoded symbol.
     const auto capacity = std::min<std::size_t>(limit, encoded.size() * 8 / 5);
-    DecodeStatus status = DecodeStatus::Ok;
-    dst.resize_and_overwrite(capacity, [&](char* out, std::size_t) noexcept {
-        std::size_t size = 0;
-        std::uint8_t state = 0;
-        auto consume = [&](unsigned nibble) {
-            const auto step = Huffman.steps[static_cast<unsigned>(state) * 16 + nibble];
-            if (step & Invalid) return DecodeStatus::CompressionError;
-            state = static_cast<std::uint8_t>(step);
-            if (step & Emit) {
-                if (size == capacity) return DecodeStatus::LimitExceeded;
-                out[size++] = static_cast<char>(static_cast<std::uint8_t>(step >> 8));
-            }
-            return DecodeStatus::Ok;
-        };
-        for (std::uint8_t byte : encoded) {
-            if (state < ByteStates && capacity - size >= 2) {
-                const auto step = HuffmanBytes[static_cast<unsigned>(state) * 256 + byte];
-                if (!(step & ByteInvalid)) {
-                    state = static_cast<std::uint8_t>(step);
-                    out[size] = static_cast<char>(static_cast<std::uint8_t>(step >> 8));
-                    out[size + 1] = static_cast<char>(static_cast<std::uint8_t>(step >> 16));
-                    size += step >> 24;
-                    continue;
+    auto decode_into = [&](std::string& out_str) {
+        DecodeStatus status = DecodeStatus::Ok;
+        out_str.resize_and_overwrite(capacity, [&](char* out, std::size_t) noexcept {
+            std::size_t size = 0;
+            std::uint8_t state = 0;
+            auto consume = [&](unsigned nibble) {
+                const auto step = Huffman.steps[static_cast<unsigned>(state) * 16 + nibble];
+                if (step & Invalid) return DecodeStatus::CompressionError;
+                state = static_cast<std::uint8_t>(step);
+                if (step & Emit) {
+                    if (size == capacity) return DecodeStatus::LimitExceeded;
+                    out[size++] = static_cast<char>(static_cast<std::uint8_t>(step >> 8));
                 }
+                return DecodeStatus::Ok;
+            };
+            for (std::uint8_t byte : encoded) {
+                if (state < ByteStates && capacity - size >= 2) {
+                    const auto step = HuffmanBytes[static_cast<unsigned>(state) * 256 + byte];
+                    if (!(step & ByteInvalid)) {
+                        state = static_cast<std::uint8_t>(step);
+                        out[size] = static_cast<char>(static_cast<std::uint8_t>(step >> 8));
+                        out[size + 1] = static_cast<char>(static_cast<std::uint8_t>(step >> 16));
+                        size += step >> 24;
+                        continue;
+                    }
+                }
+                // Preserve nibble-order results at the output limit or on errors.
+                status = consume(byte >> 4);
+                if (status != DecodeStatus::Ok) return size;
+                status = consume(byte & 15u);
+                if (status != DecodeStatus::Ok) return size;
             }
-            // Preserve nibble-order results at the output limit or on errors.
-            status = consume(byte >> 4);
-            if (status != DecodeStatus::Ok) return size;
-            status = consume(byte & 15u);
-            if (status != DecodeStatus::Ok) return size;
-        }
-        if (!Huffman.terminal[state]) status = DecodeStatus::CompressionError;
-        return size;
-    });
+            if (!Huffman.terminal[state]) status = DecodeStatus::CompressionError;
+            return size;
+        });
+        return status;
+    };
+    if (dst.empty()) return decode_into(dst);
+    thread_local std::string scratch;
+    const auto status = decode_into(scratch);
+    if (status == DecodeStatus::Ok) {
+        assign_if_changed(dst, scratch);
+        return status;
+    }
+    dst.swap(scratch);
     return status;
 }
 
@@ -406,8 +425,8 @@ DecodeStatus Decoder::decode(std::span<const std::uint8_t> block, std::vector<He
             if (value->name.size() + (indexed ? value->value.size() : 0) > remaining) {
                 return fail(DecodeStatus::LimitExceeded);
             }
-            header.name.assign(value->name);
-            if (indexed) header.value.assign(value->value);
+            assign_if_changed(header.name, value->name);
+            if (indexed) assign_if_changed(header.value, value->value);
         } else {
             if (auto s = in.string(header.name, remaining); s != DecodeStatus::Ok) return fail(s);
         }

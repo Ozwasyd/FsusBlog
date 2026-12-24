@@ -573,9 +573,18 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response&& res
             return true;
         }
     }
+    if (const auto digest = response.fast_digest(); !digest.empty()) {
+        if (!enc.append_fast_header(-1, http::Response::fast_header_lower_name(response.fast_digest_id()), digest)) {
+            quic_.reset_stream(sid, h3_error::InternalError);
+            release_request_stream(sid);
+            return true;
+        }
+    }
 
     bool has_trace = false, has_alt_svc = false;
-    bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
+    bool ov_nosniff = false, ov_xfo = false;
+    bool ov_ref = response.has_fast_header(http::Response::FastHeaderId::ReferrerPolicy);
+    bool ov_perm = false, ov_csp = false, ov_hsts = false;
     if (!response.headers.empty()) {
         for (const auto& h : response.headers) {
             if (is_hop_by_hop_or_managed_response_header(h.name)) continue;
@@ -714,7 +723,7 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response&& res
 
     // Release oversized request buffers while preserving warm small capacities for recycling.
     buffered_request_bytes_ -= std::exchange(st.request_cost, 0);
-    st.request.reset_non_headers_for_reuse();
+    st.request.reset_framed_parse_for_reuse(true);
     st.phase = ReqPhase::Responding;
     st.body_sent = 0;
 
