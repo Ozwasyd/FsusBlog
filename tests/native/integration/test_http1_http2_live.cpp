@@ -113,82 +113,104 @@ void test_http1_tls_file_pipeline() {
         tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
     std::string payload(192 * 1024 + 53, '\0');
     for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>(i * 13 + i / 439);
-    std::atomic<unsigned> permits{0};
-    http::Router router;
-    router.add(http::Method::Get, "/file/{mode}", [&](const http::Request& req) {
-        auto fd = sys::FileFd::create_unlinked_temp();
-        fd.write_all(as_bytes("skip"));
-        fd.write_all(as_bytes(payload));
-        http::Response r;
-        auto& cold = r.ensure_cold();
-        cold.sendfile_offset = 4;
-        cold.sendfile_length = payload.size();
-        cold.sendfile_burst_bytes = 80 * 1024 + 23;
-        cold.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
-        if (req.route_param("mode") == "revoke") {
-            // The first read is authorized, then the snapshot is revoked before encryption.
-            cold.sendfile_still_valid = [&] { return permits.fetch_add(1) == 0; };
-        } else if (req.route_param("mode") == "short") {
-            cold.sendfile_offset = payload.size();
-        } else if (req.route_param("mode") == "overflow") {
-            cold.sendfile_offset = std::numeric_limits<std::uint64_t>::max();
-        }
-        cold.sendfile_fd = std::move(fd);
-        return r;
-    });
-    router.add(http::Method::Get, "/next", [](const http::Request&) {
-        return http::Response::text("after-file");
-    }, {.nonblocking_fast_path = true});
-    router.add(http::Method::Get, "/scheme", [](const http::Request& req) {
-        return http::Response::text(req.is_https && req.scheme == "https" ? "https" : req.scheme);
-    }, {.nonblocking_fast_path = true});
-    http::RequestPipelineConfig cfg;
-    cfg.enable_http2 = false;
-    cfg.enable_http3 = false;
-    cfg.enable_tcp_tls = true;
-    cfg.tls_pq_only = true;
-    cfg.tls_identity = id;
-    http::HttpServer server(router, std::move(cfg));
-    server.bind_and_start("127.0.0.1", 0, 1);
 
-    const auto exchange = [&](std::string_view target) {
-        test::LoopbackTlsClient client(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
-        client.send(as_bytes(std::format(
-            "GET /file/{} HTTP/1.1\r\nHost: localhost\r\n\r\n"
-            "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", target)));
-        while (client.receive_some()) {
-            require(client.plain.size() <= payload.size() + 8192, "Bounded TLS file response");
-        }
-        return std::string(client.plain.begin(), client.plain.end());
-    };
-    require(exchange("revoke").empty() && permits == 2, "Revoked pending TLS read releases no file or later reply");
-    require(exchange("short").empty(), "Short TLS pread fails closed before response headers");
-    require(exchange("overflow").empty(), "Overflowing file range fails closed without retrying as queue pressure");
-    const auto reply = exchange("ok");
-    const auto sep = reply.find("\r\n\r\n");
-    require(sep != reply.npos && reply.starts_with("HTTP/1.1 200 ") &&
-            reply.substr(0, sep).contains(std::format("Content-Length: {}", payload.size())),
-            "TLS file response retains declared size");
-    const auto body = std::string_view(reply).substr(sep + 4);
-    require(body.starts_with(payload) && body.substr(payload.size()).starts_with("HTTP/1.1 200 ") &&
-            body.ends_with("\r\n\r\nafter-file"), "Paced TLS file preserves offset, bytes and pipelined request order");
-    {
-        test::LoopbackTlsClient client(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
-        const auto read_scheme = [&] {
-            client.plain.clear();
-            client.send(as_bytes("GET /scheme HTTP/1.1\r\nHost: localhost\r\n\r\n"));
-            for (;;) {
-                require(client.receive_some(), "TLS HTTP/1.1 scheme probe receives a reply");
-                const std::string_view response(reinterpret_cast<const char*>(client.plain.data()), client.plain.size());
-                const auto sep = response.find("\r\n\r\n");
-                if (sep == response.npos || response.size() < sep + 4 + 5) continue;
-                return std::string(response.substr(sep + 4));
+    const auto run_pipeline = [&](int ktls_mode) {
+        std::atomic<unsigned> permits{0};
+        const bool ktls_offload = ktls_mode != 0 && sys::ktls_tx_available();
+        http::Router router;
+        router.add(http::Method::Get, "/file/{mode}", [&](const http::Request& req) {
+            auto fd = sys::FileFd::create_unlinked_temp();
+            fd.write_all(as_bytes("skip"));
+            fd.write_all(as_bytes(payload));
+            http::Response r;
+            auto& cold = r.ensure_cold();
+            cold.sendfile_offset = 4;
+            cold.sendfile_length = payload.size();
+            cold.sendfile_burst_bytes = 80 * 1024 + 23;
+            cold.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+            if (req.route_param("mode") == "revoke") {
+                if (ktls_offload) {
+                    // TLS_TX uses the cleartext sendfile path: fail closed before the first burst.
+                    cold.sendfile_still_valid = [&] {
+                        permits.fetch_add(1);
+                        return false;
+                    };
+                } else {
+                    // The first read is authorized, then the snapshot is revoked before encryption.
+                    cold.sendfile_still_valid = [&] { return permits.fetch_add(1) == 0; };
+                }
+            } else if (req.route_param("mode") == "short") {
+                cold.sendfile_offset = payload.size();
+            } else if (req.route_param("mode") == "overflow") {
+                cold.sendfile_offset = std::numeric_limits<std::uint64_t>::max();
             }
+            cold.sendfile_fd = std::move(fd);
+            return r;
+        });
+        router.add(http::Method::Get, "/next", [](const http::Request&) {
+            return http::Response::text("after-file");
+        }, {.nonblocking_fast_path = true});
+        router.add(http::Method::Get, "/scheme", [](const http::Request& req) {
+            return http::Response::text(req.is_https && req.scheme == "https" ? "https" : req.scheme);
+        }, {.nonblocking_fast_path = true});
+        http::RequestPipelineConfig cfg;
+        cfg.enable_http2 = false;
+        cfg.enable_http3 = false;
+        cfg.enable_tcp_tls = true;
+        cfg.tls_pq_only = true;
+        cfg.tls_identity = id;
+        cfg.ktls_tx = ktls_mode;
+        http::HttpServer server(router, std::move(cfg));
+        server.bind_and_start("127.0.0.1", 0, 1);
+
+        const auto exchange = [&](std::string_view target) {
+            test::LoopbackTlsClient client(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+            client.send(as_bytes(std::format(
+                "GET /file/{} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", target)));
+            while (client.receive_some()) {
+                require(client.plain.size() <= payload.size() + 8192, "Bounded TLS file response");
+            }
+            return std::string(client.plain.begin(), client.plain.end());
         };
-        require(read_scheme() == "https" && read_scheme() == "https",
-                "TLS HTTP/1.1 keep-alive reuse keeps the https scheme");
-    }
-    server.stop();
+        if (ktls_offload) {
+            require(exchange("revoke").empty() && permits == 1,
+                    "Revoked kTLS sendfile releases no file or later reply");
+        } else {
+            require(exchange("revoke").empty() && permits == 2,
+                    "Revoked pending TLS read releases no file or later reply");
+        }
+        require(exchange("short").empty(), "Short TLS pread fails closed before response headers");
+        require(exchange("overflow").empty(), "Overflowing file range fails closed without retrying as queue pressure");
+        const auto reply = exchange("ok");
+        const auto sep = reply.find("\r\n\r\n");
+        require(sep != reply.npos && reply.starts_with("HTTP/1.1 200 ") &&
+                reply.substr(0, sep).contains(std::format("Content-Length: {}", payload.size())),
+                "TLS file response retains declared size");
+        const auto body = std::string_view(reply).substr(sep + 4);
+        require(body.starts_with(payload) && body.substr(payload.size()).starts_with("HTTP/1.1 200 ") &&
+                body.ends_with("\r\n\r\nafter-file"), "Paced TLS file preserves offset, bytes and pipelined request order");
+        {
+            test::LoopbackTlsClient client(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+            const auto read_scheme = [&] {
+                client.plain.clear();
+                client.send(as_bytes("GET /scheme HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+                for (;;) {
+                    require(client.receive_some(), "TLS HTTP/1.1 scheme probe receives a reply");
+                    const std::string_view response(reinterpret_cast<const char*>(client.plain.data()), client.plain.size());
+                    const auto header_end = response.find("\r\n\r\n");
+                    if (header_end == response.npos || response.size() < header_end + 4 + 5) continue;
+                    return std::string(response.substr(header_end + 4));
+                }
+            };
+            require(read_scheme() == "https" && read_scheme() == "https",
+                    "TLS HTTP/1.1 keep-alive reuse keeps the https scheme");
+        }
+        server.stop();
+    };
+
+    run_pipeline(0);
+    if (sys::ktls_tx_available()) run_pipeline(-1);
 }
 
 void test_http1_tls_record_deadline() {
