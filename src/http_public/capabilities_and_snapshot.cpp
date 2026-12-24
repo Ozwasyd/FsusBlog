@@ -4001,14 +4001,15 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         } else {
             snap->preencoded_neighbor_aeds.resize(snap->articles.size());
             for (std::size_t i = 0; i < snap->articles.size(); ++i) {
-                const auto chronological = [](const contracts::PublishedArticleRecord& article) {
+                constexpr std::string_view chronological_reason = "chronological";
+                const auto chronological = [&](const contracts::PublishedArticleRecord& article) {
                     return contracts::RelatedReadingEntry{
-                        article.id, article.created_at_ms, article.title(), std::nullopt, "chronological"};
+                        article.id, article.created_at_ms, article.title(), std::nullopt, chronological_reason};
                 };
-                const auto previous = i + 1 < snap->articles.size()
-                    ? std::optional{chronological(snap->articles[i + 1])} : std::nullopt;
-                const auto next = i > 0
-                    ? std::optional{chronological(snap->articles[i - 1])} : std::nullopt;
+                std::optional<contracts::RelatedReadingEntry> previous;
+                std::optional<contracts::RelatedReadingEntry> next;
+                if (i + 1 < snap->articles.size()) previous = chronological(snap->articles[i + 1]);
+                if (i > 0) next = chronological(snap->articles[i - 1]);
                 snap->preencoded_neighbor_aeds[i] = contracts::encode_related_reading_frame(
                     snap->generation, previous, next, {});
             }

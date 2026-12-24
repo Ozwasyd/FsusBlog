@@ -791,16 +791,17 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }
 
         const auto encode_reading = [&](std::span<const contracts::RelatedReadingEntry> related, bool include_summaries) {
-            const auto chronological = [include_summaries](const contracts::PublishedArticleRecord& article) {
+            constexpr std::string_view chronological_reason = "chronological";
+            const auto chronological = [include_summaries, chronological_reason](const contracts::PublishedArticleRecord& article) {
                 return contracts::RelatedReadingEntry{
                     article.id, article.created_at_ms, article.title(),
                     include_summaries ? std::optional{article.summary()} : std::nullopt,
-                    "chronological"};
+                    chronological_reason};
             };
-            const auto previous = idx + 1 < snap->articles.size()
-                ? std::optional{chronological(snap->articles[idx + 1])} : std::nullopt;
-            const auto next = idx > 0
-                ? std::optional{chronological(snap->articles[idx - 1])} : std::nullopt;
+            std::optional<contracts::RelatedReadingEntry> previous;
+            std::optional<contracts::RelatedReadingEntry> next;
+            if (idx + 1 < snap->articles.size()) previous = chronological(snap->articles[idx + 1]);
+            if (idx > 0) next = chronological(snap->articles[idx - 1]);
             return contracts::encode_related_reading_frame(snap->generation, previous, next, related);
         };
 
