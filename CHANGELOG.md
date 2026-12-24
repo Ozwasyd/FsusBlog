@@ -8,6 +8,10 @@ All notable changes to FsusBlogV3 are documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **CI runners**: Required pull-request and `main` checks now use Linux ARM64 (`ubuntu-24.04-arm`) in place of macOS ARM64. Nightly full regression and the release-candidate workflow follow the same Linux x86_64 / Linux ARM64 matrix.
+
 ## [3.0.1]
 
 ### Fixes
