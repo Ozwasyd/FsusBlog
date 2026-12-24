@@ -1330,6 +1330,12 @@ SiteCapabilities SiteCapabilities::from_environment() {
         else if (*value == "0" || *value == "false" || *value == "FALSE" || *value == "no") caps.ktls_tx = 0;
         else throw std::runtime_error("FSUSBLOG_KTLS_TX must be auto, 0, or 1.");
     }
+    if (auto value = sys::getenv_opt("FSUSBLOG_MSG_ZEROCOPY"); value && !value->empty()) {
+        if (*value == "auto" || *value == "AUTO") caps.msg_zerocopy = -1;
+        else if (*value == "1" || *value == "true" || *value == "TRUE" || *value == "yes") caps.msg_zerocopy = 1;
+        else if (*value == "0" || *value == "false" || *value == "FALSE" || *value == "no") caps.msg_zerocopy = 0;
+        else throw std::runtime_error("FSUSBLOG_MSG_ZEROCOPY must be auto, 0, or 1.");
+    }
     caps.reader_registration = parse_env_bool("FSUSBLOG_READER_REGISTRATION", true);
     caps.site_persistent_refresh = sys::getenv_opt("FSUSBLOG_SITE_PERSISTENT_REFRESH").has_value()
         ? parse_env_bool("FSUSBLOG_SITE_PERSISTENT_REFRESH", true)

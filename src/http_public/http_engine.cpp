@@ -1929,11 +1929,25 @@ struct alignas(kCacheLine) ConnState {
         ktls_tx = false;
         ktls_record_type = 23;
         ktls_tx_records = 0;
+        zerocopy = false;
+        zerocopy_closing = false;
+        zerocopy_seq = 0;
+        async_handoffs = 0;
+        zerocopy_holds.clear();
     }
 
     bool ktls_tx = false;
     std::uint8_t ktls_record_type = 23;
     std::uint64_t ktls_tx_records = 0;
+    bool zerocopy = false;
+    bool zerocopy_closing = false;
+    std::uint32_t zerocopy_seq = 0;
+    unsigned async_handoffs = 0;
+    struct ZeroCopyHold {
+        std::uint32_t seq = 0;
+        std::shared_ptr<Response> owner;
+    };
+    std::vector<ZeroCopyHold> zerocopy_holds;
 };
 
 std::ptrdiff_t recv_http_input(int fd, std::string& input, std::size_t max_bytes, bool& would_block) {
@@ -3634,6 +3648,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     const bool incoming_cpu_capable = enable_affinity && sys::socket_incoming_cpu_available();
     const bool busy_poll_capable = sys::socket_busy_poll_available();
     const bool enable_ktls_tx = impl_->cfg.enable_tcp_tls && impl_->cfg.ktls_tx != 0 && sys::ktls_tx_available();
+    const bool enable_msg_zerocopy = impl_->cfg.msg_zerocopy != 0 && sys::socket_zerocopy_available();
     const auto reactor_cpus = enable_affinity ? available_cpus : std::vector<int>{};
     int busy_poll_us = 0;
     if (impl_->cfg.busy_poll_us > 0) {
@@ -3668,7 +3683,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     }
 
     for (std::size_t wi = 0; wi < io_threads; ++wi) {
-        impl_->workers.emplace_back([this, worker_ctxs, wi, reactor_cpus, busy_poll_us, enable_ktls_tx]() {
+        impl_->workers.emplace_back([this, worker_ctxs, wi, reactor_cpus, busy_poll_us, enable_ktls_tx, enable_msg_zerocopy]() {
             sys::set_thread_io_priority();
             if (!reactor_cpus.empty()) {
                 sys::pin_current_thread_cpu(reactor_cpus[wi % reactor_cpus.size()]);
@@ -4055,9 +4070,62 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             };
 
             Http1UploadSlot upload_slot;
-            auto close_conn = [&](int cfd) {
+            unsigned reactor_in_flight = 0;
+            auto note_handoff = [&](ConnState& cs) noexcept {
+                ++cs.async_handoffs;
+                ++reactor_in_flight;
+            };
+            auto complete_handoff = [&](ConnState* cs) noexcept {
+                if (!cs || cs->async_handoffs == 0) return;
+                --cs->async_handoffs;
+                if (reactor_in_flight) --reactor_in_flight;
+            };
+            auto retire_zerocopy_response = [&](ConnState& cs) {
+                if (cs.zerocopy_holds.empty()) return;
+                bool pending = false;
+                for (const auto& hold : cs.zerocopy_holds) {
+                    if (!hold.owner) {
+                        pending = true;
+                        break;
+                    }
+                }
+                if (!pending) return;
+                auto owner = std::make_shared<Response>(std::move(cs.active_resp));
+                for (auto& hold : cs.zerocopy_holds) {
+                    if (!hold.owner) hold.owner = owner;
+                }
+            };
+            auto release_zerocopy_range = [&](ConnState& cs, std::uint32_t start, std::uint32_t end) {
+                auto in_range = [](std::uint32_t seq, std::uint32_t lo, std::uint32_t hi) noexcept {
+                    return lo <= hi ? (seq >= lo && seq <= hi) : (seq >= lo || seq <= hi);
+                };
+                std::erase_if(cs.zerocopy_holds, [&](const ConnState::ZeroCopyHold& hold) {
+                    return in_range(hold.seq, start, end);
+                });
+            };
+            auto drain_conn_zerocopy = [&](ConnState& cs) -> bool {
+                if (!cs.zerocopy && cs.zerocopy_holds.empty()) return true;
+                struct Ctx {
+                    ConnState* cs;
+                    decltype(release_zerocopy_range)* release;
+                } ctx{&cs, &release_zerocopy_range};
+                const auto drained = sys::drain_zerocopy_completions(
+                    cs.fd,
+                    [](void* raw, std::uint32_t start, std::uint32_t end) noexcept {
+                        auto* c = static_cast<Ctx*>(raw);
+                        (*c->release)(*c->cs, start, end);
+                    },
+                    &ctx);
+                return drained != sys::ZeroCopyDrain::Fatal;
+            };
+
+            auto finish_close_conn = [&](int cfd) {
                 upload_slot.release(cfd);
                 if (ConnState* cs = conns.find(cfd)) {
+                    if (cs->async_handoffs) {
+                        reactor_in_flight -= std::min(reactor_in_flight, cs->async_handoffs);
+                        cs->async_handoffs = 0;
+                    }
                     if (cs->h2) h2_partial_pool.release(*cs->h2);
                     if (cs->deferred_stop) cs->deferred_stop->request_stop();
                     if (cs->is_websocket && cs->ws_conn) {
@@ -4070,6 +4138,52 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
                 wctx.poller.forget_closed_fd(cfd);
                 sys::close_fd(cfd);
+            };
+            auto close_conn = [&](int cfd) {
+                ConnState* cs = conns.find(cfd);
+                if (!cs) {
+                    finish_close_conn(cfd);
+                    return;
+                }
+                if (cs->zerocopy || !cs->zerocopy_holds.empty()) {
+                    const bool drained_ok = drain_conn_zerocopy(*cs);
+                    if (!drained_ok || cs->zerocopy_holds.empty()) {
+                        finish_close_conn(cfd);
+                        return;
+                    }
+                    if (!cs->zerocopy_closing) {
+                        cs->zerocopy_closing = true;
+                        upload_slot.release(cfd);
+                        if (cs->async_handoffs) {
+                            reactor_in_flight -= std::min(reactor_in_flight, cs->async_handoffs);
+                            cs->async_handoffs = 0;
+                        }
+                        if (cs->h2) {
+                            h2_partial_pool.release(*cs->h2);
+                            cs->h2.reset();
+                        }
+                        if (cs->deferred_stop) cs->deferred_stop->request_stop();
+                        if (cs->is_websocket && cs->ws_conn) {
+                            cs->ws_conn->mark_closed();
+                            if (cs->ws_handler && cs->ws_handler->on_close) {
+                                try { cs->ws_handler->on_close(cs->ws_conn); } catch (...) {}
+                            }
+                            cs->ws_conn.reset();
+                            cs->ws_handler = nullptr;
+                        }
+                        sys::shutdown_fd(cfd);
+                        set_interest(*cs, false, false);
+                    }
+                    return;
+                }
+                finish_close_conn(cfd);
+            };
+            auto finish_zerocopy_close = [&](ConnState& cs) {
+                if (!cs.zerocopy_closing) return false;
+                if (!drain_conn_zerocopy(cs) || cs.zerocopy_holds.empty()) {
+                    finish_close_conn(cs.fd);
+                }
+                return true;
             };
 
             auto note_ktls_tx_bytes = [&](ConnState& cs, std::size_t bytes) noexcept {
@@ -4437,15 +4551,17 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return last;
             };
 
-            auto submit_tcp_file_read = [&](const ConnState& cs, std::uint32_t stream_id,
+            auto submit_tcp_file_read = [&](ConnState& cs, std::uint32_t stream_id,
                                             const std::shared_ptr<const sys::FileFd>& file,
                                             std::uint64_t offset, std::size_t length) {
-                return impl_->submit_file_read(file, offset, length,
+                auto read = impl_->submit_file_read(file, offset, length,
                     [worker_ctxs, wi, fd = cs.fd, conn_id = cs.conn_id, stream_id](std::shared_ptr<FileRead> read) {
                         auto& dst = *(*worker_ctxs)[wi];
                         dst.completed_file_reads.push({fd, conn_id, stream_id, std::move(read)});
                         dst.poller.wake();
                     });
+                if (read) note_handoff(cs);
+                return read;
             };
 
             auto try_flush_http = [&](ConnState& cs, std::int64_t now_ns) -> bool {
@@ -4459,6 +4575,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (pre < 0) return false;
                     if (pre == 0) { set_interest(cs, false, true); return true; }
                 }
+                if (!drain_conn_zerocopy(cs)) return false;
                 if (cs.tls && !maybe_enable_ktls(cs)) return false;
                 if (cs.tls && !cs.ktls_tx) {
                     auto* cold = cs.active_resp.cold();
@@ -4600,9 +4717,38 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                 }
 
-                // Step 1b: Scatter-gather writev(header + memory body) in a single syscall
+                // Step 1b: Scatter-gather writev(header + memory body) in a single syscall.
+                // Large MSG_ZEROCOPY bodies wait until headers have left so writev cannot
+                // copy the payload before the zerocopy send.
                 while (cs.hdr_sent < cs.resp_header_bytes.size() ||
                        (!has_sf && cs.body_sent < body_span.size())) {
+                    const std::size_t body_rem = has_sf ? 0 : (body_span.size() - cs.body_sent);
+                    const bool zerocopy_eligible = enable_msg_zerocopy && cs.zerocopy &&
+                        !has_sf && body_span.size() >= sys::kZeroCopyMinBytes &&
+                        (!cs.tls || cs.ktls_tx);
+                    const bool zerocopy_body = zerocopy_eligible &&
+                        cs.hdr_sent == cs.resp_header_bytes.size() &&
+                        body_rem >= sys::kZeroCopyMinBytes;
+                    bool wb = false;
+                    if (zerocopy_body) {
+                        bool used_zerocopy = false;
+                        const auto written = sys::send_zerocopy_nonblocking(
+                            cs.fd, body_span.subspan(cs.body_sent, body_rem), wb, used_zerocopy);
+                        if (written > 0) {
+                            conns.touch_activity(cs, now_ns);
+                            note_ktls_tx_bytes(cs, static_cast<std::size_t>(written));
+                            cs.body_sent += static_cast<std::size_t>(written);
+                            if (used_zerocopy) {
+                                cs.zerocopy_holds.push_back({cs.zerocopy_seq++, {}});
+                            }
+                            continue;
+                        }
+                        if (wb) {
+                            set_interest(cs, false, true);
+                            return true;
+                        }
+                        return false;
+                    }
                     std::array<sys::IoSpan, 2> iov{};
                     std::size_t iov_cnt = 0;
                     if (cs.hdr_sent < cs.resp_header_bytes.size()) {
@@ -4611,13 +4757,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             cs.resp_header_bytes.size() - cs.hdr_sent
                         };
                     }
-                    if (!has_sf && cs.body_sent < body_span.size()) {
+                    if (!has_sf && cs.body_sent < body_span.size() &&
+                        !(zerocopy_eligible && cs.hdr_sent < cs.resp_header_bytes.size())) {
                         iov[iov_cnt++] = sys::IoSpan{
                             body_span.data() + cs.body_sent,
                             body_span.size() - cs.body_sent
                         };
                     }
-                    bool wb = false;
                     auto written = sys::writev_nonblocking(cs.fd, std::span<const sys::IoSpan>(iov.data(), iov_cnt), wb);
                     if (written > 0) {
                         conns.touch_activity(cs, now_ns);
@@ -4681,6 +4827,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                 }
 
+                retire_zerocopy_response(cs);
                 cs.has_active_resp = false;
                 cs.active_resp = Response{};
                 if (cs.resp_header_bytes.capacity() > 8192) {
@@ -4770,6 +4917,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
 
                     // Preserve ordering behind pending ciphertext and stream large responses progressively.
+                    if (!used_heap_hdr) cs.resp_header_bytes.assign(hdr_ptr, hdr_len);
+                    resp.materialize_lifetime_guard();
+                    cs.active_resp = std::move(resp);
+                    cs.hdr_sent = 0;
+                    cs.body_sent = 0;
+                    cs.has_active_resp = true;
+                    return try_flush_http(cs, now_ns);
+                }
+
+                if (enable_msg_zerocopy && cs.zerocopy && body_span.size() >= sys::kZeroCopyMinBytes) {
                     if (!used_heap_hdr) cs.resp_header_bytes.assign(hdr_ptr, hdr_len);
                     resp.materialize_lifetime_guard();
                     cs.active_resp = std::move(resp);
@@ -4918,6 +5075,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 bool queued = enqueue_worker_execution(
                     lane, cs.fd, cs.conn_id, 0, cs.keep_alive, already_admitted,
                     req_ptr, std::move(matched), cancel);
+                if (queued) note_handoff(cs);
                 if (!queued) {
                     cs.deferred_stop.reset();
                     cs.in_flight_async = false;
@@ -4960,6 +5118,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 if (enqueue_worker_execution(
                         lane, cs.fd, cs.conn_id, stream_id, true, already_admitted,
                         req_ptr, std::move(matched), cancel)) {
+                    note_handoff(cs);
                     return std::nullopt;
                 }
                 h2.in_flight_cancels.erase(stream_id);
@@ -5492,6 +5651,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             auto adopt_client = [&](sys::AcceptedClient&& ac, std::int64_t now_ns) {
                 sys::set_socket_busy_poll(ac.fd, busy_poll_us);
+                const bool zerocopy_ok = enable_msg_zerocopy && sys::enable_socket_zerocopy(ac.fd);
                 auto cs_ptr = conns.acquire();
                 cs_ptr->fd = ac.fd;
                 cs_ptr->conn_id = reactor_id_prefix | (local_conn_seq++);
@@ -5514,6 +5674,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 cs_ptr->gcra_lease = ConnGcraLease{};
                 cs_ptr->gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(cs_ptr->remote_ip));
                 ConnState& cs = conns.insert(std::move(cs_ptr));
+                cs.zerocopy = zerocopy_ok;
                 conns.touch_activity(cs, now_ns);
                 if (start_tls_hdr_timer) conns.set_header_timer(cs, now_ns);
                 set_interest(cs, true, false);
@@ -5544,6 +5705,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         ConnState* cs = conns.find(item.fd);
                         if (!cs || cs->conn_id != item.conn_id) {
                             recycle_work_req(item.req_ptr);
+                            return;
+                        }
+                        complete_handoff(cs);
+                        if (cs->zerocopy_closing) {
+                            recycle_work_req(item.req_ptr);
+                            (void)finish_zerocopy_close(*cs);
                             return;
                         }
                         if (item.h2_stream_id != 0) {
@@ -5595,6 +5762,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 item.tls->reset_for_reuse(tls::TlsTcpServerConfig{});
                                 conns.tls_free_pool.push_back(std::move(item.tls));
                             }
+                            return;
+                        }
+                        complete_handoff(cs);
+                        if (cs->zerocopy_closing) {
+                            if (item.tls && conns.tls_free_pool.size() < kMaxTlsFreePool) {
+                                item.tls->reset_for_reuse(tls::TlsTcpServerConfig{});
+                                conns.tls_free_pool.push_back(std::move(item.tls));
+                            }
+                            (void)finish_zerocopy_close(*cs);
                             return;
                         }
                         cs->tls = std::move(item.tls);
@@ -5649,6 +5825,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     wctx.completed_file_reads.try_drain([&](CompletedTcpFileRead& item) {
                         ConnState* cs = conns.find(item.fd);
                         if (!cs || cs->conn_id != item.conn_id) return;
+                        complete_handoff(cs);
+                        if (cs->zerocopy_closing) {
+                            (void)finish_zerocopy_close(*cs);
+                            return;
+                        }
                         if (item.stream_id == 0) {
                             if (cs->tls_file && cs->tls_file->read == item.read && !cs->tls_file->ready) {
                                 cs->tls_file->ready = true;
@@ -5779,6 +5960,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                     }
 
+                    for (ConnState* cs = conns.lru_head; cs != nullptr; ) {
+                        ConnState* next = cs->lru_next;
+                        if (cs->zerocopy_closing) {
+                            const bool stalled = (now_ns - cs->last_activity_ns) >= write_stall_ns;
+                            if (!drain_conn_zerocopy(*cs) || cs->zerocopy_holds.empty() || stalled) {
+                                finish_close_conn(cs->fd);
+                            }
+                        }
+                        cs = next;
+                    }
                     for (int dfd : evict_fds) {
                         if (conns.find(dfd)) {
                             impl_->server_stats.add(ServerStat::SlowClientsEvicted);
@@ -5808,6 +5999,31 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 if (!paced_heap.empty()) {
                     const std::int64_t rem_ns = paced_heap.top().due_ns - now_ns;
                     poll_wait_ns = std::clamp<std::int64_t>(rem_ns, 50'000LL, poll_wait_ns);
+                }
+
+                // Bounded micro-spin only while this reactor still expects an imminent handoff.
+                if (reactor_in_flight > 0 &&
+                    (paced_heap.empty() || paced_heap.top().due_ns > now_ns)) {
+                    for (unsigned spin = 0; spin < 64; ++spin) {
+                        if (impl_->internal_stop.load(std::memory_order_acquire) ||
+                            wctx.incoming_clients.has_ready() ||
+                            wctx.completed.has_ready() ||
+                            wctx.completed_tls_handshakes.has_ready() ||
+                            wctx.ws_flush_wakes.has_ready() ||
+                            wctx.completed_file_reads.has_ready()) {
+                            break;
+                        }
+                        fsus::cpu_pause();
+                    }
+                    if (impl_->internal_stop.load(std::memory_order_acquire) ||
+                        wctx.incoming_clients.has_ready() ||
+                        wctx.completed.has_ready() ||
+                        wctx.completed_tls_handshakes.has_ready() ||
+                        wctx.ws_flush_wakes.has_ready() ||
+                        wctx.completed_file_reads.has_ready()) {
+                        now_ns = monotonic_ns();
+                        continue;
+                    }
                 }
 
                 // Queue-aware wakeup check: avoids kernel wake syscalls while reactor is awake!
@@ -5863,10 +6079,20 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     ConnState* cs_ptr = conns.find(cfd);
                     if (!cs_ptr) continue;
                     ConnState& cs = *cs_ptr;
+                    if (finish_zerocopy_close(cs)) continue;
 
-                    if (evs[ei].hangup_or_error && !evs[ei].readable && !evs[ei].writable) {
-                        close_conn(cfd);
-                        continue;
+                    if (evs[ei].hangup_or_error) {
+                        const bool zerocopy_sock = cs.zerocopy || !cs.zerocopy_holds.empty();
+                        if (zerocopy_sock && !drain_conn_zerocopy(cs)) {
+                            close_conn(cfd);
+                            continue;
+                        }
+                        if (!evs[ei].readable && !evs[ei].writable) {
+                            // MSG_ZEROCOPY completions surface as EPOLLERR with SO_ERROR clear.
+                            if (zerocopy_sock && sys::socket_so_error(cs.fd) == 0) continue;
+                            close_conn(cfd);
+                            continue;
+                        }
                     }
 
                     bool ev_readable = evs[ei].readable;
@@ -5919,6 +6145,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                         if (stage == TcpTls::ClientHelloStage::ReadyToOffload) {
                                             auto tls_obj = std::move(cs.tls);
                                             cs.tls_handshake_in_flight = true;
+                                            note_handoff(cs);
                                             set_interest(cs, false, cs.wire_pending());
                                             WorkerCtx* wctx_raw = &wctx;
                                             const std::uint64_t cid = cs.conn_id;
@@ -6358,6 +6585,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     (void)flush_h2_output(*cs, monotonic_ns());
                 }
                 close_conn(cfd);
+            }
+            open_fds = conns.active_fds;
+            for (int cfd : open_fds) {
+                if (ConnState* cs = conns.find(cfd)) {
+                    (void)drain_conn_zerocopy(*cs);
+                    finish_close_conn(cfd);
+                }
             }
             if (wctx.own_listener_fd >= 0) {
                 wctx.poller.remove(wctx.own_listener_fd);

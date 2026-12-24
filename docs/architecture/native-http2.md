@@ -23,6 +23,8 @@ The same buffer accepts up to 64 plaintext spans and 64 KiB from HTTP/1.1 or HTT
 
 Linux `FSUSBLOG_KTLS_TX=auto` keeps the PQ-TLS 1.3 handshake in userspace. After 1-RTT application keys are installed and the handshake flight, including `NewSessionTicket`, is flushed, the reactor attaches `TCP_ULP` `tls` and `TLS_TX` for AES-GCM. Receive stays in userspace. Application writes then use `send`, `writev`, and HTTP/1.1 `sendfile`. `close_notify`, alerts, and `KeyUpdate` use `sendmsg` with `TLS_SET_RECORD_TYPE`. `KeyUpdate` rekeys `TLS_TX` after the control record is sent. HTTP/2 still frames DATA through the output queue and file workers; those frames leave as plaintext on a `TLS_TX` socket. macOS, `FSUSBLOG_KTLS_TX=0`, and kernels that reject the ULP keep the userspace seal path.
 
+Linux `FSUSBLOG_MSG_ZEROCOPY=auto` sends HTTP/1.1 memory bodies of at least 64 KiB with `MSG_ZEROCOPY` on cleartext and `TLS_TX` sockets after the response headers have left. The reactor keeps the response owner until the socket error queue reports completion, including after a client abort. Userspace TLS still seals into the connection ciphertext buffer.
+
 > **TLS & WebSocket boundaries**: HTTPS can also terminate at a reverse proxy or over [native UDP HTTP/3](native-http3.md). RFC 8441 HTTP/2 WebSockets are not implemented; WebSocket wake endpoints (`/api/v2/notifications/inbox/wake`, `/api/v2/admin/identity/inbox/wake`, `/api/v2/admin/identity/inbox/{id}/wake`) remain HTTP/1.1 Upgrade on the same TCP port.
 
 ## 2. HTTP/1.1 & RFC 6455 WebSocket Engine
@@ -114,5 +116,5 @@ Evaluated at most once every `20 ms` (CAS-throttled) from three lock-free signal
 
 ## 5. Configuration & Verification Entry Points
 
-- **Runtime variables**: `FSUSBLOG_HTTP2`, `FSUSBLOG_ADAPTIVE_TRANSPORT`, `FSUSBLOG_H2_MAX_STREAMS`, `FSUSBLOG_IO_THREADS`, `FSUSBLOG_WORK_THREADS`, `FSUSBLOG_REACTOR_AFFINITY`, `FSUSBLOG_BUSY_POLL_US`, `FSUSBLOG_KTLS_TX`, `FSUSBLOG_H2_SHARED_LOOPBACK` (compatibility check only). See [Configuration Reference](../reference/configuration.md).
+- **Runtime variables**: `FSUSBLOG_HTTP2`, `FSUSBLOG_ADAPTIVE_TRANSPORT`, `FSUSBLOG_H2_MAX_STREAMS`, `FSUSBLOG_IO_THREADS`, `FSUSBLOG_WORK_THREADS`, `FSUSBLOG_REACTOR_AFFINITY`, `FSUSBLOG_BUSY_POLL_US`, `FSUSBLOG_KTLS_TX`, `FSUSBLOG_MSG_ZEROCOPY`, `FSUSBLOG_H2_SHARED_LOOPBACK` (compatibility check only). See [Configuration Reference](../reference/configuration.md).
 - **Automated tests**: `python3 tools/test.py native --filter 'http*'` (`fsusblog-test-native`) runs the protocol suites, including `http1.tls_file_pipeline` and `http2.file_prefetch`. The `test_02_public_content` E2E suite exercises HTTP/1.1 and `h2c` on the same port. Run paired protocol comparisons with `python3 tools/test.py bench --suite http-protocols`.

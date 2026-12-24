@@ -61,6 +61,8 @@ struct SiteCapabilities {
     int busy_poll_us = -1;
     // -1 auto, 0 off, 1 on. Auto probes Linux TCP_ULP tls at bind.
     int ktls_tx = -1;
+    // -1 auto, 0 off, 1 on. Auto probes Linux SO_ZEROCOPY at bind.
+    int msg_zerocopy = -1;
     bool reader_registration = false;
     bool site_persistent_refresh = false;
     PublicSearchMode public_search_mode = PublicSearchMode::Server;

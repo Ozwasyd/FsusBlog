@@ -63,6 +63,19 @@ enum class KtlsTxResult : std::uint8_t { Enabled = 0, Unavailable = 1, Failed = 
 // Next TLS_TX record sequence, or false when the socket is not offloaded.
 [[nodiscard]] bool ktls_tx_next_seq(int fd, std::uint64_t& seq) noexcept;
 
+inline constexpr std::size_t kZeroCopyMinBytes = 64 * 1024;
+// True when a temporary TCP socket accepts SO_ZEROCOPY.
+[[nodiscard]] bool socket_zerocopy_available() noexcept;
+[[nodiscard]] bool enable_socket_zerocopy(int fd) noexcept;
+// Linux MSG_ZEROCOPY send. used_zerocopy is true only when the kernel accepted a
+// zerocopy send that will later complete on the socket error queue.
+[[nodiscard]] std::ptrdiff_t send_zerocopy_nonblocking(
+    int fd, std::span<const std::uint8_t> buf, bool& would_block, bool& used_zerocopy) noexcept;
+enum class ZeroCopyDrain : std::uint8_t { Empty = 0, Progress = 1, Fatal = 2 };
+// Drain MSG_ERRQUEUE. The callback receives inclusive zerocopy completion ranges.
+[[nodiscard]] ZeroCopyDrain drain_zerocopy_completions(
+    int fd, void (*notify)(void* ctx, std::uint32_t start, std::uint32_t end) noexcept, void* ctx) noexcept;
+
 inline constexpr std::size_t kMaxBatchWorkers = 16;
 
 namespace detail {
@@ -410,6 +423,9 @@ private:
     bool& would_block) noexcept;
 [[nodiscard]] std::ptrdiff_t pread_fd(int file_fd, std::span<std::uint8_t> dst, std::uint64_t offset) noexcept;
 void close_fd(int fd) noexcept;
+void shutdown_fd(int fd) noexcept;
+// Pending SO_ERROR, or errno when getsockopt fails. Zero means no socket error.
+[[nodiscard]] int socket_so_error(int fd) noexcept;
 
 // Non-blocking UDP Socket Primitives (used by Native QUIC v1 / HTTP/3 Engine)
 struct UdpEndpoint {

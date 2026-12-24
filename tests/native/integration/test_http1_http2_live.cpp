@@ -356,6 +356,69 @@ void test_http1_tls_backpressure() {
     server.stop();
 }
 
+void test_http1_large_memory_zerocopy() {
+    auto payload = std::make_shared<std::string>(192 * 1024 + 17, '\0');
+    for (std::size_t i = 0; i < payload->size(); ++i) (*payload)[i] = static_cast<char>(i * 17 + 3);
+    http::Router router;
+    router.add(http::Method::Get, "/bulk", [payload](const http::Request&) {
+        http::Response r;
+        r.status = 200;
+        r.set_content_type("application/octet-stream");
+        r.owned_body.assign(payload->begin(), payload->end());
+        return r;
+    }, {.nonblocking_fast_path = true});
+    router.add(http::Method::Get, "/ping", [](const http::Request&) {
+        return http::Response::text("pong");
+    }, {.nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_http2 = false;
+    cfg.enable_http3 = false;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+
+    const auto reply = http_loopback_request(server.bound_port(), "GET", "/bulk");
+    require(reply.status == 200 && reply.body.size() == payload->size() &&
+            std::ranges::equal(reply.body, as_bytes(*payload)),
+            "Large memory response remains bit-exact");
+
+    {
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+        sock.write_all(as_bytes(
+            "GET /bulk HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+        std::string wire;
+        std::array<std::uint8_t, 8192> scratch{};
+        while (true) {
+            const auto n = sock.read_some(scratch);
+            if (n <= 0) break;
+            wire.append(reinterpret_cast<const char*>(scratch.data()), static_cast<std::size_t>(n));
+        }
+        const auto bulk_sep = wire.find("\r\n\r\n");
+        require(bulk_sep != std::string::npos, "Keep-alive large response includes headers");
+        const auto bulk_body = bulk_sep + 4;
+        require(wire.size() >= bulk_body + payload->size(), "Keep-alive large response includes the body");
+        require(std::ranges::equal(
+                    as_bytes(std::string_view(wire).substr(bulk_body, payload->size())),
+                    as_bytes(*payload)),
+                "Keep-alive large memory response remains bit-exact");
+        const auto ping = wire.substr(bulk_body + payload->size());
+        require(ping.starts_with("HTTP/1.1 200 ") && ping.ends_with("\r\n\r\npong"),
+                "A pipelined keep-alive reply follows the large memory response");
+    }
+
+    {
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+        sock.write_all(as_bytes("GET /bulk HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        std::array<std::uint8_t, 1024> scratch{};
+        require(sock.read_some(scratch) > 0, "Partial large response arrives before abort");
+    }
+    const auto ping = http_loopback_request(server.bound_port(), "GET", "/ping");
+    require(ping.status == 200 && ping.body.size() == 4 &&
+            std::ranges::equal(ping.body, as_bytes(std::string_view("pong"))),
+            "Aborting a large memory response does not stall later requests");
+    server.stop();
+}
+
 void test_http1_sendfile_revocation() {
     std::atomic<unsigned> checks{0};
     http::Router router;
@@ -2506,6 +2569,7 @@ void test_static_dist_coalesce_budget_and_version_safety() {
 const fsus::test::Registrar reg_h1_pipeline{"http1", "pipeline_boundaries", fsus::test::Tier::Fast, test_http1_pipeline_boundaries};
 const fsus::test::Registrar reg_h1_tls_deadline{"http1", "tls_record_deadline", fsus::test::Tier::Fast, test_http1_tls_record_deadline};
 const fsus::test::Registrar reg_h1_backpressure{"http1", "tls_backpressure", fsus::test::Tier::Fast, test_http1_tls_backpressure};
+const fsus::test::Registrar reg_h1_zerocopy{"http1", "large_memory_zerocopy", fsus::test::Tier::Fast, test_http1_large_memory_zerocopy};
 const fsus::test::Registrar reg_h1_revoked{"http1", "sendfile_revocation", fsus::test::Tier::Fast, test_http1_sendfile_revocation};
 const fsus::test::Registrar reg_h1_deferred{"http1", "deferred_lifecycle", fsus::test::Tier::Fast, test_http1_deferred_lifecycle};
 const fsus::test::Registrar reg_h1_tls_file{"http1", "tls_file_pipeline", fsus::test::Tier::Fast, test_http1_tls_file_pipeline};
