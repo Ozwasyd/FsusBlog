@@ -112,5 +112,5 @@ Evaluated at most once every `20 ms` (CAS-throttled) from three lock-free signal
 
 ## 5. Configuration & Verification Entry Points
 
-- **Runtime variables**: `FSUSBLOG_HTTP2`, `FSUSBLOG_ADAPTIVE_TRANSPORT`, `FSUSBLOG_H2_MAX_STREAMS`, `FSUSBLOG_IO_THREADS`, `FSUSBLOG_WORK_THREADS`, `FSUSBLOG_H2_SHARED_LOOPBACK` (compatibility check only). See [Configuration Reference](../reference/configuration.md).
+- **Runtime variables**: `FSUSBLOG_HTTP2`, `FSUSBLOG_ADAPTIVE_TRANSPORT`, `FSUSBLOG_H2_MAX_STREAMS`, `FSUSBLOG_IO_THREADS`, `FSUSBLOG_WORK_THREADS`, `FSUSBLOG_REACTOR_AFFINITY`, `FSUSBLOG_BUSY_POLL_US`, `FSUSBLOG_H2_SHARED_LOOPBACK` (compatibility check only). See [Configuration Reference](../reference/configuration.md).
 - **Automated tests**: `python3 tools/test.py native --filter 'http*'` (`fsusblog-test-native`) runs the protocol suites, including `http1.tls_file_pipeline` and `http2.file_prefetch`. The `test_02_public_content` E2E suite exercises HTTP/1.1 and `h2c` on the same port. Run paired protocol comparisons with `python3 tools/test.py bench --suite http-protocols`.

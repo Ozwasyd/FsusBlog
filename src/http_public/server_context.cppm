@@ -55,6 +55,10 @@ struct SiteCapabilities {
     std::size_t snapshot_search_workers = 0;
 
     bool trust_loopback_proxy = false;
+    // -1 auto, 0 off, 1 on. Auto probes Linux affinity and socket locality at bind.
+    int reactor_affinity = -1;
+    // -1 auto, 0 off, >0 explicit microseconds.
+    int busy_poll_us = -1;
     bool reader_registration = false;
     bool site_persistent_refresh = false;
     PublicSearchMode public_search_mode = PublicSearchMode::Server;

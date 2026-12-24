@@ -9,6 +9,7 @@ Every runtime `FSUSBLOG_*` variable parsed in `src/` is cataloged below. Configu
 ## 1. Shared Parsing & Fail-Closed Rules
 
 - **Booleans** (`parse_bool_env` / `parse_env_bool`): Unset or empty `""` uses the default. Truthy literals: `1`, `true`, `TRUE`, `yes`. Falsy literals: `0`, `false`, `FALSE`, `no`. Any other string throws `std::runtime_error` at startup.
+- **Startup locality**: `FSUSBLOG_REACTOR_AFFINITY` and `FSUSBLOG_BUSY_POLL_US` default to `auto`. Unset or empty uses auto-detect. `FSUSBLOG_REACTOR_AFFINITY` also accepts the boolean literals above. `FSUSBLOG_BUSY_POLL_US=auto` probes `SO_BUSY_POLL`; integer `0` disables it.
 - **Bounded Integers** (`parse_size_env`): Unset or empty `""` uses the default. Non-empty values require exact base-10 `std::from_chars` within `[min, max]`, else fail closed. *(Exception: `FSUSBLOG_SNAPSHOT_PREWARM_WORKERS` and `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` check `getenv_opt` without ignoring empty `""`, so an empty value fails closed.)*
 - **Strict Origins** (`parse_origin_strict`): Requires `http://` or `https://`, strips trailing `/`, requires non-empty authority with no `/`, `?`, `#`, or `@`, and balanced `[...]` for IPv6 literals.
 - **Hex Keys** (`read_env_key32_hex` / `read_env_key48_hex`): Unset or empty `""` disables the gated feature; non-empty values must decode to the exact required byte width (32 B = 64 hex chars for AES-256 KEK / TOTP key; 48 B = 96 hex chars for SHA-384 HMAC / Argon2id pepper keys), else fail closed.
@@ -32,6 +33,8 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
 | `PORT` | *(fallback)* | integer `0..65535` | Used only when `--port` and `FSUSBLOG_PORT` are unset |
 | `FSUSBLOG_DB_POOL_SIZE` | `32` | integer `1..128` | Pooled connections (excludes dedicated lease & `LISTEN` connections); also sizes `PgQueryScheduler` |
 | `FSUSBLOG_IO_THREADS` | `0` (auto) | integer `0..32` | `0` selects `clamp(cores, 2, 8)` `kqueue`/`epoll` reactors |
+| `FSUSBLOG_REACTOR_AFFINITY` | `auto` | `auto` \| bool | Startup probes Linux thread affinity. Auto enables pinning and `SO_INCOMING_CPU` only when the process has at least two affinity CPUs and those calls succeed. `1` pins whenever affinity works, including a single-CPU mask; `0` disables it. macOS and rejected syscalls keep the unbound scheduler. |
+| `FSUSBLOG_BUSY_POLL_US` | `auto` | `auto` \| integer `0..1000000` | Startup probes `SO_BUSY_POLL`. Auto uses `50` microseconds only when the process has at least two affinity CPUs and the sockopt succeeds. `0` disables busy-poll. Explicit values apply when the sockopt succeeds. Best-effort `SO_PREFER_BUSY_POLL` and `SO_BUSY_POLL_BUDGET` apply when the kernel and `CAP_NET_ADMIN` allow them; `EPERM` / `ENOPROTOOPT` fall back without failing startup. |
 | `FSUSBLOG_WORK_THREADS` | `0` (auto) | integer `0..128` | `0` selects `clamp(cores * 2, 8, 32)` `general_work` threads |
 | `FSUSBLOG_HTTP2` | `1` | bool | Enables native shared-port `h2c` prior-knowledge detection (`0` = HTTP/1.1 + WS only) |
 | `FSUSBLOG_H2_SHARED_LOOPBACK` | unset | `"1"` compatibility flag | If `"1"` while `FSUSBLOG_HTTP2=0`, fails closed with conflict error |
