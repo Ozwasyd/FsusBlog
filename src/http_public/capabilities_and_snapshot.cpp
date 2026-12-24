@@ -1324,6 +1324,12 @@ SiteCapabilities SiteCapabilities::from_environment() {
             caps.busy_poll_us = parsed;
         }
     }
+    if (auto value = sys::getenv_opt("FSUSBLOG_KTLS_TX"); value && !value->empty()) {
+        if (*value == "auto" || *value == "AUTO") caps.ktls_tx = -1;
+        else if (*value == "1" || *value == "true" || *value == "TRUE" || *value == "yes") caps.ktls_tx = 1;
+        else if (*value == "0" || *value == "false" || *value == "FALSE" || *value == "no") caps.ktls_tx = 0;
+        else throw std::runtime_error("FSUSBLOG_KTLS_TX must be auto, 0, or 1.");
+    }
     caps.reader_registration = parse_env_bool("FSUSBLOG_READER_REGISTRATION", true);
     caps.site_persistent_refresh = sys::getenv_opt("FSUSBLOG_SITE_PERSISTENT_REFRESH").has_value()
         ? parse_env_bool("FSUSBLOG_SITE_PERSISTENT_REFRESH", true)

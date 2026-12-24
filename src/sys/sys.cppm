@@ -42,6 +42,27 @@ void set_socket_incoming_cpu(int fd, int cpu) noexcept;
 // Best-effort SO_BUSY_POLL plus CAP_NET_ADMIN prefer/budget knobs. busy_poll_us <= 0 is a no-op.
 void set_socket_busy_poll(int fd, int busy_poll_us) noexcept;
 
+// Linux kTLS TLS_TX material for TLS 1.3 AES-GCM. RX stays in userspace.
+struct KtlsTxMaterial {
+    std::uint16_t cipher = 0; // 0x1301 AES-128-GCM or 0x1302 AES-256-GCM
+    std::span<const std::uint8_t> key;
+    std::array<std::uint8_t, 12> iv{};
+    std::uint64_t seq = 0;
+};
+enum class KtlsTxResult : std::uint8_t { Enabled = 0, Unavailable = 1, Failed = 2 };
+// True when a connected loopback TCP socket accepts TCP_ULP "tls".
+[[nodiscard]] bool ktls_tx_available() noexcept;
+// Attach TCP_ULP tls and TLS_TX. Unavailable leaves the socket in raw TCP.
+// Failed means ULP attached and the socket must be closed.
+[[nodiscard]] KtlsTxResult enable_ktls_tx(int fd, const KtlsTxMaterial& keys) noexcept;
+// Rekey an already offloaded TLS_TX socket after KeyUpdate.
+[[nodiscard]] bool update_ktls_tx(int fd, const KtlsTxMaterial& keys) noexcept;
+// sendmsg with SOL_TLS TLS_SET_RECORD_TYPE for alerts and handshake control.
+[[nodiscard]] std::ptrdiff_t send_ktls_control_nonblocking(
+    int fd, std::uint8_t record_type, std::span<const std::uint8_t> payload, bool& would_block) noexcept;
+// Next TLS_TX record sequence, or false when the socket is not offloaded.
+[[nodiscard]] bool ktls_tx_next_seq(int fd, std::uint64_t& seq) noexcept;
+
 inline constexpr std::size_t kMaxBatchWorkers = 16;
 
 namespace detail {

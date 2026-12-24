@@ -41,6 +41,9 @@ module;
 #include <linux/openat2.h>
 #include <sys/syscall.h>
 #endif
+#if __has_include(<linux/tls.h>)
+#include <linux/tls.h>
+#endif
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
@@ -305,6 +308,111 @@ bool socket_busy_poll_available() noexcept {
 #endif
 }
 
+#if defined(__linux__)
+#ifndef SOL_TLS
+#define SOL_TLS 282
+#endif
+#ifndef TCP_ULP
+#define TCP_ULP 31
+#endif
+#ifndef TLS_TX
+#define TLS_TX 1
+#endif
+#ifndef TLS_SET_RECORD_TYPE
+#define TLS_SET_RECORD_TYPE 1
+#endif
+#ifndef TLS_1_3_VERSION
+#define TLS_1_3_VERSION 0x0304
+#endif
+#ifndef TLS_CIPHER_AES_GCM_128
+#define TLS_CIPHER_AES_GCM_128 51
+#define TLS_CIPHER_AES_GCM_128_IV_SIZE 8
+#define TLS_CIPHER_AES_GCM_128_KEY_SIZE 16
+#define TLS_CIPHER_AES_GCM_128_SALT_SIZE 4
+#define TLS_CIPHER_AES_GCM_128_REC_SEQ_SIZE 8
+#endif
+#ifndef TLS_CIPHER_AES_GCM_256
+#define TLS_CIPHER_AES_GCM_256 52
+#define TLS_CIPHER_AES_GCM_256_IV_SIZE 8
+#define TLS_CIPHER_AES_GCM_256_KEY_SIZE 32
+#define TLS_CIPHER_AES_GCM_256_SALT_SIZE 4
+#define TLS_CIPHER_AES_GCM_256_REC_SEQ_SIZE 8
+#endif
+#ifndef TLS_CIPHER_AES_GCM_128_KEY_SIZE
+struct tls_crypto_info {
+    std::uint16_t version;
+    std::uint16_t cipher_type;
+};
+struct tls12_crypto_info_aes_gcm_128 {
+    struct tls_crypto_info info;
+    unsigned char iv[8];
+    unsigned char key[16];
+    unsigned char salt[4];
+    unsigned char rec_seq[8];
+};
+struct tls12_crypto_info_aes_gcm_256 {
+    struct tls_crypto_info info;
+    unsigned char iv[8];
+    unsigned char key[32];
+    unsigned char salt[4];
+    unsigned char rec_seq[8];
+};
+#endif
+
+void wipe_ktls_bytes(void* ptr, std::size_t n) noexcept {
+    auto* bytes = static_cast<volatile unsigned char*>(ptr);
+    while (n--) *bytes++ = 0;
+}
+
+void write_ktls_rec_seq(unsigned char* dst, std::uint64_t seq) noexcept {
+    for (int i = 7; i >= 0; --i) {
+        dst[7 - i] = static_cast<unsigned char>((seq >> (i * 8)) & 0xffu);
+    }
+}
+
+bool fill_ktls_crypto_info_128(tls12_crypto_info_aes_gcm_128& info, const KtlsTxMaterial& keys) noexcept {
+    if (keys.key.size() != TLS_CIPHER_AES_GCM_128_KEY_SIZE) return false;
+    info = {};
+    info.info.version = TLS_1_3_VERSION;
+    info.info.cipher_type = TLS_CIPHER_AES_GCM_128;
+    std::memcpy(info.salt, keys.iv.data(), TLS_CIPHER_AES_GCM_128_SALT_SIZE);
+    std::memcpy(info.iv, keys.iv.data() + TLS_CIPHER_AES_GCM_128_SALT_SIZE, TLS_CIPHER_AES_GCM_128_IV_SIZE);
+    std::memcpy(info.key, keys.key.data(), TLS_CIPHER_AES_GCM_128_KEY_SIZE);
+    write_ktls_rec_seq(info.rec_seq, keys.seq);
+    return true;
+}
+
+bool fill_ktls_crypto_info_256(tls12_crypto_info_aes_gcm_256& info, const KtlsTxMaterial& keys) noexcept {
+    if (keys.key.size() != TLS_CIPHER_AES_GCM_256_KEY_SIZE) return false;
+    info = {};
+    info.info.version = TLS_1_3_VERSION;
+    info.info.cipher_type = TLS_CIPHER_AES_GCM_256;
+    std::memcpy(info.salt, keys.iv.data(), TLS_CIPHER_AES_GCM_256_SALT_SIZE);
+    std::memcpy(info.iv, keys.iv.data() + TLS_CIPHER_AES_GCM_256_SALT_SIZE, TLS_CIPHER_AES_GCM_256_IV_SIZE);
+    std::memcpy(info.key, keys.key.data(), TLS_CIPHER_AES_GCM_256_KEY_SIZE);
+    write_ktls_rec_seq(info.rec_seq, keys.seq);
+    return true;
+}
+
+bool set_ktls_tx_keys(int fd, const KtlsTxMaterial& keys) noexcept {
+    if (keys.cipher == 0x1301u) {
+        tls12_crypto_info_aes_gcm_128 info{};
+        if (!fill_ktls_crypto_info_128(info, keys)) return false;
+        const bool ok = ::setsockopt(fd, SOL_TLS, TLS_TX, &info, sizeof(info)) == 0;
+        wipe_ktls_bytes(&info, sizeof(info));
+        return ok;
+    }
+    if (keys.cipher == 0x1302u) {
+        tls12_crypto_info_aes_gcm_256 info{};
+        if (!fill_ktls_crypto_info_256(info, keys)) return false;
+        const bool ok = ::setsockopt(fd, SOL_TLS, TLS_TX, &info, sizeof(info)) == 0;
+        wipe_ktls_bytes(&info, sizeof(info));
+        return ok;
+    }
+    return false;
+}
+#endif
+
 void set_socket_busy_poll(int fd, int busy_poll_us) noexcept {
 #if defined(__linux__)
     if (fd < 0 || busy_poll_us <= 0) return;
@@ -320,6 +428,148 @@ void set_socket_busy_poll(int fd, int busy_poll_us) noexcept {
 #else
     (void)fd;
     (void)busy_poll_us;
+#endif
+}
+
+bool ktls_tx_available() noexcept {
+#if defined(__linux__)
+    const int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listener < 0) return false;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listener, 1) != 0) {
+        ::close(listener);
+        return false;
+    }
+    socklen_t addr_len = sizeof(addr);
+    if (::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &addr_len) != 0) {
+        ::close(listener);
+        return false;
+    }
+    const int client = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (client < 0) {
+        ::close(listener);
+        return false;
+    }
+    if (::connect(client, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(client);
+        ::close(listener);
+        return false;
+    }
+    const int server = ::accept(listener, nullptr, nullptr);
+    ::close(listener);
+    if (server < 0) {
+        ::close(client);
+        return false;
+    }
+    const char ulp[] = "tls";
+    const bool ok = ::setsockopt(server, SOL_TCP, TCP_ULP, ulp, sizeof(ulp)) == 0;
+    ::close(server);
+    ::close(client);
+    return ok;
+#else
+    return false;
+#endif
+}
+
+KtlsTxResult enable_ktls_tx(int fd, const KtlsTxMaterial& keys) noexcept {
+#if defined(__linux__)
+    if (fd < 0) return KtlsTxResult::Unavailable;
+    const char ulp[] = "tls";
+    if (::setsockopt(fd, SOL_TCP, TCP_ULP, ulp, sizeof(ulp)) != 0) {
+        return KtlsTxResult::Unavailable;
+    }
+    return set_ktls_tx_keys(fd, keys) ? KtlsTxResult::Enabled : KtlsTxResult::Failed;
+#else
+    (void)fd;
+    (void)keys;
+    return KtlsTxResult::Unavailable;
+#endif
+}
+
+bool update_ktls_tx(int fd, const KtlsTxMaterial& keys) noexcept {
+#if defined(__linux__)
+    if (fd < 0) return false;
+    return set_ktls_tx_keys(fd, keys);
+#else
+    (void)fd;
+    (void)keys;
+    return false;
+#endif
+}
+
+std::ptrdiff_t send_ktls_control_nonblocking(
+    int fd, std::uint8_t record_type, std::span<const std::uint8_t> payload, bool& would_block) noexcept {
+    would_block = false;
+    if (payload.empty()) return 0;
+#if defined(__linux__)
+    iovec iov{};
+    iov.iov_base = const_cast<std::uint8_t*>(payload.data());
+    iov.iov_len = payload.size();
+    char control[CMSG_SPACE(sizeof(record_type))]{};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_TLS;
+    cmsg->cmsg_type = TLS_SET_RECORD_TYPE;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(record_type));
+    *reinterpret_cast<unsigned char*>(CMSG_DATA(cmsg)) = record_type;
+    int flags = 0;
+#if defined(MSG_NOSIGNAL)
+    flags |= MSG_NOSIGNAL;
+#endif
+#if defined(MSG_DONTWAIT)
+    flags |= MSG_DONTWAIT;
+#endif
+    while (true) {
+        const ssize_t n = ::sendmsg(fd, &msg, flags);
+        if (n >= 0) return static_cast<std::ptrdiff_t>(n);
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            would_block = true;
+            return 0;
+        }
+        return -1;
+    }
+#else
+    (void)fd;
+    (void)record_type;
+    return -1;
+#endif
+}
+
+bool ktls_tx_next_seq(int fd, std::uint64_t& seq) noexcept {
+    seq = 0;
+#if defined(__linux__)
+    if (fd < 0) return false;
+    tls12_crypto_info_aes_gcm_256 info256{};
+    socklen_t len = sizeof(info256);
+    if (::getsockopt(fd, SOL_TLS, TLS_TX, &info256, &len) == 0 &&
+        info256.info.cipher_type == TLS_CIPHER_AES_GCM_256) {
+        std::uint64_t value = 0;
+        for (unsigned char byte : info256.rec_seq) value = (value << 8) | byte;
+        seq = value;
+        wipe_ktls_bytes(&info256, sizeof(info256));
+        return true;
+    }
+    tls12_crypto_info_aes_gcm_128 info128{};
+    len = sizeof(info128);
+    if (::getsockopt(fd, SOL_TLS, TLS_TX, &info128, &len) != 0) return false;
+    std::uint64_t value = 0;
+    for (unsigned char byte : info128.rec_seq) value = (value << 8) | byte;
+    seq = value;
+    wipe_ktls_bytes(&info128, sizeof(info128));
+    wipe_ktls_bytes(&info256, sizeof(info256));
+    return true;
+#else
+    (void)fd;
+    return false;
 #endif
 }
 

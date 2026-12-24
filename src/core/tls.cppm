@@ -276,6 +276,23 @@ struct TlsTcpServerConfig {
     bool pq_only = false; // If true (FSUSBLOG_TLS_PQ_ONLY=1), reject classical-only KEX and AES-128-GCM!
 };
 
+// 1-RTT TX keys for Linux kTLS TLS_TX. Call wipe() after installing kernel keys.
+struct KtlsTxKeys {
+    std::uint16_t cipher = 0;
+    std::array<std::uint8_t, 32> key{};
+    std::array<std::uint8_t, 12> iv{};
+    std::uint64_t seq = 0;
+    std::size_t key_len = 0;
+
+    void wipe() noexcept {
+        cipher = 0;
+        seq = 0;
+        key_len = 0;
+        sec::secure_zero(key.data(), key.size());
+        sec::secure_zero(iv.data(), iv.size());
+    }
+};
+
 class Tls13TcpServer {
 public:
     static constexpr std::size_t kMaxRecordPlaintext = 16384;
@@ -348,6 +365,16 @@ public:
     // Appends an encrypted close_notify alert record.
     void append_close_notify(std::vector<std::uint8_t>& out_wire_tx);
 
+    // After handshake flush, export current 1-RTT TX keys for kernel TLS_TX.
+    [[nodiscard]] bool export_ktls_tx_keys(KtlsTxKeys& out) const noexcept;
+    void set_ktls_tx_offload(bool enabled) noexcept;
+    [[nodiscard]] bool ktls_tx_offloaded() const noexcept { return ktls_tx_offloaded_; }
+    [[nodiscard]] std::uint8_t take_ktls_tx_control_type() noexcept;
+    [[nodiscard]] bool take_ktls_tx_rekey() noexcept;
+    [[nodiscard]] bool ktls_tx_needs_key_update(std::uint64_t records_sent) const noexcept;
+    // Emit a KeyUpdate under the current TX keys, then rotate. Kernel rekey follows the send.
+    void emit_ktls_tx_key_update(std::vector<std::uint8_t>& out_wire_tx);
+
     [[nodiscard]] bool is_complete() const noexcept { return state_ == State::Complete; }
     // Pending wire bytes or an authenticated fragment of a handshake message.
     [[nodiscard]] bool has_partial_input() const noexcept {
@@ -411,6 +438,9 @@ private:
     RecordKeys tx_hs_keys_{};
     RecordKeys rx_app_keys_{};
     RecordKeys tx_app_keys_{};
+    bool ktls_tx_offloaded_ = false;
+    bool ktls_tx_rekey_ = false;
+    std::uint8_t ktls_tx_control_type_ = 0;
 
     bool fail_with_alert(std::uint8_t alert_desc, std::string_view reason, std::vector<std::uint8_t>& out_tx);
     void write_plaintext_record(std::uint8_t content_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx);

@@ -1621,6 +1621,34 @@ public:
         return true;
     }
 
+    bool drain_plain_into(std::vector<std::uint8_t>& out_tx, std::size_t max_bytes = 65536) {
+        std::size_t moved = 0;
+        while (moved < max_bytes) {
+            std::shared_ptr<const std::vector<std::uint8_t>> chunk;
+            std::size_t off = 0;
+            std::size_t take = 0;
+            {
+                std::lock_guard lk(mu_);
+                if (queue_.empty()) return false;
+                auto& front = queue_.front();
+                const std::size_t avail = front.buf->size() - front.off;
+                take = std::min(avail, max_bytes - moved);
+                chunk = front.buf;
+                off = front.off;
+                if (take < avail) {
+                    front.off += take;
+                } else {
+                    queue_.pop_front();
+                }
+                pending_bytes_ = (take <= pending_bytes_) ? (pending_bytes_ - take) : 0;
+            }
+            out_tx.insert(out_tx.end(), chunk->data() + off, chunk->data() + off + take);
+            moved += take;
+        }
+        std::lock_guard lk(mu_);
+        return !queue_.empty();
+    }
+
     bool drain_into_tls(tls::Tls13TcpServer& tls_srv, std::vector<std::uint8_t>& out_tx, std::size_t max_bytes = 65536) {
         std::size_t moved = 0;
         while (moved < max_bytes) {
@@ -1898,7 +1926,14 @@ struct alignas(kCacheLine) ConnState {
         wire_sent = 0;
         tls_peer_eof = false;
         tls_handshake_in_flight = false;
+        ktls_tx = false;
+        ktls_record_type = 23;
+        ktls_tx_records = 0;
     }
+
+    bool ktls_tx = false;
+    std::uint8_t ktls_record_type = 23;
+    std::uint64_t ktls_tx_records = 0;
 };
 
 std::ptrdiff_t recv_http_input(int fd, std::string& input, std::size_t max_bytes, bool& would_block) {
@@ -3598,6 +3633,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         : (impl_->cfg.reactor_affinity > 0 ? pin_capable : affinity_capable);
     const bool incoming_cpu_capable = enable_affinity && sys::socket_incoming_cpu_available();
     const bool busy_poll_capable = sys::socket_busy_poll_available();
+    const bool enable_ktls_tx = impl_->cfg.enable_tcp_tls && impl_->cfg.ktls_tx != 0 && sys::ktls_tx_available();
     const auto reactor_cpus = enable_affinity ? available_cpus : std::vector<int>{};
     int busy_poll_us = 0;
     if (impl_->cfg.busy_poll_us > 0) {
@@ -3632,7 +3668,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     }
 
     for (std::size_t wi = 0; wi < io_threads; ++wi) {
-        impl_->workers.emplace_back([this, worker_ctxs, wi, reactor_cpus, busy_poll_us]() {
+        impl_->workers.emplace_back([this, worker_ctxs, wi, reactor_cpus, busy_poll_us, enable_ktls_tx]() {
             sys::set_thread_io_priority();
             if (!reactor_cpus.empty()) {
                 sys::pin_current_thread_cpu(reactor_cpus[wi % reactor_cpus.size()]);
@@ -4036,17 +4072,67 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 sys::close_fd(cfd);
             };
 
+            auto note_ktls_tx_bytes = [&](ConnState& cs, std::size_t bytes) noexcept {
+                if (!cs.ktls_tx || bytes == 0) return;
+                std::uint64_t seq = 0;
+                if (sys::ktls_tx_next_seq(cs.fd, seq)) cs.ktls_tx_records = seq;
+                else cs.ktls_tx_records += (bytes + TcpTls::kMaxRecordPlaintext - 1) / TcpTls::kMaxRecordPlaintext;
+            };
+            auto note_ktls_control = [&](ConnState& cs) noexcept {
+                if (!cs.ktls_tx || !cs.tls) return;
+                if (const auto type = cs.tls->take_ktls_tx_control_type()) cs.ktls_record_type = type;
+            };
+            auto maybe_ktls_rekey = [&](ConnState& cs) -> bool {
+                if (!cs.ktls_tx || !cs.tls || !cs.tls->take_ktls_tx_rekey()) return true;
+                tls::KtlsTxKeys keys;
+                if (!cs.tls->export_ktls_tx_keys(keys)) return false;
+                sys::KtlsTxMaterial material;
+                material.cipher = keys.cipher;
+                material.key = std::span<const std::uint8_t>(keys.key.data(), keys.key_len);
+                material.iv = keys.iv;
+                material.seq = keys.seq;
+                const bool ok = sys::update_ktls_tx(cs.fd, material);
+                keys.wipe();
+                if (!ok) return false;
+                cs.ktls_tx_records = 0;
+                return true;
+            };
+            auto maybe_enable_ktls = [&](ConnState& cs) -> bool {
+                if (!enable_ktls_tx || !cs.tls || cs.ktls_tx || !cs.tls->is_complete() || cs.wire_pending()) {
+                    return true;
+                }
+                tls::KtlsTxKeys keys;
+                if (!cs.tls->export_ktls_tx_keys(keys)) return true;
+                sys::KtlsTxMaterial material;
+                material.cipher = keys.cipher;
+                material.key = std::span<const std::uint8_t>(keys.key.data(), keys.key_len);
+                material.iv = keys.iv;
+                material.seq = keys.seq;
+                const auto result = sys::enable_ktls_tx(cs.fd, material);
+                const auto seq = keys.seq;
+                keys.wipe();
+                if (result == sys::KtlsTxResult::Unavailable) return true;
+                if (result != sys::KtlsTxResult::Enabled) return false;
+                cs.ktls_tx = true;
+                cs.ktls_record_type = 23;
+                cs.ktls_tx_records = seq;
+                cs.tls->set_ktls_tx_offload(true);
+                return true;
+            };
+
             auto flush_wire_tx = [&](ConnState& cs, std::int64_t now_ns) -> int {
                 while (cs.wire_pending()) {
                     bool wb = false;
-                    const auto n = sys::send_nonblocking(
-                        cs.fd,
-                        std::span<const std::uint8_t>(cs.wire_tx.data() + cs.wire_sent,
-                                                      cs.wire_tx.size() - cs.wire_sent),
-                        wb);
+                    const auto pending = std::span<const std::uint8_t>(
+                        cs.wire_tx.data() + cs.wire_sent, cs.wire_tx.size() - cs.wire_sent);
+                    const bool control = cs.ktls_tx && cs.ktls_record_type != 23;
+                    const auto n = control
+                        ? sys::send_ktls_control_nonblocking(cs.fd, cs.ktls_record_type, pending, wb)
+                        : sys::send_nonblocking(cs.fd, pending, wb);
                     if (n > 0) {
                         conns.touch_activity(cs, now_ns);
                         cs.wire_sent += static_cast<std::size_t>(n);
+                        if (cs.ktls_tx && !control) note_ktls_tx_bytes(cs, static_cast<std::size_t>(n));
                     } else if (wb) {
                         // Amortized O(1) dead-prefix compaction prevents unbounded multi-GB growth under sustained backpressure!
                         if (cs.wire_sent >= 32768 && cs.wire_sent * 2 >= cs.wire_tx.size()) {
@@ -4066,6 +4152,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     cs.wire_tx.clear();
                 }
                 cs.wire_sent = 0;
+                if (cs.ktls_tx) {
+                    cs.ktls_record_type = 23;
+                    if (!maybe_ktls_rekey(cs)) return -1;
+                    if (!maybe_enable_ktls(cs)) return -1;
+                } else if (!maybe_enable_ktls(cs)) {
+                    return -1;
+                }
                 return 1;
             };
 
@@ -4083,6 +4176,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         return 0;
                     }
                     conns.touch_activity(cs, now_ns);
+                    if (cs.ktls_tx && cs.ktls_record_type == 23) {
+                        note_ktls_tx_bytes(cs, static_cast<std::size_t>(n));
+                    }
                     wire = wire.subspan(static_cast<std::size_t>(n));
                 }
                 return 1;
@@ -4098,8 +4194,78 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 else if (cs.header_start_ns) conns.set_header_timer(cs, 0);
             };
 
+            auto maybe_ktls_key_update = [&](ConnState& cs, std::int64_t now_ns) -> int {
+                if (!cs.ktls_tx || !cs.tls || !cs.tls->ktls_tx_needs_key_update(cs.ktls_tx_records)) return 1;
+                if (cs.wire_pending()) {
+                    const int pre = flush_wire_tx(cs, now_ns);
+                    if (pre <= 0) return pre;
+                }
+                cs.tls->emit_ktls_tx_key_update(cs.wire_tx);
+                note_ktls_control(cs);
+                return flush_wire_tx(cs, now_ns);
+            };
+
             auto send_tls_burst = [&](ConnState& cs, std::span<const std::span<const std::uint8_t>> parts,
                                       std::int64_t now_ns, bool more = false) -> int {
+                if (!maybe_enable_ktls(cs)) return -1;
+                if (cs.ktls_tx) {
+                    if (cs.wire_pending()) {
+                        const int pre = flush_wire_tx(cs, now_ns);
+                        if (pre <= 0) return pre;
+                    }
+                    const int keyed = maybe_ktls_key_update(cs, now_ns);
+                    if (keyed <= 0) return keyed;
+                    std::size_t total = 0;
+                    for (const auto& part : parts) total += part.size();
+                    if (total == 0) return 1;
+                    if (parts.size() == 1) return send_wire(cs, parts[0], now_ns, more);
+                    std::array<sys::IoSpan, TcpTls::kBurstMaxParts> iov{};
+                    std::size_t count = 0;
+                    for (const auto& part : parts) {
+                        if (part.empty()) continue;
+                        if (count == iov.size()) return -1;
+                        iov[count++] = sys::IoSpan{part.data(), part.size()};
+                    }
+                    std::size_t sent_total = 0;
+                    while (sent_total < total) {
+                        bool blocked = false;
+                        const auto n = sys::writev_nonblocking(
+                            cs.fd, std::span<const sys::IoSpan>(iov.data(), count), blocked);
+                        if (n <= 0) {
+                            if (!blocked) return -1;
+                            cs.wire_tx.clear();
+                            std::size_t skip = sent_total;
+                            for (const auto& part : parts) {
+                                if (skip >= part.size()) {
+                                    skip -= part.size();
+                                    continue;
+                                }
+                                cs.wire_tx.insert(cs.wire_tx.end(), part.begin() + static_cast<std::ptrdiff_t>(skip),
+                                                  part.end());
+                                skip = 0;
+                            }
+                            cs.wire_sent = 0;
+                            cs.ktls_record_type = 23;
+                            note_ktls_tx_bytes(cs, sent_total);
+                            return 0;
+                        }
+                        conns.touch_activity(cs, now_ns);
+                        sent_total += static_cast<std::size_t>(n);
+                        std::size_t remain = static_cast<std::size_t>(n);
+                        for (std::size_t i = 0; i < count && remain; ++i) {
+                            const auto take = std::min(remain, iov[i].size);
+                            iov[i].data += take;
+                            iov[i].size -= take;
+                            remain -= take;
+                        }
+                        while (count && iov[0].size == 0) {
+                            for (std::size_t i = 1; i < count; ++i) iov[i - 1] = iov[i];
+                            --count;
+                        }
+                    }
+                    note_ktls_tx_bytes(cs, total);
+                    return 1;
+                }
                 const auto size = cs.tls->encrypt_app_data_burst(parts, {tls_scratch.get(), TcpTls::kBurstWireBytes});
                 if (!size) [[unlikely]] return -1;
                 return send_wire(cs, {tls_scratch.get(), size}, now_ns, more);
@@ -4130,6 +4296,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 const bool accepted = head
                     ? cs.tls->feed_encrypted_into(wire, head->data, head->used, head_capacity, cs.in_buf, cs.wire_tx)
                     : cs.tls->feed_encrypted(wire, cs.in_buf, cs.wire_tx);
+                note_ktls_control(cs);
                 if (!accepted) {
                     (void)flush_wire_tx(cs, now_ns);
                     return -1;
@@ -4140,6 +4307,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (fl < 0) return -1;
                     if (fl == 0) set_interest(cs, cs.want_read, true);
                 }
+                if (!cs.wire_pending() && !maybe_enable_ktls(cs)) return -1;
                 if (!was_complete && cs.tls->is_complete()) {
                     if (cs.tls->negotiated_alpn() == "http/1.1" && cs.protocol == ConnProtocol::Probing) {
                         cs.protocol = ConnProtocol::Http1;
@@ -4178,10 +4346,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
                         h2_rx_scratch.data(), h2.input_end, H2ConnState::InputCap,
                         cs.in_buf, cs.wire_tx)) {
+                    note_ktls_control(cs);
                     (void)flush_wire_tx(cs, now_ns);
                     return -1;
                 }
+                note_ktls_control(cs);
                 if (cs.tls->peer_closed()) cs.tls_peer_eof = true;
+                if (!cs.wire_pending() && !maybe_enable_ktls(cs)) return -1;
                 // The H2 drive below flushes new TLS control records in wire order.
                 return 1;
             };
@@ -4195,7 +4366,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
                 if (pre == 0) return true;
                 if (!cs.tls) return cs.ws_conn->flush_pending();
-                const bool more_ws = cs.ws_conn->drain_into_tls(*cs.tls, cs.wire_tx, 65536);
+                if (!maybe_enable_ktls(cs)) {
+                    cs.ws_conn->mark_closed();
+                    return false;
+                }
+                const bool more_ws = cs.ktls_tx
+                    ? cs.ws_conn->drain_plain_into(cs.wire_tx, 65536)
+                    : cs.ws_conn->drain_into_tls(*cs.tls, cs.wire_tx, 65536);
                 const int fl = flush_wire_tx(cs, now_ns);
                 if (fl < 0) {
                     cs.ws_conn->mark_closed();
@@ -4215,13 +4392,26 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             auto flush_h2_output = [&](ConnState& cs, std::int64_t now_ns,
                                        unsigned* bursts_left = nullptr) -> http2::WriteResult {
                 auto& h2 = *cs.h2;
-                if (!cs.tls) {
+                if (cs.tls && !maybe_enable_ktls(cs)) return http2::WriteResult::Failed;
+                if (!cs.tls || cs.ktls_tx) {
+                    if (cs.wire_pending()) {
+                        const int pre = flush_wire_tx(cs, now_ns);
+                        if (pre < 0) return http2::WriteResult::Failed;
+                        if (pre == 0) return http2::WriteResult::Blocked;
+                    }
+                    if (cs.ktls_tx) {
+                        const int keyed = maybe_ktls_key_update(cs, now_ns);
+                        if (keyed < 0) return http2::WriteResult::Failed;
+                        if (keyed == 0) return http2::WriteResult::Blocked;
+                    }
                     http2::WriteResult last = http2::WriteResult::Empty;
                     for (unsigned i = 0; i < 32 && !h2.output.empty(); ++i) {
                         last = h2.output.flush_fd(cs.fd);
                         if (last == http2::WriteResult::Failed) return last;
-                        if (last == http2::WriteResult::Progress) conns.touch_activity(cs, now_ns);
-                        else break;
+                        if (last == http2::WriteResult::Progress) {
+                            conns.touch_activity(cs, now_ns);
+                            note_ktls_tx_bytes(cs, TcpTls::kMaxRecordPlaintext);
+                        } else break;
                     }
                     return last;
                 }
@@ -4269,7 +4459,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (pre < 0) return false;
                     if (pre == 0) { set_interest(cs, false, true); return true; }
                 }
-                if (cs.tls) {
+                if (cs.tls && !maybe_enable_ktls(cs)) return false;
+                if (cs.tls && !cs.ktls_tx) {
                     auto* cold = cs.active_resp.cold();
                     if (cold && cold->sendfile_fd.valid()) {
                         // Transfer descriptor ownership once. A worker may still be in pread
@@ -4351,6 +4542,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     conns.touch_activity(cs, now_ns);
                     if (!cs.keep_alive) {
                         cs.tls->append_close_notify(cs.wire_tx);
+                        note_ktls_control(cs);
                         (void)flush_wire_tx(cs, now_ns);
                         return false;
                     }
@@ -4361,6 +4553,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // Step 1a: Coalesce HTTP/1.1 headers + initial sendfile burst in 1 syscall (macOS sf_hdtr / Linux MSG_MORE).
                 const auto* sf_cold = r.cold();
                 const bool has_sf = sf_cold && sf_cold->sendfile_fd.valid();
+                if (cs.ktls_tx && has_sf && cs.hdr_sent == 0 && cs.body_sent == 0) {
+                    const auto st = sf_cold->sendfile_fd.fstat_info();
+                    if (!st.is_regular || sf_cold->sendfile_offset > st.size ||
+                        sf_cold->sendfile_length > st.size - sf_cold->sendfile_offset) {
+                        return false;
+                    }
+                }
                 while (has_sf && cs.hdr_sent < cs.resp_header_bytes.size() &&
                        cs.body_sent == 0 && sf_cold->sendfile_length > 0) {
                     if (sf_cold->sendfile_still_valid && !sf_cold->sendfile_still_valid()) return false;
@@ -4382,6 +4581,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (sent > 0) {
                         conns.touch_activity(cs, now_ns);
                         const auto nsent = static_cast<std::size_t>(sent);
+                        note_ktls_tx_bytes(cs, nsent);
                         if (nsent <= hdr_rem) {
                             cs.hdr_sent += nsent;
                         } else {
@@ -4421,6 +4621,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     auto written = sys::writev_nonblocking(cs.fd, std::span<const sys::IoSpan>(iov.data(), iov_cnt), wb);
                     if (written > 0) {
                         conns.touch_activity(cs, now_ns);
+                        note_ktls_tx_bytes(cs, static_cast<std::size_t>(written));
                         auto rem = static_cast<std::size_t>(written);
                         std::size_t hdr_rem = cs.resp_header_bytes.size() - cs.hdr_sent;
                         if (rem <= hdr_rem) {
@@ -4457,6 +4658,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         cs.fd, sf_cold->sendfile_fd.native(), sf_cold->sendfile_offset + cs.body_sent, to_send, wb);
                     if (sent > 0) {
                         conns.touch_activity(cs, now_ns);
+                        note_ktls_tx_bytes(cs, static_cast<std::size_t>(sent));
                         cs.body_sent += static_cast<std::size_t>(sent);
                         if (paced && cs.body_sent < sf_cold->sendfile_length) {
                             std::int64_t delay_ns =
@@ -4490,7 +4692,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 cs.body_sent = 0;
                 cs.sendfile_next_ns = 0;
                 conns.touch_activity(cs, now_ns);
-                if (!cs.keep_alive) return false;
+                if (!cs.keep_alive) {
+                    if (cs.tls) {
+                        cs.tls->append_close_notify(cs.wire_tx);
+                        note_ktls_control(cs);
+                        (void)flush_wire_tx(cs, now_ns);
+                    }
+                    return false;
+                }
                 set_interest(cs, true, false);
                 return true;
             };
@@ -4552,6 +4761,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                         if (!cs.keep_alive) {
                             cs.tls->append_close_notify(cs.wire_tx);
+                            note_ktls_control(cs);
                             (void)flush_wire_tx(cs, now_ns);
                             return false;
                         }

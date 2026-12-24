@@ -24,12 +24,18 @@ void test_reactor_locality_probes() {
     check(!sys::thread_affinity_available(), "Non-Linux platforms report thread affinity unavailable");
     check(!sys::socket_incoming_cpu_available(), "Non-Linux platforms report SO_INCOMING_CPU unavailable");
     check(!sys::socket_busy_poll_available(), "Non-Linux platforms report SO_BUSY_POLL unavailable");
+    check(!sys::ktls_tx_available(), "Non-Linux platforms report kTLS TLS_TX unavailable");
 #endif
     (void)sys::socket_incoming_cpu_available();
     (void)sys::socket_busy_poll_available();
+    (void)sys::ktls_tx_available();
     sys::pin_current_thread_cpu(-1);
     sys::set_socket_incoming_cpu(-1, 0);
     sys::set_socket_busy_poll(-1, 50);
+    bool blocked = false;
+    check(sys::send_ktls_control_nonblocking(-1, 21, {}, blocked) == 0, "Empty kTLS control send is a no-op");
+    std::uint64_t seq = 0;
+    check(!sys::ktls_tx_next_seq(-1, seq), "Invalid descriptors have no kTLS TX sequence");
 }
 
 void test_event_poller_wake() {

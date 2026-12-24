@@ -27,6 +27,7 @@ class SecurityAndAuthE2ETest(unittest.TestCase):
             ("FSUSBLOG_H2_MAX_STREAMS", "999"),
             ("FSUSBLOG_REACTOR_AFFINITY", "maybe"),
             ("FSUSBLOG_BUSY_POLL_US", "-1"),
+            ("FSUSBLOG_KTLS_TX", "maybe"),
         ):
             res = subprocess.run(
                 [str(s.server_bin), "--host", "127.0.0.1", "--port", str(probe_port)],
