@@ -2012,6 +2012,15 @@ void test_http2_phase12_slab_shared_pin_and_fast_headers() {
         check(shell.headers.empty() && shell.header("referrer-policy") == "no-referrer" &&
                   shell.has_fast_header(http::Response::FastHeaderId::ReferrerPolicy),
               "A Referrer-Policy override stays in an inline fast slot");
+        http::Response hidden;
+        hidden.status = 404;
+        hidden.set_content_type({});
+        hidden.set_header("Cache-Control", "private,no-store");
+        hidden.set_header("Pragma", "no-cache");
+        hidden.set_header("Referrer-Policy", "no-referrer");
+        check(hidden.headers.empty() && hidden.fast_headers().size() == 3 &&
+                  hidden.header("pragma") == "no-cache",
+              "A private-media hidden 404 stays in inline fast slots");
     }
 
     // 4. HPACK fast known-header encoders parity & recycled Decoder vector across alternating header counts

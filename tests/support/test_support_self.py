@@ -67,7 +67,7 @@ class SupportInfrastructureTest(unittest.TestCase):
             "fsusblog-server", "fsusblog-plugin-worker",
         })
         self.assertEqual(run.call_count, len(BENCHMARK_SUITES))
-        for suite in ("transport", "http1", "h2-upload", "http3", "h3-udp", "h3-udp-upload", "crc16", "aeds", "sha2", "aead", "worker-queue", "handoff", "handoff-idle", "tls-fairness", "quic", "quic-reorder", "cold-lookup", "gzip-page", "related-put", "related-get", "filtered-get", "neighbor-encode", "route-match", "cookie-query", "h2-parse", "fast-headers", "digest-headers", "delta-headers", "referrer-headers", "session-hash", "ua-classify", "referrer-classify"):
+        for suite in ("transport", "http1", "h2-upload", "http3", "h3-udp", "h3-udp-upload", "crc16", "aeds", "sha2", "aead", "worker-queue", "handoff", "handoff-idle", "tls-fairness", "quic", "quic-reorder", "cold-lookup", "gzip-page", "related-put", "related-get", "filtered-get", "search-get", "neighbor-encode", "route-match", "cookie-query", "h2-parse", "fast-headers", "digest-headers", "delta-headers", "referrer-headers", "session-hash", "ua-classify", "referrer-classify", "hidden-404", "article-media", "allow-405", "index-page", "list-page", "list-page-20", "taxonomy-page", "stats-get", "fas4-search"):
             self.assertEqual(sum(f"--{suite}" in call.args[0] for call in run.call_args_list), 1)
 
     @patch("tools.build.subprocess.run")

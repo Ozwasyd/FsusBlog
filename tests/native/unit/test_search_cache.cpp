@@ -367,6 +367,16 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     }
     check(compute_calls.load() == 1, "PublicSearchCache SingleFlight deduplicated 8 concurrent callers to 1");
     check_search_frame_gzip_cache(eng1);
+    const auto fas4 = eng1.get_or_compute_cached_frame("fas4|0|0|10|quantum", [&] {
+        return std::pair{
+            eng1.encode_legacy_fas4_frame(1, page.page_hits, docs),
+            static_cast<std::uint32_t>(page.total_matches)};
+    });
+    auto fas4_borrow = eng1.try_borrow_cached_frame_nonblocking("fas4|0|0|10|quantum");
+    check(fas4 && fas4_borrow && fas4_borrow.get() == fas4.get() &&
+          fas4->search_total == static_cast<std::uint32_t>(page.total_matches) &&
+          !fas4->raw.empty(),
+          "Legacy FAS4 search cache retains the frame and total match count");
 
     // 3. LSM Incremental Rebuild: modify 1 doc (#777) + add 1 new doc (#1501) + delete 1 doc (#333)
     auto docs2 = docs;

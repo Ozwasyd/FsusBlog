@@ -740,6 +740,7 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         charge->budget = bulk_send_budget;
         if (!bulk_send_budget->try_charge(bytes)) return false;
         charge->bytes = bytes;
+        response.materialize_lifetime_guard();
         charge->previous_guard = std::move(response.lifetime_guard);
         response.lifetime_guard = std::move(charge);
         return true;
@@ -1286,13 +1287,19 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         const Router::MatchResult& matched = prematched ? *prematched : (local_match = router.match(req.method, req.path, req.route_params));
         if (!matched.handler) {
             if (matched.path_matched_other_method) {
-                std::string allow_hdr;
+                char allow_buf[80];
+                std::size_t used = 0;
                 for (std::size_t i = 0; i < matched.allowed_methods.size(); ++i) {
-                    if (i > 0) allow_hdr += ", ";
-                    allow_hdr += method_name(matched.allowed_methods[i]);
+                    if (i > 0) {
+                        allow_buf[used++] = ',';
+                        allow_buf[used++] = ' ';
+                    }
+                    const auto name = method_name(matched.allowed_methods[i]);
+                    std::memcpy(allow_buf + used, name.data(), name.size());
+                    used += name.size();
                 }
                 auto r = make_pipeline_error(req, 405, "Method not allowed.");
-                r.set_header("Allow", allow_hdr);
+                r.set_header("Allow", std::string_view(allow_buf, used));
                 return r;
             }
             return make_pipeline_error(req, 404, "Not found.");
@@ -1397,7 +1404,6 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
             if (stopped()) return;
             auto out = build();
             if (stopped()) return;
-            out.materialize_lifetime_guard();
             admission.reset(); // A pipelined request may run as soon as we publish.
             publish(request, std::move(out));
         }
@@ -1420,7 +1426,6 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
                 if (!resp.is_deferred()) [[likely]] {
                     if (lane == WorkerLane::BulkExport && req->method != Method::Head && !hold_bulk_send_budget(resp))
                         resp = make_pipeline_error(*req, 503, "Bulk export sending capacity busy.");
-                    resp.materialize_lifetime_guard();
                     publish(std::move(req), std::move(resp));
                     return;
                 }

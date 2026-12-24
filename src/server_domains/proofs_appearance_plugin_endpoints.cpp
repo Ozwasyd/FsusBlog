@@ -1132,7 +1132,6 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
 
         auto add_security_headers = [](http::Response& resp) {
             resp.set_header("Cache-Control", "private, no-store");
-            resp.set_header("X-Content-Type-Options", "nosniff");
             resp.set_header("Cross-Origin-Resource-Policy", "same-origin");
             resp.set_header("Referrer-Policy", "no-referrer");
         };

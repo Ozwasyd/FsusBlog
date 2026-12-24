@@ -1133,16 +1133,11 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         const std::uint64_t cur_pe = ncache.pin_epoch.load(std::memory_order_acquire);
         if (auto ng = ncache.rcu.read_guard(); ng && ng.get()->frame &&
             ng.get()->cached_gen == cur_gen && ng.get()->cached_pin_epoch == cur_pe) {
-            if (req.on_reactor_thread) {
-                http::Response r;
-                r.status = 200;
-                r.set_content_type("application/octet-stream");
-                r.shared_body = *ng.get()->frame;
-                r.rcu_pin = ng.detach_pin();
-                r.set_no_store();
-                return r;
-            }
-            auto r = http::Response::aeds_shared(ng.get()->frame, *ng.get()->frame);
+            http::Response r;
+            r.status = 200;
+            r.set_content_type("application/octet-stream");
+            r.shared_body = *ng.get()->frame;
+            r.rcu_pin = ng.detach_pin();
             r.set_no_store();
             return r;
         }

@@ -1799,7 +1799,6 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         auto resp = http::Response::bytes_owned(std::move(body), media_ct, 200);
         resp.set_no_store();
         resp.set_header("Referrer-Policy", "no-referrer");
-        resp.set_header("X-Content-Type-Options", "nosniff");
         resp.set_header("Cross-Origin-Resource-Policy", "same-origin");
         return resp;
     }, {RatePolicy::Query, true});
@@ -1809,18 +1808,27 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         auto pub_sv = req.route_param("publication");
         std::int64_t pub_id = 0;
         if (!pub_sv || std::from_chars(pub_sv->data(), pub_sv->data() + pub_sv->size(), pub_id).ec != std::errc{} || art_id <= 0 || pub_id <= 0) {
-            throw BusinessError(Rejection::NotFound, "Article publication not found.");
+            return http::Response::aeds_error(404, "Article publication not found.", {}, req.trace_id);
         }
-        auto snap = runtime.publications.current();
-        if (!snap) throw PublicUnavailableError();
+        auto guard = runtime.publications.current_guard();
+        if (!guard) [[unlikely]] {
+            auto resp = http::Response::aeds_error(503, "This operation is temporarily unavailable.", "temporarily_unavailable", req.trace_id);
+            resp.set_header("Retry-After", "1");
+            return resp;
+        }
+        const PublicSnapshot* snap = guard.get();
         auto it = snap->article_index_by_id.find(art_id);
         if (it == snap->article_index_by_id.end() || snap->articles[it->second].published_generation != pub_id) {
-            throw BusinessError(Rejection::NotFound, "Article publication not found.");
+            return http::Response::aeds_error(404, "Article publication not found.", {}, req.trace_id);
         }
-        runtime.publications.require_same(snap);
+        if (!runtime.publications.is_current_raw(snap)) [[unlikely]] {
+            auto resp = http::Response::aeds_error(503, "This operation is temporarily unavailable.", "temporarily_unavailable", req.trace_id);
+            resp.set_header("Retry-After", "1");
+            return resp;
+        }
         http::Response resp;
         if (auto frame = snap->public_article_media_frames.find(art_id); frame != snap->public_article_media_frames.end()) {
-            resp = http::Response::aeds_shared(snap, frame->second);
+            resp = http::Response::aeds_shared_pinned(guard.detach_pin(), frame->second);
         } else {
             auto w = wire::Writer::for_aeds_frame();
             w.i32(art_id).i64(pub_id).i32(0);
@@ -1828,7 +1836,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         }
         resp.set_no_store();
         return resp;
-    }, {RatePolicy::Query, false, false, true});
+    }, {RatePolicy::Query, false, false, true, false, true});
 
     // =========================================================================
     // 3. Async Document Exports (4 routes: Create, Cancel, Download, TaskList)
@@ -2009,7 +2017,6 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             auto resp = http::Response::bytes_owned(std::move(body_b), receipt_ct, 200);
             resp.set_no_store();
             resp.set_header("Vary", "Accept");
-            resp.set_header("X-Content-Type-Options", "nosniff");
             resp.set_header("Cross-Origin-Resource-Policy", "same-origin");
             resp.set_header("Referrer-Policy", "no-referrer");
             return resp;
@@ -2019,7 +2026,6 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         auto resp = http::Response::bytes_owned(std::move(out_bytes), ct, 200);
         resp.set_no_store();
         resp.set_header("Vary", "Accept");
-        resp.set_header("X-Content-Type-Options", "nosniff");
         resp.set_header("Cross-Origin-Resource-Policy", "same-origin");
         resp.set_header("Referrer-Policy", "no-referrer");
         resp.set_header("Content-Disposition", std::format("attachment; filename=\"article.{}\"", ext));

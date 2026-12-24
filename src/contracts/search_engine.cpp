@@ -2500,7 +2500,12 @@ struct BoundedSearchFrameCache {
         std::shared_ptr<const Frame> produced;
         std::exception_ptr captured;
         try {
-            produced = std::make_shared<Frame>(compute_fn(), true);
+            auto computed = compute_fn();
+            if constexpr (requires { computed.first; computed.second; }) {
+                produced = std::make_shared<Frame>(std::move(computed.first), true, computed.second);
+            } else {
+                produced = std::make_shared<Frame>(std::move(computed), true);
+            }
         } catch (...) {
             captured = std::current_exception();
         }
@@ -4595,9 +4600,11 @@ std::vector<SearchHit> PublicSearchEngine::search(
     return search_page(query_text, category_id, tag_id, false, 0, limit).page_hits;
 }
 
-PublicSearchEngine::CachedFrame::CachedFrame(std::vector<std::uint8_t> frame, bool in_cache)
+PublicSearchEngine::CachedFrame::CachedFrame(
+    std::vector<std::uint8_t> frame, bool in_cache, std::uint32_t search_total)
     : raw(std::move(frame)),
-      may_cache_gzip(in_cache && raw.capacity() <= BoundedSearchFrameCache::MaxBytesPerShard / 2) {}
+      may_cache_gzip(in_cache && raw.capacity() <= BoundedSearchFrameCache::MaxBytesPerShard / 2),
+      search_total(search_total) {}
 
 std::shared_ptr<const PublicSearchEngine::CachedFrame> PublicSearchEngine::try_get_cached_frame_nonblocking(
     std::string_view cache_key) const noexcept {
@@ -4621,6 +4628,16 @@ std::shared_ptr<const PublicSearchEngine::CachedFrame> PublicSearchEngine::get_o
     std::string_view cache_key,
     const std::function<std::vector<std::uint8_t>()>& compute_fn) const {
     if (!impl_) return std::make_shared<CachedFrame>(compute_fn(), false);
+    return impl_->ensure_frame_cache().get_or_compute(cache_key, compute_fn);
+}
+
+std::shared_ptr<const PublicSearchEngine::CachedFrame> PublicSearchEngine::get_or_compute_cached_frame(
+    std::string_view cache_key,
+    const std::function<std::pair<std::vector<std::uint8_t>, std::uint32_t>()>& compute_fn) const {
+    if (!impl_) {
+        auto computed = compute_fn();
+        return std::make_shared<CachedFrame>(std::move(computed.first), false, computed.second);
+    }
     return impl_->ensure_frame_cache().get_or_compute(cache_key, compute_fn);
 }
 

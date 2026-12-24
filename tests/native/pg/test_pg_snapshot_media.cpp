@@ -104,6 +104,96 @@ std::string check_indexed_article_lists(server::ServerRuntimeContext& runtime,
     check_page(dispatch("/api/binary/article/list/tag/999999/1/2.aeds"), {}, 0);
     require(dispatch("/api/binary/article/list/archive/1/100.aeds").worker_lane == http::WorkerLane::General,
             "Large indexed page defers encoding even without gzip negotiation");
+    require(snapshot->articles.size() > 10 && snapshot->preencoded_archive_10_pages.size() > 1 &&
+            snapshot->preencoded_home_10_pages.size() > 1,
+            "Size-10 later list pages are preencoded on the snapshot");
+    Rows latest;
+    latest.reserve(snapshot->articles.size());
+    for (const auto& article : snapshot->articles) latest.push_back(&article);
+    const auto check_later_page = [&](std::string_view scope, const std::vector<server::PrecompressedBlob>& pages) {
+        const auto first = dispatch(std::format("/api/binary/article/list/{}/1/10.aeds", scope));
+        const auto first_frame = fsus::test::resp_body_span(first);
+        const auto first_payload = wire::Aeds::decode(first_frame, wire::FrameType::ArticleList);
+        const auto first_len = read_u32_le(first_payload.data() + wire::layouts::ArticleListCursorLengthOffset);
+        const std::string cursor(
+            reinterpret_cast<const char*>(first_payload.data() + wire::layouts::ArticleListCursorOffset), first_len);
+        const auto later = dispatch(std::format("/api/binary/article/list/{}/2/10.aeds?cursor={}", scope, cursor));
+        const auto later_body = fsus::test::resp_body_span(later);
+        require(later.status == 200 && later.worker_lane == http::WorkerLane::None &&
+                later_body.data() == pages[1].raw.data() && later_body.size() == pages[1].raw.size(),
+                "A later size-10 latest page borrows the snapshot-preencoded frame");
+        const auto expected = contracts::encode_article_list_frame_ptrs(
+            snapshot->generation, static_cast<std::int32_t>(latest.size()),
+            std::span(latest).subspan(10, 10),
+            std::string(reinterpret_cast<const char*>(
+                wire::Aeds::decode(later_body, wire::FrameType::ArticleList).data() +
+                wire::layouts::ArticleListCursorOffset),
+                read_u32_le(wire::Aeds::decode(later_body, wire::FrameType::ArticleList).data() +
+                            wire::layouts::ArticleListCursorLengthOffset)));
+        require(std::ranges::equal(later_body, expected),
+                "A later size-10 latest page matches a full chronological scan");
+    };
+    check_later_page("home", snapshot->preencoded_home_10_pages);
+    check_later_page("archive", snapshot->preencoded_archive_10_pages);
+    require(snapshot->articles.size() > 20 && snapshot->preencoded_home_20_pages.size() > 1,
+            "Size-20 later home pages are preencoded on the snapshot");
+    const auto home20_first = dispatch("/api/binary/article/list/home/1/20.aeds");
+    const auto home20_payload = wire::Aeds::decode(fsus::test::resp_body_span(home20_first), wire::FrameType::ArticleList);
+    const auto home20_len = read_u32_le(home20_payload.data() + wire::layouts::ArticleListCursorLengthOffset);
+    const std::string home20_cursor(
+        reinterpret_cast<const char*>(home20_payload.data() + wire::layouts::ArticleListCursorOffset), home20_len);
+    const auto home20_later = dispatch(std::format("/api/binary/article/list/home/2/20.aeds?cursor={}", home20_cursor));
+    const auto home20_body = fsus::test::resp_body_span(home20_later);
+    require(home20_later.status == 200 && home20_later.worker_lane == http::WorkerLane::None &&
+            home20_body.data() == snapshot->preencoded_home_20_pages[1].raw.data() &&
+            home20_body.size() == snapshot->preencoded_home_20_pages[1].raw.size(),
+            "A later size-20 home page borrows the snapshot-preencoded frame");
+    const auto home20_later_payload = wire::Aeds::decode(home20_body, wire::FrameType::ArticleList);
+    const auto home20_later_len = read_u32_le(home20_later_payload.data() + wire::layouts::ArticleListCursorLengthOffset);
+    const auto home20_expected = contracts::encode_article_list_frame_ptrs(
+        snapshot->generation, static_cast<std::int32_t>(latest.size()),
+        std::span(latest).subspan(20, 20),
+        std::string(reinterpret_cast<const char*>(
+            home20_later_payload.data() + wire::layouts::ArticleListCursorOffset), home20_later_len));
+    require(std::ranges::equal(home20_body, home20_expected),
+            "A later size-20 home page matches a full chronological scan");
+    require(snapshot->preencoded_archive_20_pages.size() > 1,
+            "Size-20 later archive pages are preencoded on the snapshot");
+    const auto archive20_first = dispatch("/api/binary/article/list/archive/1/20.aeds");
+    const auto archive20_first_body = fsus::test::resp_body_span(archive20_first);
+    require(archive20_first.status == 200 && archive20_first.worker_lane == http::WorkerLane::None &&
+            archive20_first_body.data() == snapshot->preencoded_archive_20.raw.data() &&
+            archive20_first_body.size() == snapshot->preencoded_archive_20.raw.size(),
+            "The first size-20 archive page borrows the snapshot-preencoded frame");
+    const auto archive20_payload = wire::Aeds::decode(archive20_first_body, wire::FrameType::ArticleList);
+    const auto archive20_len = read_u32_le(archive20_payload.data() + wire::layouts::ArticleListCursorLengthOffset);
+    const std::string archive20_cursor(
+        reinterpret_cast<const char*>(archive20_payload.data() + wire::layouts::ArticleListCursorOffset), archive20_len);
+    const auto archive20_later = dispatch(std::format("/api/binary/article/list/archive/2/20.aeds?cursor={}", archive20_cursor));
+    const auto archive20_body = fsus::test::resp_body_span(archive20_later);
+    require(archive20_later.status == 200 && archive20_later.worker_lane == http::WorkerLane::None &&
+            archive20_body.data() == snapshot->preencoded_archive_20_pages[1].raw.data() &&
+            archive20_body.size() == snapshot->preencoded_archive_20_pages[1].raw.size(),
+            "A later size-20 archive page borrows the snapshot-preencoded frame");
+    const auto archive20_later_payload = wire::Aeds::decode(archive20_body, wire::FrameType::ArticleList);
+    const auto archive20_later_len = read_u32_le(archive20_later_payload.data() + wire::layouts::ArticleListCursorLengthOffset);
+    const auto archive20_expected = contracts::encode_article_list_frame_ptrs(
+        snapshot->generation, static_cast<std::int32_t>(latest.size()),
+        std::span(latest).subspan(20, 20),
+        std::string(reinterpret_cast<const char*>(
+            archive20_later_payload.data() + wire::layouts::ArticleListCursorOffset), archive20_later_len));
+    require(std::ranges::equal(archive20_body, archive20_expected),
+            "A later size-20 archive page matches a full chronological scan");
+    require(!snapshot->categories.empty() && !snapshot->preencoded_category_10_pages.empty() &&
+            !snapshot->preencoded_category_10_pages.front().empty(),
+            "Size-10 category list pages are preencoded on the snapshot");
+    const auto category_id = snapshot->categories.front().id;
+    const auto category_page = dispatch(std::format("/api/binary/article/list/category/{}/1/10.aeds", category_id));
+    const auto category_body = fsus::test::resp_body_span(category_page);
+    require(category_page.status == 200 && category_page.worker_lane == http::WorkerLane::None &&
+            category_body.data() == snapshot->preencoded_category_10_pages.front().front().raw.data() &&
+            category_body.size() == snapshot->preencoded_category_10_pages.front().front().raw.size(),
+            "A size-10 category page borrows the snapshot-preencoded frame");
     return category_popular_cursor;
 }
 
@@ -910,6 +1000,13 @@ void test_pg_hot_articles_refresh_parity() {
             rebuilt_same->preencoded_home_10.raw == rebuilt->preencoded_home_10.raw &&
             rebuilt_same->preencoded_home_20.raw == rebuilt->preencoded_home_20.raw &&
             rebuilt_same->preencoded_archive_10.raw == rebuilt->preencoded_archive_10.raw &&
+            rebuilt_same->preencoded_archive_20.raw == rebuilt->preencoded_archive_20.raw &&
+            rebuilt_same->preencoded_home_10_pages.size() == rebuilt->preencoded_home_10_pages.size() &&
+            rebuilt_same->preencoded_archive_20_pages.size() == rebuilt->preencoded_archive_20_pages.size() &&
+            !rebuilt->preencoded_home_10_pages.empty() &&
+            rebuilt_same->preencoded_home_10_pages.back().raw == rebuilt->preencoded_home_10_pages.back().raw &&
+            !rebuilt->preencoded_archive_20_pages.empty() &&
+            rebuilt_same->preencoded_archive_20_pages.back().raw == rebuilt->preencoded_archive_20_pages.back().raw &&
             rebuilt_same->preencoded_categories_aeds == rebuilt->preencoded_categories_aeds &&
             rebuilt_same->preencoded_tags_aeds == rebuilt->preencoded_tags_aeds &&
             rebound_same && rebound_same->frames_by_size[40].raw == rebound->frames_by_size[40].raw &&

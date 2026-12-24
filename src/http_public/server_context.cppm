@@ -666,11 +666,20 @@ struct PublicSnapshot {
     mutable std::shared_ptr<ColdArticleCache> cold_article_cache;
     // Parallel to articles: neighbor-only related-reading frames served without per-request encode.
     std::vector<std::vector<std::uint8_t>> preencoded_neighbor_aeds;
+    // FAS4 search-index pages (200 articles each) served without per-request encode.
+    std::vector<std::vector<std::uint8_t>> preencoded_search_index_pages;
 
-    // Pre-encoded hottest listing pages (V2 PublicListProjection parity: Home10, Home20, Archive10)
+    // Pre-encoded hottest listing pages (V2 PublicListProjection parity: Home10, Home20, Archive10, Archive20)
     PrecompressedBlob preencoded_home_10;
     PrecompressedBlob preencoded_home_20;
     PrecompressedBlob preencoded_archive_10;
+    PrecompressedBlob preencoded_archive_20;
+    // Size-10 latest home/archive pages, including later cursor pages.
+    std::vector<PrecompressedBlob> preencoded_home_10_pages;
+    std::vector<PrecompressedBlob> preencoded_archive_10_pages;
+    // Size-20 latest home/archive pages, including later cursor pages.
+    std::vector<PrecompressedBlob> preencoded_home_20_pages;
+    std::vector<PrecompressedBlob> preencoded_archive_20_pages;
 
     std::vector<std::uint8_t> preencoded_categories_aeds;
     std::vector<std::uint8_t> preencoded_categories_gzip;
@@ -679,6 +688,9 @@ struct PublicSnapshot {
     // Parallel to categories/tags: exact metadata frames served without per-request encode.
     std::vector<PrecompressedBlob> preencoded_category_metadata;
     std::vector<PrecompressedBlob> preencoded_tag_metadata;
+    // Parallel to categories/tags: size-10 latest list pages served without per-request encode.
+    std::vector<std::vector<PrecompressedBlob>> preencoded_category_10_pages;
+    std::vector<std::vector<PrecompressedBlob>> preencoded_tag_10_pages;
     std::vector<std::uint8_t> preencoded_seo_aeds;
     std::vector<std::uint8_t> preencoded_compliance_aeds;
     PrecompressedBlob preencoded_rss;
