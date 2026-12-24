@@ -1099,6 +1099,8 @@ struct RequestPipelineConfig {
     std::shared_ptr<const crypto::TlsIdentity> tls_identity;
     bool advertise_alt_svc = true;
     bool adaptive_transport = true;
+    int reactor_affinity = -1;
+    int busy_poll_us = -1;
     std::uint32_t h2_max_concurrent_streams = 64;
     std::string web_dist_dir;
     std::size_t static_dist_cache_max_bytes = 64 * 1024 * 1024;

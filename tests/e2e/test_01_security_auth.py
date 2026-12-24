@@ -22,7 +22,12 @@ class SecurityAndAuthE2ETest(unittest.TestCase):
     def test_01_invalid_runtime_env_fails_closed(self) -> None:
         s = shared_stack()
         probe_port = free_tcp_port()
-        for bad_var, bad_val in (("FSUSBLOG_ADAPTIVE_TRANSPORT", "maybe"), ("FSUSBLOG_H2_MAX_STREAMS", "999")):
+        for bad_var, bad_val in (
+            ("FSUSBLOG_ADAPTIVE_TRANSPORT", "maybe"),
+            ("FSUSBLOG_H2_MAX_STREAMS", "999"),
+            ("FSUSBLOG_REACTOR_AFFINITY", "maybe"),
+            ("FSUSBLOG_BUSY_POLL_US", "-1"),
+        ):
             res = subprocess.run(
                 [str(s.server_bin), "--host", "127.0.0.1", "--port", str(probe_port)],
                 env={**s.env, bad_var: bad_val},

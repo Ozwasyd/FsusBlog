@@ -1,4 +1,9 @@
 module;
+#if defined(__linux__)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -43,6 +48,8 @@ module;
 #include <sys/random.h>
 #include <sys/sendfile.h>
 #include <sys/sysinfo.h>
+#include <pthread.h>
+#include <sched.h>
 #endif
 #if !defined(__APPLE__)
 extern "C" {
@@ -210,6 +217,109 @@ void set_thread_worker_priority() noexcept {
     (void)::pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 #elif defined(__linux__)
     (void)::setpriority(PRIO_PROCESS, 0, 5);
+#endif
+}
+
+std::vector<int> process_affinity_cpus() {
+    std::vector<int> cpus;
+#if defined(__linux__)
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (::sched_getaffinity(0, sizeof(set), &set) != 0) return cpus;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &set)) cpus.push_back(cpu);
+    }
+#endif
+    return cpus;
+}
+
+bool thread_affinity_available() noexcept {
+#if defined(__linux__)
+    cpu_set_t original;
+    CPU_ZERO(&original);
+    if (::sched_getaffinity(0, sizeof(original), &original) != 0) return false;
+    int cpu = -1;
+    for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (CPU_ISSET(i, &original)) {
+            cpu = i;
+            break;
+        }
+    }
+    if (cpu < 0) return false;
+    cpu_set_t pinned;
+    CPU_ZERO(&pinned);
+    CPU_SET(cpu, &pinned);
+    if (::pthread_setaffinity_np(::pthread_self(), sizeof(pinned), &pinned) != 0) return false;
+    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(original), &original);
+    return true;
+#else
+    return false;
+#endif
+}
+
+void pin_current_thread_cpu(int cpu) noexcept {
+#if defined(__linux__)
+    if (cpu < 0 || cpu >= CPU_SETSIZE) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    CPU_SET(cpu, &set);
+    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set);
+#else
+    (void)cpu;
+#endif
+}
+
+bool socket_incoming_cpu_available() noexcept {
+#if defined(__linux__) && defined(SO_INCOMING_CPU)
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int cpu = 0;
+    const bool ok = ::setsockopt(fd, SOL_SOCKET, SO_INCOMING_CPU, &cpu, sizeof(cpu)) == 0;
+    ::close(fd);
+    return ok;
+#else
+    return false;
+#endif
+}
+
+void set_socket_incoming_cpu(int fd, int cpu) noexcept {
+#if defined(__linux__) && defined(SO_INCOMING_CPU)
+    if (fd < 0 || cpu < 0) return;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_INCOMING_CPU, &cpu, sizeof(cpu));
+#else
+    (void)fd;
+    (void)cpu;
+#endif
+}
+
+bool socket_busy_poll_available() noexcept {
+#if defined(__linux__)
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    int us = 50;
+    const bool ok = ::setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &us, sizeof(us)) == 0;
+    ::close(fd);
+    return ok;
+#else
+    return false;
+#endif
+}
+
+void set_socket_busy_poll(int fd, int busy_poll_us) noexcept {
+#if defined(__linux__)
+    if (fd < 0 || busy_poll_us <= 0) return;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &busy_poll_us, sizeof(busy_poll_us));
+#if defined(SO_PREFER_BUSY_POLL)
+    int prefer = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_PREFER_BUSY_POLL, &prefer, sizeof(prefer));
+#endif
+#if defined(SO_BUSY_POLL_BUDGET)
+    int budget = 8;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL_BUDGET, &budget, sizeof(budget));
+#endif
+#else
+    (void)fd;
+    (void)busy_poll_us;
 #endif
 }
 

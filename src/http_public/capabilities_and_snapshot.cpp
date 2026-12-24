@@ -1306,6 +1306,24 @@ SiteCapabilities SiteCapabilities::from_environment() {
     caps.snapshot_search_workers = cpu_worker_limit("FSUSBLOG_SNAPSHOT_SEARCH_WORKERS");
 
     caps.trust_loopback_proxy = parse_env_bool("FSUSBLOG_TRUST_LOOPBACK_PROXY", false);
+    if (auto value = sys::getenv_opt("FSUSBLOG_REACTOR_AFFINITY"); value && !value->empty()) {
+        if (*value == "auto" || *value == "AUTO") caps.reactor_affinity = -1;
+        else if (*value == "1" || *value == "true" || *value == "TRUE" || *value == "yes") caps.reactor_affinity = 1;
+        else if (*value == "0" || *value == "false" || *value == "FALSE" || *value == "no") caps.reactor_affinity = 0;
+        else throw std::runtime_error("FSUSBLOG_REACTOR_AFFINITY must be auto, 0, or 1.");
+    }
+    if (auto value = sys::getenv_opt("FSUSBLOG_BUSY_POLL_US"); value && !value->empty()) {
+        if (*value == "auto" || *value == "AUTO") {
+            caps.busy_poll_us = -1;
+        } else {
+            int parsed = 0;
+            const auto [end, error] = std::from_chars(value->data(), value->data() + value->size(), parsed);
+            if (error != std::errc{} || end != value->data() + value->size() || parsed < 0 || parsed > 1'000'000) {
+                throw std::runtime_error("FSUSBLOG_BUSY_POLL_US must be auto or an integer from 0 to 1000000.");
+            }
+            caps.busy_poll_us = parsed;
+        }
+    }
     caps.reader_registration = parse_env_bool("FSUSBLOG_READER_REGISTRATION", true);
     caps.site_persistent_refresh = sys::getenv_opt("FSUSBLOG_SITE_PERSISTENT_REFRESH").has_value()
         ? parse_env_bool("FSUSBLOG_SITE_PERSISTENT_REFRESH", true)

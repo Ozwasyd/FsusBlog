@@ -3590,6 +3590,37 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     }
 #endif
 
+    const auto available_cpus = sys::process_affinity_cpus();
+    const bool pin_capable = !available_cpus.empty() && sys::thread_affinity_available();
+    const bool affinity_capable = pin_capable && available_cpus.size() >= 2;
+    const bool enable_affinity = impl_->cfg.reactor_affinity == 0
+        ? false
+        : (impl_->cfg.reactor_affinity > 0 ? pin_capable : affinity_capable);
+    const bool incoming_cpu_capable = enable_affinity && sys::socket_incoming_cpu_available();
+    const bool busy_poll_capable = sys::socket_busy_poll_available();
+    const auto reactor_cpus = enable_affinity ? available_cpus : std::vector<int>{};
+    int busy_poll_us = 0;
+    if (impl_->cfg.busy_poll_us > 0) {
+        busy_poll_us = busy_poll_capable ? impl_->cfg.busy_poll_us : 0;
+    } else if (impl_->cfg.busy_poll_us < 0 && busy_poll_capable && available_cpus.size() >= 2) {
+        busy_poll_us = 50;
+    }
+    auto apply_listener_locality = [&](int fd, std::size_t idx) {
+        if (fd < 0) return;
+        if (incoming_cpu_capable && !reactor_cpus.empty()) {
+            sys::set_socket_incoming_cpu(fd, reactor_cpus[idx % reactor_cpus.size()]);
+        }
+        sys::set_socket_busy_poll(fd, busy_poll_us);
+    };
+    apply_listener_locality(impl_->listener_fd, 0);
+    for (std::size_t i = 0; i < impl_->extra_listener_fds.size(); ++i) {
+        apply_listener_locality(impl_->extra_listener_fds[i], i + 1);
+    }
+    apply_listener_locality(impl_->udp_fd, 0);
+    for (std::size_t i = 0; i < impl_->extra_udp_fds.size(); ++i) {
+        apply_listener_locality(impl_->extra_udp_fds[i], i + 1);
+    }
+
     {
         std::lock_guard lock(impl_->wake_mu);
         impl_->wake_reactors.clear();
@@ -3601,8 +3632,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     }
 
     for (std::size_t wi = 0; wi < io_threads; ++wi) {
-        impl_->workers.emplace_back([this, worker_ctxs, wi]() {
+        impl_->workers.emplace_back([this, worker_ctxs, wi, reactor_cpus, busy_poll_us]() {
             sys::set_thread_io_priority();
+            if (!reactor_cpus.empty()) {
+                sys::pin_current_thread_cpu(reactor_cpus[wi % reactor_cpus.size()]);
+            }
             ShardedServerStats::DedicatedScope stat_scope(
                 &impl_->server_stats,
                 wi < (ShardedServerStats::kMaxDedicated - 1) ? wi : ShardedServerStats::kMaxDedicated);
@@ -5247,6 +5281,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             };
 
             auto adopt_client = [&](sys::AcceptedClient&& ac, std::int64_t now_ns) {
+                sys::set_socket_busy_poll(ac.fd, busy_poll_us);
                 auto cs_ptr = conns.acquire();
                 cs_ptr->fd = ac.fd;
                 cs_ptr->conn_id = reactor_id_prefix | (local_conn_seq++);
@@ -6234,8 +6269,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         for (std::size_t h3_idx = 0; h3_idx < h3_shards; ++h3_idx) {
             const int shard_udp_fd = h3_fds[h3_idx];
             auto h3_ctx = (*h3_ctxs)[h3_idx];
-            impl_->workers.emplace_back([this, h3_ctx, h3_ctxs, h3_idx, h3_shards, shard_udp_fd, cid_shard_mask]() {
+            impl_->workers.emplace_back([this, h3_ctx, h3_ctxs, h3_idx, h3_shards, shard_udp_fd, cid_shard_mask, reactor_cpus]() {
                 sys::set_thread_io_priority();
+                if (!reactor_cpus.empty()) {
+                    sys::pin_current_thread_cpu(reactor_cpus[h3_idx % reactor_cpus.size()]);
+                }
                 const std::size_t stat_slot = (h3_idx < ShardedServerStats::kMaxDedicated)
                     ? (ShardedServerStats::kMaxDedicated - 1 - h3_idx)
                     : ShardedServerStats::kMaxDedicated;

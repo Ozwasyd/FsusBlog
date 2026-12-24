@@ -27,6 +27,20 @@ void install_termination_handlers(std::atomic<bool>* stop_flag) noexcept;
 void set_thread_io_priority() noexcept;
 void set_thread_crypto_worker_priority() noexcept;
 void set_thread_worker_priority() noexcept;
+// Linux: CPUs in the process affinity mask. Other platforms return an empty list.
+[[nodiscard]] std::vector<int> process_affinity_cpus();
+// True when the calling thread can be pinned and restored on a process-affinity CPU.
+[[nodiscard]] bool thread_affinity_available() noexcept;
+// Best-effort pin of the calling thread. No-op when cpu < 0 or affinity is unavailable.
+void pin_current_thread_cpu(int cpu) noexcept;
+// True when a temporary socket accepts SO_INCOMING_CPU.
+[[nodiscard]] bool socket_incoming_cpu_available() noexcept;
+// Best-effort SO_INCOMING_CPU. No-op when unsupported or rejected.
+void set_socket_incoming_cpu(int fd, int cpu) noexcept;
+// True when a temporary socket accepts SO_BUSY_POLL.
+[[nodiscard]] bool socket_busy_poll_available() noexcept;
+// Best-effort SO_BUSY_POLL plus CAP_NET_ADMIN prefer/budget knobs. busy_poll_us <= 0 is a no-op.
+void set_socket_busy_poll(int fd, int busy_poll_us) noexcept;
 
 inline constexpr std::size_t kMaxBatchWorkers = 16;
 

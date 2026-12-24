@@ -13,6 +13,25 @@ using fsus::test::require;
 
 namespace {
 
+void test_reactor_locality_probes() {
+    const auto cpus = sys::process_affinity_cpus();
+#if defined(__linux__)
+    if (sys::thread_affinity_available()) {
+        check(!cpus.empty(), "Affinity probe succeeds only with a non-empty process CPU mask");
+    }
+#else
+    check(cpus.empty(), "Non-Linux platforms report an empty affinity mask");
+    check(!sys::thread_affinity_available(), "Non-Linux platforms report thread affinity unavailable");
+    check(!sys::socket_incoming_cpu_available(), "Non-Linux platforms report SO_INCOMING_CPU unavailable");
+    check(!sys::socket_busy_poll_available(), "Non-Linux platforms report SO_BUSY_POLL unavailable");
+#endif
+    (void)sys::socket_incoming_cpu_available();
+    (void)sys::socket_busy_poll_available();
+    sys::pin_current_thread_cpu(-1);
+    sys::set_socket_incoming_cpu(-1, 0);
+    sys::set_socket_busy_poll(-1, 50);
+}
+
 void test_event_poller_wake() {
     using namespace std::chrono_literals;
     using Poller = sys::EventPoller;
@@ -943,6 +962,7 @@ void test_lock_free_primitives_and_hot_paths() {
     std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA, PersistentCpuBatchPool, FlatIntMap)\n";
 }
 
+const fsus::test::Registrar reg_locality_probes{"concurrency", "reactor_locality_probes", fsus::test::Tier::Fast, test_reactor_locality_probes};
 const fsus::test::Registrar reg_poller_wake{"concurrency", "event_poller_wake", fsus::test::Tier::Fast, test_event_poller_wake};
 const fsus::test::Registrar reg_mpsc_in_place{"concurrency", "mpsc_in_place_lifetimes", fsus::test::Tier::Fast, test_mpsc_in_place_lifetimes};
 const fsus::test::Registrar reg_http_queue{"concurrency", "http_worker_queue", fsus::test::Tier::Fast, test_http_worker_queue};

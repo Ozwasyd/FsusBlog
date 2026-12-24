@@ -82,6 +82,8 @@ For protocol internals, budgets, and tuning details, see:
 | --- | --- | --- | --- |
 | `FSUSBLOG_DB_POOL_SIZE` | `32` | `1..128` | Pooled app connections (excludes dedicated lease and `LISTEN` connections); reserve headroom in PostgreSQL `max_connections` |
 | `FSUSBLOG_IO_THREADS` | `0` (auto) | `0..32` | Auto selects `clamp(cores, 2, 8)` `kqueue`/`epoll` reactors |
+| `FSUSBLOG_REACTOR_AFFINITY` | `auto` | `auto` \| bool | Startup enables Linux reactor pinning only when affinity probes succeed on a multi-CPU mask. Set `0` to keep the unbound scheduler. |
+| `FSUSBLOG_BUSY_POLL_US` | `auto` | `auto` \| `0..1000000` | Startup enables 50 µs NAPI busy-poll only when `SO_BUSY_POLL` succeeds on a multi-CPU mask. Set `0` to keep interrupt-driven `epoll`. Prefer/budget knobs are best-effort and never fail startup. |
 | `FSUSBLOG_WORK_THREADS` | `0` (auto) | `0..128` | Auto selects `clamp(cores * 2, 8, 32)` `general_work` threads (excludes fixed 4 `cold_work` + 3 `bulk_export_work` lanes) |
 | `FSUSBLOG_HTTP2` | `1` | bool | Shared-port `h2c` detection (`0` serves HTTP/1.1 + WS only) |
 | `FSUSBLOG_ADAPTIVE_TRANSPORT` | `1` | bool | Closed-loop `ServerPressureLevel` throttling, H2/QUIC BDP window auto-tuning, adaptive framing & idle timeouts |
