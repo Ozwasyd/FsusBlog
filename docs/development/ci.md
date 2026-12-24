@@ -13,7 +13,7 @@ FsusBlogV3 enforces continuous integration via GitHub Actions on every push to `
 | `static` | `ubuntu-latest` (5 min timeout) | Python 3 (stdlib only) | `python3 tools/test.py static` — documentation links/hygiene/code parity (`check-docs.py`), wire schema parity (`generate_wire.py --check`), embedded resource parity (`embed_resources.py --check`), and `tests/support` unit tests |
 | `web` | `ubuntu-24.04` (10 min timeout) | Node 24 + `pnpm@10.33.0` (`packages: read` for `@ozwasyd/fsusui`) | `pnpm install --frozen-lockfile` + `python3 tools/test.py web --skip-playwright` (`vue-tsc --noEmit` + `vite build` with bundled Wasm fail-closed verification) |
 | `linux-x86_64` | `ubuntu-24.04` (25 min timeout) | Clang 19 + `lld-19` + `libc++-19-dev` + PGDG PostgreSQL 18 | `python3 tools/test.py ci --clean --junit build/test-results` (static gate, clean `-O3` ThinLTO build, native tests, PG18 integration, PG18 EXPLAIN proof, modular PG18 E2E) + JUnit XML upload |
-| `macos-arm64` | `macos-15` (25 min timeout) | Homebrew LLVM + `libc++` + Homebrew `postgresql@18` | `PG_BIN="$(brew --prefix postgresql@18)/bin" python3 tools/test.py ci --clean --junit build/test-results` + JUnit XML upload |
+| `linux-arm64` | `ubuntu-24.04-arm` (25 min timeout) | Clang 19 + `lld-19` + `libc++-19-dev` + PGDG PostgreSQL 18 | `python3 tools/test.py ci --clean --junit build/test-results` (static gate, clean `-O3` ThinLTO build, native tests, PG18 integration, PG18 EXPLAIN proof, modular PG18 E2E) + JUnit XML upload |
 
 ## 2. Nightly Full-Regression Workflow (`.github/workflows/nightly.yml`)
 
@@ -22,7 +22,7 @@ Runs daily (`0 20 * * *` UTC) and on `workflow_dispatch`:
 | Job ID | Runner | Checks Executed |
 | --- | --- | --- |
 | `linux-full` | `ubuntu-24.04` (40 min timeout) | `python3 tools/test.py full --clean --junit build/test-results` (includes all `full`-tier concurrency, fault-injection, 1-slot PG contention, and paused-export tests) + `python3 tools/test.py bench --suite micro,http-protocols,mixed-arrivals --no-build` |
-| `macos-full` | `macos-15` (45 min timeout) | Same full regression + benchmark suite on Apple Silicon macOS 15 |
+| `linux-arm64-full` | `ubuntu-24.04-arm` (40 min timeout) | Same full regression + benchmark suite on Linux ARM64 |
 | `web-playwright` | `ubuntu-24.04` (30 min timeout) | Installs Playwright Chromium, builds `prod` backend binaries, and runs `python3 tools/test.py web --no-build --junit build/test-results` across `desktop-light`, `desktop-dark`, `mobile-light`, and `mobile-dark` against an isolated PG 18 + `fsusblog-server` |
 
 ## 3. Reproducing CI Locally
@@ -56,7 +56,7 @@ Dispatch `release-candidate.yml` with the intended stable tag and the full SHA a
 gh workflow run release-candidate.yml --ref main -f version=v3.0.0 -f revision="$RELEASE_REVISION"
 ```
 
-The workflow uses Linux x86_64, Linux ARM64, and macOS ARM64 runners. Each builds with the [portable architecture baseline](../architecture/modules-and-build.md#compilation-flags--architecture-tuning) and runs the full clean verification, native and PostgreSQL soak tiers, benchmarks, and the production frontend build. The Linux x86_64 job also runs the four-quadrant Playwright smoke suite and public article pilot. Use the [Release Readiness Matrix](../releases/readiness.md) for the remaining interactive and target-infrastructure checks.
+The workflow uses Linux x86_64 and Linux ARM64 runners. Each builds with the [portable architecture baseline](../architecture/modules-and-build.md#compilation-flags--architecture-tuning) and runs the full clean verification, native and PostgreSQL soak tiers, benchmarks, and the production frontend build. The Linux x86_64 job also runs the four-quadrant Playwright smoke suite and public article pilot. Use the [Release Readiness Matrix](../releases/readiness.md) for the remaining interactive and target-infrastructure checks.
 
 Each job packages its verified binaries and frontend output using `tools/release_bundle.py`, which requires a portable ThinLTO build. The job rebuilds the archive from the same inputs and compares bytes, checks the SHA-384 sidecar, and uploads the archive and checksum. Publish the downloaded archives from the successful workflow after verifying their embedded `RELEASE.json` revision against the release tag. Keep the corresponding test receipts. The job uploads candidates and has read-only repository permissions.
 

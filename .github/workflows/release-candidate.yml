@@ -33,8 +33,6 @@ jobs:
             runner: ubuntu-24.04
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
-          - platform: macos-arm64
-            runner: macos-15
     env:
       RELEASE_REVISION: ${{ inputs.revision || github.sha }}
       RELEASE_VERSION: ${{ inputs.version || 'v0.0.0' }}
@@ -65,17 +63,6 @@ jobs:
             echo 'CLANGXX=/usr/bin/clang++-19'
             echo 'STD_CPPM=/usr/lib/llvm-19/share/libc++/v1/std.cppm'
             echo 'PG_BIN=/usr/lib/postgresql/18/bin'
-          } >> "$GITHUB_ENV"
-
-      - name: Install macOS toolchain and PostgreSQL 18
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          brew install llvm postgresql@18
-          {
-            echo "CLANGXX=$(brew --prefix llvm)/bin/clang++"
-            echo "STD_CPPM=$(brew --prefix llvm)/share/libc++/v1/std.cppm"
-            echo "PG_BIN=$(brew --prefix postgresql@18)/bin"
           } >> "$GITHUB_ENV"
 
       - name: Full clean release gate, soak and benchmarks

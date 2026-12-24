@@ -6091,7 +6091,7 @@ bool AesGcmContext::xor_ctr_le32_polyval(
     _mm_storeu_si128(reinterpret_cast<__m128i*>(s_inout.data()), y);
     return true;
 #else
-    (void)init_ctr; (void)src; (void)dst; (void)len; (void)h_powers_1_to_8; (void)s_inout;
+    (void)init_ctr; (void)src; (void)dst; (void)len; (void)h_powers; (void)s_inout;
     return false;
 #endif
 }

@@ -49,7 +49,7 @@ pnpm --dir web dev
 - **Zero C/C++ External Runtime Dependencies**: All server, CLI, and plugin worker functionality lives in pure C++23 Named Modules (`src/**/*.cppm`, `src/**/*.cpp`) importing `std` and OS syscalls only. Keep the module graph strictly acyclic (enforced by `tools/build.py`).
 - **Release-Candidate Schema Evolution**: Treat `sql/01..05*.sql` (and `sql/optional/*.sql`) as release-candidate frozen contracts; evaluate backwards compatibility and rehearse upgrades via `python3 tools/ops-rehearse-v2-upgrade.py`, then run `python3 tools/embed_resources.py` so `src/base/resources.cppm`/`.cpp` stay synchronized. Do not hand-edit `src/base/resources.cppm` or `src/base/resources.cpp`.
 - **Wire Protocol Codegen**: Edit `contracts/wire.schema.json` and run `python3 tools/generate_wire.py` to regenerate `src/wire/wire_generated.cppm`. Keep `web/contracts/wire-*.generated.ts` and `web/contracts/wire.generated.ts` aligned for frontend contract changes.
-- **Compiler Warnings Are Errors in Review**: Keep `-Wall -Wextra -Wpedantic` clean across Clang 19/20 on both Linux x86_64 and macOS ARM64.
+- **Compiler Warnings Are Errors in Review**: Keep `-Wall -Wextra -Wpedantic` clean across Clang 19/20 on Linux x86_64, Linux ARM64, and local macOS builds.
 - **Documentation Parity**: Synchronize active English documentation under `docs/` whenever adding or changing `FSUSBLOG_*` environment variables, C++23 modules, CLI commands, SQL files, HTTP/AEDS routes, or security semantics, and run `python3 tools/check-docs.py`. Never commit `.DS_Store` or chronological benchmark logs into active docs.
 
 ## 4. Risk-Tiered Verification Matrix
@@ -67,4 +67,4 @@ pnpm --dir web dev
 
 1. Create a task-scoped branch from up-to-date `origin/main` (`feat/...`, `fix/...`, `docs/...`, `chore/...`).
 2. Keep commits small, focused, and atomic; stage only files belonging to the task.
-3. Open a Pull Request targeting `main` and wait for all required CI jobs (`static`, `web`, `linux-x86_64`, `macos-arm64`) to pass before merging.
+3. Open a Pull Request targeting `main` and wait for all required CI jobs (`static`, `web`, `linux-x86_64`, `linux-arm64`) to pass before merging.

@@ -89,7 +89,7 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
 - Base flags: `-std=c++23 -O3 -fomit-frame-pointer` and warnings `-Wall -Wextra -Wpedantic -Wno-unused-parameter`.
 - Linux adds `-stdlib=libc++ -pthread` (plus `-fexperimental-library` on Clang < 20 for `std::jthread`) and links with `lld` (`-fuse-ld=ld.lld-20|ld.lld-19|lld`) when ThinLTO is enabled.
 - Target ISA flags:
-  - Host-specific builds use `-mcpu=native` (ARM64) or `-march=native` (x86_64) by default.
+  - Host-specific builds use `-mcpu=native` (ARM64) or `-march=native` (x86_64) by default. If an ARM64 host reports no `__ARM_FEATURE_CRYPTO` under `-mcpu=native`, the build falls back to `-mcpu=apple-m1` on macOS or `-march=armv8-a+crc+crypto` on Linux.
   - Portable ARM64 builds use `-march=armv8-a+crc+crypto` (hardware AES, PMULL, SHA-256, CRC-32, NEON).
   - Portable x86_64 builds use `-march=x86-64 -msse4.2 -maes -mpclmul` (plus `-fno-plt` on Linux).
 - ThinLTO (`-flto=thin`) is enabled by default for cross-module inlining across C++23 named modules. The build records the flags, toolchain paths and a digest of Clang’s resolved target in `build/flags.stamp`. Moving a native build cache between CPUs with different instruction sets invalidates stale modules, objects and binaries even when the literal flag stays `-march=native` or `-mcpu=native`.
