@@ -8,7 +8,7 @@ permissions:
 jobs:
   paired:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 65
     env:
       CLANGXX: /usr/bin/clang++-19
       STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
@@ -29,61 +29,67 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
           sudo systemctl stop postgresql || true
-      - name: Pin and build native ThinLTO revisions
+      - name: Build exact baseline, candidate and two isolated candidates
         run: |
           set -euo pipefail
           lscpu
           clang++-19 --version
-          git worktree add --detach "$RUNNER_TEMP/a" 0e67c42
-          git worktree add --detach "$RUNNER_TEMP/b" 4613d097cbd7bb537dc8f1ed43523121eed3ff28
-          for d in a b; do
-            (cd "$RUNNER_TEMP/$d" && git rev-parse HEAD && python3 tools/build.py --native --targets prod,bench -j 4)
+          baseline=0e67c42a743e3535dc3879aa83edfab89fbb189f
+          candidate=4613d097cbd7bb537dc8f1ed43523121eed3ff28
+          git worktree add --detach "$RUNNER_TEMP/a" "$baseline"
+          for d in b h p; do git worktree add --detach "$RUNNER_TEMP/$d" "$candidate"; done
+          git show "$baseline:src/http_public/http2_connection.cpp" > "$RUNNER_TEMP/h/src/http_public/http2_connection.cpp"
+          for f in src/core/crypto.cpp src/core/pqc_keccak_kem.cpp src/core/pqc_mldsa.cpp; do
+            git show "$baseline:$f" > "$RUNNER_TEMP/p/$f"
           done
-      - name: Warm both builds
-        run: |
-          for d in a b; do
-            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite crc16,crc32,transport)
+          for d in a b h p; do
+            echo "BUILD $d"
+            (cd "$RUNNER_TEMP/$d" && git rev-parse HEAD && git diff --stat && python3 tools/build.py --native --targets prod,bench -j 4)
           done
-      - name: Prepare identical rate-aware benchmark fixtures
+      - name: Prepare identical rate-aware mixed fixture
         run: |
           set -euo pipefail
-          for d in a b; do
+          for d in a b p; do
             (cd "$RUNNER_TEMP/$d" && python3 - <<'PYFIX'
           from pathlib import Path
           p = Path('tests/bench/run_http_bench.py')
           s = p.read_text()
           assert 'import sys\n' in s and '        for index in range(args.drafts):\n' in s
-          p.write_text(s.replace('import sys\n', 'import sys\nimport time\n', 1).replace('        for index in range(args.drafts):\n', '        for index in range(args.drafts):\n            time.sleep(0.04)  # Pace setup below the unchanged 60/s command budget.\n', 1))
-          p = Path('tests/bench/bench_http_protocols.py')
-          s = p.read_text()
-          old = 'result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True)'
-          assert old in s
-          p.write_text(s.replace(old, 'result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)\n    if result.returncode:\n        from collections import Counter\n        received = Counter(row.split()[1] for row in result.stdout.splitlines() if len(row.split()) >= 2)\n        raise RuntimeError(f"curl exit={result.returncode}; HTTP statuses={received}; stderr={result.stderr[:500]}")', 1))
+          p.write_text(s.replace('import sys\n', 'import sys\nimport time\n', 1).replace('        for index in range(args.drafts):\n', '        for index in range(args.drafts):\n            time.sleep(0.04)\n', 1))
           PYFIX
             )
           done
-      - name: BAAB targeted reversal
+      - name: Interleaved transport and complete crypto operations
+        run: |
+          set -euo pipefail
+          # Use two distinct physical cores for client and server combined affinity.
+          cpus="$(lscpu -p=CPU,CORE,SOCKET | awk -F, '!/^#/ && !seen[$2 FS $3]++ {print $1}' | head -n 2 | paste -sd, -)"
+          echo "Affinity: $cpus"
+          [ "$(echo "$cpus" | tr -cd , | wc -c)" -eq 1 ]
+          i=0
+          for d in a b h p p h b a; do
+            i=$((i+1))
+            echo "TRANSPORT $i $d"
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$cpus" python3 tools/test.py bench --no-build --suite transport)
+            if [ "$d" != h ]; then
+              echo "CRYPTO $i $d"
+              (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite micro)
+            fi
+          done
+      - name: Isolate crypto contribution to production mixed arrivals
         run: |
           set -euo pipefail
           i=0
           rc=0
-          for d in b a a b; do
+          for d in a b p p b a; do
             i=$((i+1))
-            echo "MEASUREMENT $i $d"
+            echo "MIXED $i $d"
             pushd "$RUNNER_TEMP/$d" >/dev/null
-            git rev-parse HEAD
-            python3 tools/test.py bench --no-build --suite crc16,crc32,transport || rc=1
-            echo 'Scheduler before mixed arrivals:'
             head -n 1 /proc/stat
             cat /proc/pressure/cpu || true
-            vmstat 1 > "$RUNNER_TEMP/vmstat-$i.txt" & monitor=$!
             python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 100 --rps 50 --workers 16 --backlog 32 || rc=1
-            kill "$monitor" || true
-            wait "$monitor" 2>/dev/null || true
-            echo 'Scheduler after mixed arrivals:'
             head -n 1 /proc/stat
             cat /proc/pressure/cpu || true
-            cat "$RUNNER_TEMP/vmstat-$i.txt"
             popd >/dev/null
           done
           exit "$rc"
