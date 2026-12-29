@@ -801,7 +801,13 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
     std::uint8_t* dst = dst_buf.data();
 
 #if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
-    if (quads >= 16) {
+    // x86 SIMD stores exactly the decoded bytes, including its four-quad tail.
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    constexpr std::size_t simd_min_quads = 4;
+#else
+    constexpr std::size_t simd_min_quads = 16;
+#endif
+    if (quads >= simd_min_quads) {
         if (!detail::base64_decode_simd(dst, src, quads, url_safe)) [[unlikely]] return false;
         src += quads * 4;
         dst += quads * 3;
