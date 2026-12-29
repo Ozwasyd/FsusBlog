@@ -1,0 +1,32 @@
+name: Temporary CRC16 dispatch comparison
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [crc16-dispatch.py, crc16-dispatch-bench.cpp, .github/workflows/x86-crc16-regression.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record host and benchmark actual kernels
+        run: |
+          set -euo pipefail
+          lscpu
+          command -v clang++-19 || sudo apt-get install -y clang-19
+          python3 crc16-dispatch.py
+          for mode in native portable; do
+            if [[ "$mode" == native ]]; then flags=(-march=native); else flags=(-msse4.2 -mpclmul -maes); fi
+            echo "MODE $mode"
+            for name in baseline current leaf192 leaf512; do
+              clang++-19 -std=c++23 -O3 "${flags[@]}" -c /tmp/$name.cpp -o /tmp/$name.o
+              objdump -dC /tmp/$name.o | grep -A20 '<.*crc16_fold_x86_64(' | head -24 || true
+            done
+            clang++-19 -std=c++23 -O3 "${flags[@]}" crc16-dispatch-bench.cpp /tmp/{baseline,current,leaf192,leaf512}.o -o /tmp/crc16-bench
+            taskset -c 1 /tmp/crc16-bench
+          done
