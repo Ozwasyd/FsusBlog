@@ -34,9 +34,9 @@ jobs:
         run: |
           lscpu
           git rev-parse HEAD
-          git worktree add --detach ../baseline 4355971
+          git worktree add --detach ../baseline 0e67c42
       - name: Baseline benchmarks
         working-directory: ../baseline
-        run: python3 tools/test.py bench --clean --suite sha2,crc16,aead,http1,transport
+        run: python3 tools/test.py bench --clean --suite micro,crc32,image,http-protocols,mixed-arrivals,sha2,crc16,aead,http1,transport
       - name: Candidate benchmarks
-        run: python3 tools/test.py bench --clean --suite sha2,crc16,aead,http1,transport
+        run: python3 tools/test.py bench --clean --suite micro,crc32,image,http-protocols,mixed-arrivals,sha2,crc16,aead,http1,transport
