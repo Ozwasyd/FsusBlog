@@ -30,23 +30,9 @@ jobs:
           sudo systemctl stop postgresql || true
           clang++-19 --version
           /usr/lib/postgresql/18/bin/postgres --version
-      - name: Record host and prepare baseline
+      - name: Record host
         run: |
           lscpu
           git rev-parse HEAD
-          git worktree add --detach ../baseline 0e67c42
-      - name: Warmup A
-        working-directory: ../baseline
-        run: python3 tools/test.py bench --clean --suite micro,crc32,image,http-protocols,mixed-arrivals,sha2,crc16,aead,http1,transport
-      - name: Warmup B
-        run: python3 tools/test.py bench --clean --suite micro,crc32,image,http-protocols,mixed-arrivals,sha2,crc16,aead,http1,transport
-      - name: A1
-        working-directory: ../baseline
-        run: python3 tools/test.py bench --no-build --suite micro,crc32,image,http-protocols,mixed-arrivals,sha2,crc16,aead,http1,transport
-      - name: B1
-        run: python3 tools/test.py bench --no-build --suite micro,crc32,image,http-protocols,mixed-arrivals,sha2,crc16,aead,http1,transport
-      - name: B2
-        run: python3 tools/test.py bench --no-build --suite micro,crc32,image,http-protocols,mixed-arrivals,sha2,crc16,aead,http1,transport
-      - name: A2
-        working-directory: ../baseline
-        run: python3 tools/test.py bench --no-build --suite micro,crc32,image,http-protocols,mixed-arrivals,sha2,crc16,aead,http1,transport
+      - name: Portable clean full test
+        run: python3 tools/test.py full --clean --portable
