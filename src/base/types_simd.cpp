@@ -4,6 +4,10 @@ module;
 #include <arm_neon.h>
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
 #include <immintrin.h>
+#include <cpuid.h>
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
 #endif
 
 module fsus.types;
@@ -11,6 +15,51 @@ module fsus.types;
 import std;
 
 namespace fsus::detail {
+
+#if defined(__x86_64__)
+// Select one clock domain before starting any worker. Never calibrate by
+// sleeping, infer the rate from turbo frequency or change units mid-deadline.
+const std::uint64_t tsc_hz = []() noexcept -> std::uint64_t {
+#if defined(__linux__)
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !(d & (1u << 4)) || (c & (1u << 31))) return 0;
+    if (!__get_cpuid(0x80000007, &a, &b, &c, &d) || !(d & (1u << 8))) return 0;
+    if (!__get_cpuid(0x15, &a, &b, &c, &d) || !a || !b || !c) return 0;
+    const auto hz = std::uint64_t{c} * b / a;
+    if (hz < 100'000'000 || hz > 10'000'000'000ULL) return 0;
+    int mode{};
+    if (prctl(PR_GET_TSC, &mode) != 0 || mode != PR_TSC_ENABLE) return 0;
+    // The kernel checks cross-CPU synchronization and rejects unstable TSCs.
+    auto* file = std::fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "r");
+    if (!file) return 0;
+    char source[16]{};
+    const bool stable = std::fgets(source, sizeof source, file) && std::string_view(source) == "tsc\n";
+    std::fclose(file);
+    return stable ? hz : 0;
+#else
+    return 0;
+#endif
+}();
+
+__attribute__((target("avx2")))
+bool valid_text_avx2(std::string_view text, ByteRule rule) noexcept {
+    const auto limit = _mm256_set1_epi8(rule == ByteRule::Path ? 0x20 : 0x1f);
+    const auto del = _mm256_set1_epi8(0x7f);
+    while (text.size() >= 32) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(text.data()));
+        auto bad = _mm256_cmpeq_epi8(_mm256_max_epu8(v, limit), limit) | _mm256_cmpeq_epi8(v, del);
+        if (rule == ByteRule::FieldValue) bad &= ~_mm256_cmpeq_epi8(v, _mm256_set1_epi8('\t'));
+        if (rule == ByteRule::Path) bad |= _mm256_cmpeq_epi8(v, _mm256_set1_epi8('#'));
+        if (_mm256_movemask_epi8(bad)) return false;
+        text.remove_prefix(32);
+    }
+    for (unsigned char c : text) {
+        if (c == 0x7f || (c < 0x20 && !(rule == ByteRule::FieldValue && c == '\t'))) return false;
+        if (rule == ByteRule::Path && (c == ' ' || c == '#')) return false;
+    }
+    return true;
+}
+#endif
 
 namespace {
 
@@ -777,6 +826,23 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
     }
 }
 
+__attribute__((target("avx2")))
+static bool hex_blocks_avx2(std::uint8_t* dst, const std::uint8_t* src, std::size_t n, bool lower_only) noexcept {
+    for (std::size_t i = 0; i < n; i += 16) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + 2 * i));
+        const auto d = _mm256_sub_epi8(v, _mm256_set1_epi8('0'));
+        const auto f = _mm256_sub_epi8(lower_only ? v : v | _mm256_set1_epi8(32), _mm256_set1_epi8('a'));
+        const auto digit = _mm256_cmpeq_epi8(_mm256_min_epu8(d, _mm256_set1_epi8(9)), d);
+        const auto alpha = _mm256_cmpeq_epi8(_mm256_min_epu8(f, _mm256_set1_epi8(5)), f);
+        if (_mm256_movemask_epi8(alpha | digit) != -1) return false;
+        const auto nib = _mm256_blendv_epi8(d, _mm256_add_epi8(f, _mm256_set1_epi8(10)), alpha);
+        const auto words = _mm256_maddubs_epi16(nib, _mm256_set1_epi16(0x0110));
+        const auto out = _mm_packus_epi16(_mm256_castsi256_si128(words), _mm256_extracti128_si256(words, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), out);
+    }
+    return true;
+}
+
 bool from_hex_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t out_len, bool lower_only) noexcept {
     const __m128i kOff0 = _mm_set1_epi8(static_cast<char>('0' + 128));
     const __m128i kOffa = _mm_set1_epi8(static_cast<char>('a' + 128));
@@ -789,6 +855,10 @@ bool from_hex_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t out_l
     const __m128i kPackNib = _mm_set1_epi16(0x0110);
 
     std::size_t i = 0;
+    if (out_len >= 16 && has_avx2()) {
+        i = out_len & ~std::size_t{15};
+        if (!hex_blocks_avx2(dst, src, i, lower_only)) return false;
+    }
     for (; i + 8 <= out_len; i += 8) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 2));
         const __m128i is_dig = _mm_cmpgt_epi8(kLim10, _mm_sub_epi8(v, kOff0));
@@ -855,6 +925,51 @@ void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_tri
     }
 }
 
+__attribute__((target("avx2")))
+static bool base64_blocks_avx2(std::uint8_t* dst, const std::uint8_t* src, std::size_t quads, bool url_safe) noexcept {
+    const __m256i kOffA = _mm256_set1_epi8(static_cast<char>('A' + 128));
+    const __m256i kOffa = _mm256_set1_epi8(static_cast<char>('a' + 128));
+    const __m256i kOff0 = _mm256_set1_epi8(static_cast<char>('0' + 128));
+    const __m256i kLim26 = _mm256_set1_epi8(static_cast<char>(26 - 128));
+    const __m256i kLim10 = _mm256_set1_epi8(static_cast<char>(10 - 128));
+    const __m256i kA = _mm256_set1_epi8('A');
+    const __m256i ka26 = _mm256_set1_epi8('a' - 26);
+    const __m256i k052 = _mm256_set1_epi8(static_cast<char>(52 - '0'));
+    const __m256i kC62 = _mm256_set1_epi8(url_safe ? '-' : '+');
+    const __m256i kC63 = _mm256_set1_epi8(url_safe ? '_' : '/');
+    const __m256i kV62 = _mm256_set1_epi8(62);
+    const __m256i kV63 = _mm256_set1_epi8(63);
+    const __m256i kMul1 = _mm256_set1_epi32(0x01400140);
+    const __m256i kMul2 = _mm256_set1_epi32(0x00011000);
+    const __m256i kPack = _mm256_broadcastsi128_si256(_mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1));
+
+    for (std::size_t q = 0; q < quads; q += 8) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src));
+        const __m256i is_up = _mm256_cmpgt_epi8(kLim26, _mm256_sub_epi8(v, kOffA));
+        const __m256i is_lo = _mm256_cmpgt_epi8(kLim26, _mm256_sub_epi8(v, kOffa));
+        const __m256i is_dg = _mm256_cmpgt_epi8(kLim10, _mm256_sub_epi8(v, kOff0));
+        const __m256i is_62 = _mm256_cmpeq_epi8(v, kC62);
+        const __m256i is_63 = _mm256_cmpeq_epi8(v, kC63);
+        const __m256i valid = _mm256_or_si256(_mm256_or_si256(_mm256_or_si256(is_up, is_lo), _mm256_or_si256(is_dg, is_62)), is_63);
+        if (_mm256_movemask_epi8(valid) != -1) [[unlikely]] return false;
+        const __m256i vals = _mm256_or_si256(
+            _mm256_or_si256(_mm256_and_si256(is_up, _mm256_sub_epi8(v, kA)),
+                         _mm256_and_si256(is_lo, _mm256_sub_epi8(v, ka26))),
+            _mm256_or_si256(_mm256_and_si256(is_dg, _mm256_add_epi8(v, k052)),
+                         _mm256_or_si256(_mm256_and_si256(is_62, kV62), _mm256_and_si256(is_63, kV63))));
+        const __m256i merged = _mm256_maddubs_epi16(vals, kMul1);
+        const __m256i packed = _mm256_madd_epi16(merged, kMul2);
+        // Remove both four-byte holes without writing past the 24-byte output.
+        const auto bytes = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(packed, kPack),
+                                                       _mm256_setr_epi32(0,1,2,4,5,6,3,7));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm256_castsi256_si128(bytes));
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + 16), _mm256_extracti128_si256(bytes, 1));
+        src += 32;
+        dst += 24;
+    }
+    return true;
+}
+
 bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t quads, bool url_safe) noexcept {
     const __m128i kOffA = _mm_set1_epi8(static_cast<char>('A' + 128));
     const __m128i kOffa = _mm_set1_epi8(static_cast<char>('a' + 128));
@@ -873,6 +988,12 @@ bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
     const __m128i kPack = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
 
     std::size_t q = 0;
+    if (quads >= 8 && has_avx2()) {
+        q = quads & ~std::size_t{7};
+        if (!base64_blocks_avx2(dst, src, q, url_safe)) return false;
+        src += q * 4;
+        dst += q * 3;
+    }
     for (; q + 6 <= quads; q += 4) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
         const __m128i is_up = _mm_cmpgt_epi8(kLim26, _mm_sub_epi8(v, kOffA));
@@ -911,10 +1032,32 @@ bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
     return true;
 }
 
+template<bool Double>
+__attribute__((target("avx2")))
+static std::size_t crlf_avx2(const std::uint8_t* p, std::size_t len, std::size_t& i) noexcept {
+    const auto cr = _mm256_set1_epi8('\r');
+    const auto lf = _mm256_set1_epi8('\n');
+    for (; i + (Double ? 35 : 33) <= len; i += 32) {
+        auto hit = _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i)), cr)
+                 & _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 1)), lf);
+        if constexpr (Double) {
+            hit &= _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 2)), cr)
+                 & _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 3)), lf);
+        }
+        const auto mask = static_cast<unsigned>(_mm256_movemask_epi8(hit));
+        if (mask) return i + std::countr_zero(mask);
+    }
+    return std::string_view::npos;
+}
+
 std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {
     const auto* p = reinterpret_cast<const std::uint8_t*>(data);
     const __m128i cr = _mm_set1_epi8('\r');
     std::size_t i = 0;
+    if (len >= 35 && has_avx2()) {
+        const auto hit = crlf_avx2<true>(p, len, i);
+        if (hit != std::string_view::npos) return hit;
+    }
     while (i + 19 <= len) {
         const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
         const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 2));
@@ -938,6 +1081,10 @@ std::size_t find_crlf_simd(const char* data, std::size_t len) noexcept {
     const auto* p = reinterpret_cast<const std::uint8_t*>(data);
     const __m128i cr = _mm_set1_epi8('\r');
     std::size_t i = 0;
+    if (len >= 33 && has_avx2()) {
+        const auto hit = crlf_avx2<false>(p, len, i);
+        if (hit != std::string_view::npos) return hit;
+    }
     while (i + 17 <= len) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
         unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, cr)));

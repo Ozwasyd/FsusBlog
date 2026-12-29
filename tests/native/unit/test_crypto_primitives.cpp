@@ -180,6 +180,8 @@ void test_low_level_primitives_and_crypto() {
         for (int i = 0; i < 1000; ++i) hash.update(chunk);
         check(to_lower_hex(hash.finalize()) == expected, "SHA million-'a' NIST vector");
     };
+    check_repeated_blocks.operator()<crypto::Sha256>(
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
     check_repeated_blocks.operator()<crypto::Sha384>(
         "9d0e1809716474cb086e834e310a4a1ced149e9c00f24852"
         "7972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985");
@@ -456,6 +458,18 @@ void test_low_level_primitives_and_crypto() {
                   "Direct JSON quote_string/append_quoted_string matches stringify byte-for-byte");
         }
 
+        for (std::size_t lane = 0; lane <= 65; ++lane) {
+            const std::string pad(lane, 'x'), tail(64, 'y');
+            const auto raw = pad + "\xc3\xa9\n\"\\" + tail;
+            const auto quoted = "\"" + pad + "\xc3\xa9\\n\\\"\\\\" + tail + "\"";
+            const auto decoded = json::parse(quoted);
+            check(decoded && json::stringify(*decoded) == quoted && json::quote_string(raw) == quoted,
+                  "JSON string scans preserve UTF-8 and escaped runs at vector boundaries");
+            check(!json::parse("\"" + pad + "\x01" + tail + "\"") &&
+                  !json::parse("\"" + pad + "\xc3\\n" + tail + "\""),
+                  "JSON rejects control bytes and truncated UTF-8 before an escape");
+        }
+
         // Out-of-range/non-finite doubles in Value::as_i64 return fallback cleanly without float-to-int UB.
         const auto huge_doc = json::parse(R"({"big":1e300,"neg":-1e300,"ok":42.0})");
         check(huge_doc.has_value() &&
@@ -537,6 +551,22 @@ void test_low_level_primitives_and_crypto() {
         check(is_base64url_chars(b64u), "LUT is_base64url_chars valid");
         auto b64ud = base64url_decode(b64u);
         check(b64ud.has_value() && crypto::fixed_time_equals(*b64ud, sub), "LUT base64url roundtrip");
+    }
+    // In both 128-bit halves of a wide load, reject the wrong alphabet,
+    // embedded padding, high bytes and uppercase in canonical lowercase hex.
+    for (std::size_t lane = 0; lane < 65; ++lane) {
+        std::string value(80, 'a');
+        value[lane] = 'F';
+        check(!from_hex(value, true) && from_hex(value, false), "Hex case policy at each byte position");
+        value[lane] = '+';
+        check(base64_decode(value) && !base64url_decode(value), "Reject standard alphabet in Base64url");
+        value[lane] = '_';
+        check(base64url_decode(value) && !base64_decode(value), "Reject URL alphabet in standard Base64");
+        for (char c : {'=', '\x7f', static_cast<char>(0x80), static_cast<char>(0xff)}) {
+            value[lane] = c;
+            check(!base64_decode(value) && !base64url_decode(value) && !from_hex(value),
+                  "Reject invalid Base64 and hex bytes at any offset");
+        }
     }
     check(!from_hex("zz", false).has_value() && !from_hex("AB", true).has_value(), "LUT from_hex rejects invalid");
     check(!base64_decode("@@@@").has_value() && !base64url_decode("abc+").has_value(), "LUT base64_decode rejects invalid");
