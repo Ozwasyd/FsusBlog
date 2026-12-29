@@ -73,7 +73,8 @@ jobs:
                           try: data[name] = (root/name).read_text()
                           except OSError as exc: data[name] = str(exc)
                       return data
-                  before = snap()\n                  client_cpu_start = time.process_time()
+                  before = snap()
+                  client_cpu_start = time.process_time()
                   duration = len(workload)/args.rps + 2
                   perf = os.environ.get("PERF_BIN","")
                   work = pathlib.Path(os.environ["RUNNER_TEMP"])
@@ -95,7 +96,8 @@ jobs:
           marker='        print("Mixed fixed arrivals: "'
           assert marker in s
           after = r'''
-                  after = snap()\n                  print("Client CPU seconds:",time.process_time()-client_cpu_start,flush=True)
+                  after = snap()
+                  print("Client CPU seconds:",time.process_time()-client_cpu_start,flush=True)
                   print("Profile process baseline:",json.dumps(before),flush=True)
                   print("Profile process final:",json.dumps(after),flush=True)
                   for name,proc,out in procs:
