@@ -123,7 +123,7 @@ jobs:
           set -euo pipefail
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 tools/build.py --${{ matrix.mode }} --targets native-tests -j 4)
-            for test in crypto.low_level_primitives_and_crypto concurrency.lock_free_primitives; do
+            for test in crypto.low_level_primitives concurrency.lock_free_primitives; do
               "$RUNNER_TEMP/$d/build/bin/fsusblog-test-native" --filter "$test"
             done
           done
