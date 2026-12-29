@@ -1,0 +1,137 @@
+name: Temporary ML-DSA isolated transform acceptance
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [.github/workflows/x86-mldsa-isolate.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [portable]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+      PG_BIN: /usr/lib/postgresql/18/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install toolchain and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
+          sudo systemctl stop postgresql || true
+      - name: Prepare four isolated transform variants
+        run: |
+          set -euo pipefail
+          lscpu
+          clang++-19 --version
+          git show 4613d097cbd7bb537dc8f1ed43523121eed3ff28:src/core/pqc_mldsa.cpp > "$RUNNER_TEMP/previous.cpp"
+          for d in a f i b; do
+            git worktree add --detach "$RUNNER_TEMP/$d" 20fda3cb1dfdea330da410ec4a3932ab48da97c7
+            (cd "$RUNNER_TEMP/$d" && VARIANT="$d" python3 - <<'PY'
+          import os
+          from pathlib import Path
+          mode = os.environ['VARIANT']
+          p = Path('src/core/pqc_mldsa.cpp')
+          baseline = p.read_text()
+          old = Path(os.environ['RUNNER_TEMP'], 'previous.cpp').read_text()
+          start = old.index('#if defined(__x86_64__)\ninline bool dsa_has_ifma()')
+          end = old.index('\nvoid dsa_poly_ntt(', start)
+          block = old[start:end]
+          fwd = ['    if (dsa_has_ifma()) return dsa_ntt_ifma<false>(a, a);\n',
+                 '    if (dsa_has_ifma()) return dsa_ntt_ifma<false>(dst, src);\n']
+          inv = ['    if (dsa_has_ifma()) return dsa_ntt_ifma<true>(a, a);\n']
+          stripped = old[:start] + old[end+1:]
+          for line in fwd + inv:
+              assert stripped.count(line) == 1
+              stripped = stripped.replace(line, '')
+          assert stripped == baseline
+          if mode != 'a':
+              candidate = old
+              for line in (inv if mode == 'f' else fwd if mode == 'i' else []):
+                  candidate = candidate.replace(line, '')
+              p.write_text(candidate)
+          p = Path('tests/bench/native_microbench.cpp')
+          s = p.read_text()
+          marker = 'void run_h2_upload_benchmarks() {'
+          assert s.count(marker) == 1
+          code = r'''
+          void run_dsa_transform_benchmarks() {
+              std::array<std::uint8_t, 32> seed{}, rnd{};
+              seed[0] = 0x42;
+              const auto kp = pqc::ml_dsa_65_keygen_internal(seed);
+              pqc::MlDsa65SigningContext sign;
+              pqc::MlDsa65VerifyContext verify;
+              if (!sign.init_from_sk(kp.sk.cspan()) || !verify.init_from_pk(kp.pk))
+                  throw std::runtime_error("MLDSA benchmark context failed");
+              std::array<std::uint8_t, 384> msg{};
+              std::array<std::uint8_t, pqc::kMlDsa65SigBytes> sig{}, full{};
+              constexpr unsigned count = 512;
+              std::int64_t sign_ns = 0, full_ns = 0, verify_ns = 0;
+              std::uint64_t checksum = 14695981039346656037ULL;
+              for (unsigned n = 0; n < count + 16; ++n) {
+                  msg[0] = static_cast<std::uint8_t>(n);
+                  msg[1] = static_cast<std::uint8_t>(n >> 8);
+                  rnd[0] = static_cast<std::uint8_t>(n * 19);
+                  rnd[1] = static_cast<std::uint8_t>(n >> 8);
+                  auto before = monotonic_ns();
+                  const bool ok = sign.sign_internal(msg, {}, rnd, sig);
+                  if (n >= 16) sign_ns += monotonic_ns() - before;
+                  before = monotonic_ns();
+                  const bool full_ok = pqc::ml_dsa_65_sign_internal(kp.sk.cspan(), msg, {}, rnd, full);
+                  if (n >= 16) full_ns += monotonic_ns() - before;
+                  if (!ok || !full_ok || full != sig)
+                      throw std::runtime_error("MLDSA deterministic signer mismatch");
+                  before = monotonic_ns();
+                  const bool valid = verify.verify(msg, sig);
+                  if (n >= 16) verify_ns += monotonic_ns() - before;
+                  if (!valid) throw std::runtime_error("MLDSA verification mismatch");
+                  for (auto c : sig) {
+                      checksum ^= c;
+                      checksum *= 1099511628211ULL;
+                  }
+              }
+              std::cout << std::format("DSAVariants n={} sign={:.2f} full={:.2f} verify={:.2f} ns/op checksum={}\n",
+                  count, double(sign_ns) / count, double(full_ns) / count, double(verify_ns) / count, checksum);
+          }
+
+          '''
+          s = s.replace(marker, code + marker, 1)
+          marker = '        if (std::string_view(argv[i]) == "--h2-upload") {'
+          assert s.count(marker) == 1
+          p.write_text(s.replace(marker, '        if (std::string_view(argv[i]) == "--dsa-transform") {\n            run_dsa_transform_benchmarks();\n            return 0;\n        }\n' + marker, 1))
+          PY
+            )
+          done
+      - name: Build and validate each variant
+        run: |
+          set -euo pipefail
+          for d in a f i b; do
+            echo "BUILD $d"
+            (cd "$RUNNER_TEMP/$d" && git diff --stat && python3 tools/build.py --${{ matrix.mode }} --targets prod,bench,native-tests -j 4)
+            "$RUNNER_TEMP/$d/build/bin/fsusblog-test-native" --filter pqc.post_and_acvp_kats
+          done
+      - name: Compare deterministic signing and verification
+        run: |
+          set -euo pipefail
+          cpu="$(lscpu -p=CPU,CORE,SOCKET | awk -F, '!/^#/ {print $1;exit}')"
+          for d in a f i b; do
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$cpu" build/bin/fsusblog-bench-native --dsa-transform)
+          done
+          for d in a f i b b i f a f b a i i a b f; do
+            echo "MEASUREMENT $d"
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$cpu" build/bin/fsusblog-bench-native --dsa-transform)
+          done
