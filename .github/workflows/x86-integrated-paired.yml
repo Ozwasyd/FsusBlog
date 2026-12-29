@@ -42,7 +42,7 @@ jobs:
       - name: Warm both builds
         run: |
           for d in a b; do
-            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite crc16,sha2,http1,transport)
+            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite crc16,crc32,transport)
           done
       - name: Prepare identical rate-aware benchmark fixtures
         run: |
@@ -62,20 +62,28 @@ jobs:
           PYFIX
             )
           done
-      - name: ABBA integrated comparison
+      - name: BAAB targeted reversal
         run: |
           set -euo pipefail
           i=0
           rc=0
-          for d in a b b a; do
+          for d in b a a b; do
             i=$((i+1))
             echo "MEASUREMENT $i $d"
             pushd "$RUNNER_TEMP/$d" >/dev/null
             git rev-parse HEAD
-            python3 tools/test.py bench --no-build --suite crc16,crc32,sha2,aead,image,http1,transport || rc=1
-            # 96 is the fixture default; the unmodified shared per-IP budget is 400/s.
-            python3 tests/bench/run_http_bench.py --mode http-protocols --no-build --count 96 --pairs 9 --parallel 8 || rc=1
+            python3 tools/test.py bench --no-build --suite crc16,crc32,transport || rc=1
+            echo 'Scheduler before mixed arrivals:'
+            head -n 1 /proc/stat
+            cat /proc/pressure/cpu || true
+            vmstat 1 > "$RUNNER_TEMP/vmstat-$i.txt" & monitor=$!
             python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 100 --rps 50 --workers 16 --backlog 32 || rc=1
+            kill "$monitor" || true
+            wait "$monitor" 2>/dev/null || true
+            echo 'Scheduler after mixed arrivals:'
+            head -n 1 /proc/stat
+            cat /proc/pressure/cpu || true
+            cat "$RUNNER_TEMP/vmstat-$i.txt"
             popd >/dev/null
           done
           exit "$rc"
