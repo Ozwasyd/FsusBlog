@@ -1,0 +1,67 @@
+name: Temporary Base64 Haswell failure isolation
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [.github/workflows/x86-base64-haswell-isolation.yml]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install compiler and emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev qemu-user
+          clang++-19 --version
+          qemu-x86_64 --version
+      - name: Build baseline and instrumented candidate
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/a" 20fda3cb1dfdea330da410ec4a3932ab48da97c7
+          git worktree add --detach "$RUNNER_TEMP/b" 8d217c15593eed4b6bf5214e7fb96b1f25a5940c
+          (cd "$RUNNER_TEMP/b" && python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tests/native/unit/test_crypto_primitives.cpp')
+          s = p.read_text()
+          marker = '        // Exact-size guarded input and independent scalar alphabet reference'
+          assert marker in s
+          s = s.replace(marker, '        std::cerr << "BEGIN GUARD ENCODE\\n";\n' + marker, 1)
+          marker = '                        check(base64_encode(std::span<const std::uint8_t>(p, len), url_safe, pad) == expected,'
+          assert marker in s
+          s = s.replace(marker, '                        std::cerr << "GUARD ENCODE len=" << len << " end=" << at_end << " url=" << url_safe << " pad=" << pad << "\\n";\n' + marker, 1)
+          marker = '        // Exercise exact input and output bounds across SIMD block transitions.'
+          assert marker in s
+          s = s.replace(marker, '        std::cerr << "END GUARD ENCODE\\n";\n' + marker, 1)
+          p.write_text(s)
+          PY
+          )
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && python3 tools/build.py --portable --targets native-tests -j 4)
+          done
+      - name: Run paired CPU floor tests and record failure location
+        run: |
+          set -uo pipefail
+          ulimit -c 0
+          failed=0
+          for cpu in Westmere Haswell; do
+            for d in a b; do
+              for test in crypto.low_level_primitives crypto.phase4_fast_paths_parity; do
+                log="$RUNNER_TEMP/$cpu-$d-$test.log"
+                qemu-x86_64 -cpu "$cpu" "$RUNNER_TEMP/$d/build/bin/fsusblog-test-native" --filter "$test" > "$log" 2>&1
+                rc=$?
+                echo "RESULT $cpu $d $test exit=$rc"
+                tail -n 14 "$log"
+                if [ "$rc" -ne 0 ]; then failed=1; fi
+              done
+            done
+          done
+          exit "$failed"
