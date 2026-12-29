@@ -1,4 +1,4 @@
-name: Temporary SHA-512 codegen and noise controls
+name: Temporary refined SHA-512 dispatch acceptance
 on:
   push:
     branches: [perf/x86-comparison]
@@ -39,7 +39,7 @@ jobs:
           lscpu
           clang++-19 --version
           git worktree add --detach "$RUNNER_TEMP/a" 20fda3cb1dfdea330da410ec4a3932ab48da97c7
-          git worktree add --detach "$RUNNER_TEMP/b" 917e5b32c3d68b100fae33d1b8893d59c3497f18
+          git worktree add --detach "$RUNNER_TEMP/b" 658ebe839bec9c61215904e53e57d12dbe386827
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
           from pathlib import Path
@@ -88,7 +88,7 @@ jobs:
                       name = match[2]
                       if any(k in name for k in ('crc16','8markdown','p256_sign_p1363','p256_scalar_mul_g_ct','sha512_compress')):
                           active = []
-                          result[name] = active
+                          result[name] = (int(match[1],16), active)
                       continue
                   if active is not None and ':' in line:
                       ins = line.partition(':')[2].partition('#')[0].strip()
@@ -102,9 +102,12 @@ jobs:
           counts = collections.Counter()
           for name in sorted(a.keys() | b.keys()):
               kind = 'sha512' if 'sha512_compress' in name else 'crc16' if 'crc16' in name else 'markdown' if '8markdown' in name else 'P256'
-              m,n = a.get(name,[]),b.get(name,[])
+              addr_a,m = a.get(name,(0,[]))
+              addr_b,n = b.get(name,(0,[]))
               same = m == n
               counts[kind,same] += 1
+              if 'render_safe_html' in name or 'render_inlines_complex' in name or 'fold_crc16_blocks' in name:
+                  print('LAYOUT',kind,name,hex(addr_a),hex(addr_b),addr_a%64,addr_b%64,len(m),len(n))
               if not same:
                   print('CODE',kind,name,len(m),len(n),'different')
                   for i,(x,y) in enumerate(zip(m,n)):
