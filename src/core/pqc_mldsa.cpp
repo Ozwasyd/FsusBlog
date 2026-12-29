@@ -5,6 +5,7 @@ module;
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#include <cpuid.h>
 #endif
 #if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA3)
 #if defined(__APPLE__)
@@ -263,11 +264,158 @@ constexpr DsaTables kDsaTbl = build_dsa_tables();
     return r;
 }
 
+#if defined(__x86_64__)
+inline bool dsa_has_ifma() noexcept {
+    // Full signing/verification improved on Intel family 6 model 0xAD.
+    // The same IFMA kernels were slower on the tested AMD host. Default
+    // unknown microarchitectures to the established AVX2/scalar paths.
+    static const bool enabled = []() noexcept {
+        __builtin_cpu_init();
+        if (!__builtin_cpu_supports("avx512f") ||
+            !__builtin_cpu_supports("avx512ifma")) return false;
+        unsigned a, b, c, d;
+        if (!__get_cpuid(0, &a, &b, &c, &d) ||
+            b != 0x756e6547u || d != 0x49656e69u || c != 0x6c65746eu) return false;
+        if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+        const auto family = (a >> 8) & 0xfu;
+        const auto model = ((a >> 4) & 0xfu) | ((a >> 12) & 0xf0u);
+        return family == 6u && model == 0xadu;
+    }();
+    return enabled;
+}
+
+// Signed Montgomery reduction with a biased, unsigned IFMA correction.
+// For t = signed_low32(x*z*qinv), the low 52 bits of m are
+// (t + 2^31) << 20. Subtracting the high product with q cancels the
+// identical bias on x*z. The two products have the same low 32 bits.
+__attribute__((target("avx512f,avx512ifma"), always_inline))
+inline __m512i dsa_mul_ifma(__m512i x, __m512i z, __m512i zinv) noexcept {
+    const auto m = _mm512_madd52lo_epu64(_mm512_set1_epi64(1LL << 51), x, _mm512_slli_epi64(zinv, 20));
+    const auto hi = _mm512_madd52hi_epu64(_mm512_setzero_si512(), m, _mm512_set1_epi64(kDsaQ));
+    const auto product = _mm512_add_epi64(_mm512_mul_epi32(x, z), _mm512_set1_epi64(std::int64_t{kDsaQ} << 31));
+    return _mm512_sub_epi64(_mm512_srai_epi64(product, 32), hi);
+}
+
+template<int Len, bool Inverse>
+__attribute__((target("avx512f,avx512ifma"), always_inline))
+inline void dsa_stage(__m512i (&rows)[16], int half) noexcept {
+    constexpr auto& zetas = Inverse ? kDsaTbl.inv_zetas : kDsaTbl.zetas;
+    constexpr auto& inverses = Inverse ? kDsaTbl.inv_zetas_qinv : kDsaTbl.zetas_qinv;
+    constexpr int base = Inverse ? 256 - 256 / Len : 128 / Len;
+    constexpr int step = Len < 8 ? 8 : Len;
+    // The final three short layers pack several independent butterflies in
+    // each vector. Indices and twiddles depend only on the public layer.
+    static constexpr auto idx = [] {
+        std::array<std::array<std::int64_t, 8>, 4> v{};
+        for (int i = 0; i < 8; ++i) {
+            // A short layer consumes its predecessor's packed pairs directly.
+            constexpr int prev = Inverse ? Len / 2 : Len * 2;
+            const auto packed = [](int j) {
+                if constexpr (prev == 0 || prev >= 8) return j;
+                else return (j / prev % 2) * 8 + j / (2 * prev) * prev + j % prev;
+            };
+            const int j = i / Len * 2 * Len + i % Len;
+            v[0][i] = packed(j);
+            v[1][i] = packed(j + Len);
+            v[2][i] = (i / Len % 2) * 8 + i / (2 * Len) * Len + i % Len;
+            v[3][i] = v[2][i] + 4;
+        }
+        return v;
+    }();
+    #pragma clang loop unroll(full)
+    for (int n = 0; n < 64; n += 8) {
+        const int i = half * 64 + n;
+        const int j = (n / step * 2 * step + n % step) / 8;
+        const auto lo = rows[j], hi = rows[j + step / 8];
+        __m512i z, zi, a = lo, b = hi;
+        if constexpr (Len < 8) {
+            a = _mm512_permutex2var_epi64(lo, _mm512_loadu_si512(idx[0].data()), hi);
+            b = _mm512_permutex2var_epi64(lo, _mm512_loadu_si512(idx[1].data()), hi);
+            static constexpr auto factors = [] {
+                std::array<std::array<std::int32_t, 128>, 2> t{};
+                for (int n = 0; n < 128; ++n) {
+                    const int k = base + n / Len;
+                    t[0][n] = Inverse ? kDsaTbl.inv_zetas[k] : kDsaTbl.zetas[k];
+                    t[1][n] = Inverse ? kDsaTbl.inv_zetas_qinv[k] : kDsaTbl.zetas_qinv[k];
+                }
+                return t;
+            }();
+            z = _mm512_cvtepi32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(factors[0].data() + i)));
+            zi = _mm512_cvtepi32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(factors[1].data() + i)));
+        } else {
+            z = _mm512_set1_epi64(zetas[base + i / Len]);
+            zi = _mm512_set1_epi64(inverses[base + i / Len]);
+        }
+        if constexpr (Inverse) {
+            const auto diff = _mm512_sub_epi64(a, b);
+            a = _mm512_add_epi64(a, b);
+            b = dsa_mul_ifma(diff, z, zi);
+        } else {
+            const auto m = dsa_mul_ifma(b, z, zi);
+            b = _mm512_sub_epi64(a, m);
+            a = _mm512_add_epi64(a, m);
+        }
+        auto u = a, v = b;
+        if constexpr (Len == (Inverse ? 4 : 1)) {
+            u = _mm512_permutex2var_epi64(a, _mm512_loadu_si512(idx[2].data()), b);
+            v = _mm512_permutex2var_epi64(a, _mm512_loadu_si512(idx[3].data()), b);
+        }
+        rows[j] = u;
+        rows[j + step / 8] = v;
+    }
+}
+
+template<bool Inverse>
+__attribute__((target("avx512f,avx512ifma")))
+void dsa_ntt_ifma(std::int32_t* dst, const std::int32_t* src) noexcept {
+    // The outermost butterflies span both halves. Keep each independent
+    // 128-coefficient half in widened lanes for the remaining seven layers.
+    auto outer = [](std::int32_t* out, const std::int32_t* in) __attribute__((target("avx512f,avx512ifma"), always_inline)) {
+        for (int i = 0; i < 128; i += 8) {
+            auto a = _mm512_cvtepi32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i)));
+            auto b = _mm512_cvtepi32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i + 128)));
+            if constexpr (Inverse) {
+                const auto d = _mm512_sub_epi64(a, b);
+                a = dsa_mul_ifma(_mm512_add_epi64(a, b), _mm512_set1_epi64(kDsaTbl.inv_zetas[255]),
+                                 _mm512_set1_epi64(kDsaTbl.inv_zetas_qinv[255]));
+                b = dsa_mul_ifma(d, _mm512_set1_epi64(kDsaTbl.inv_zetas[254]),
+                                 _mm512_set1_epi64(kDsaTbl.inv_zetas_qinv[254]));
+            } else {
+                const auto m = dsa_mul_ifma(b, _mm512_set1_epi64(kDsaTbl.zetas[1]), _mm512_set1_epi64(kDsaTbl.zetas_qinv[1]));
+                b = _mm512_sub_epi64(a, m);
+                a = _mm512_add_epi64(a, m);
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm512_cvtepi64_epi32(a));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i + 128), _mm512_cvtepi64_epi32(b));
+        }
+    };
+    if constexpr (!Inverse) outer(dst, src);
+    #pragma clang loop unroll(disable)
+    for (int h = 0; h < 2; ++h) {
+        __m512i rows[16];
+        for (int j = 0; j < 16; ++j)
+            rows[j] = _mm512_cvtepi32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                (Inverse ? src : dst) + h * 128 + j * 8)));
+        dsa_stage<Inverse ? 1 : 64, Inverse>(rows, h);
+        dsa_stage<Inverse ? 2 : 32, Inverse>(rows, h);
+        dsa_stage<Inverse ? 4 : 16, Inverse>(rows, h);
+        dsa_stage<8, Inverse>(rows, h);
+        dsa_stage<Inverse ? 16 : 4, Inverse>(rows, h);
+        dsa_stage<Inverse ? 32 : 2, Inverse>(rows, h);
+        dsa_stage<Inverse ? 64 : 1, Inverse>(rows, h);
+        for (int j = 0; j < 16; ++j)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + h * 128 + j * 8), _mm512_cvtepi64_epi32(rows[j]));
+    }
+    if constexpr (Inverse) outer(dst, dst);
+}
+#endif
+
 void dsa_poly_ntt(std::int32_t a[256]) noexcept {
 #if defined(__aarch64__)
     fsus_mldsa_ntt_arm64(a, kDsaTbl.zetas.data(), kDsaTbl.zetas_qinv.data());
 #else
 #if defined(__x86_64__)
+    if (dsa_has_ifma()) return dsa_ntt_ifma<false>(a, a);
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_ntt_avx2(a, kDsaTbl.zetas.data());
         return;
@@ -292,6 +440,7 @@ void dsa_poly_invntt(std::int32_t a[256]) noexcept {
     fsus_mldsa_invntt_arm64(a, kDsaTbl.inv_zetas.data(), kDsaTbl.inv_zetas_qinv.data());
 #else
 #if defined(__x86_64__)
+    if (dsa_has_ifma()) return dsa_ntt_ifma<true>(a, a);
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_invntt_avx2(a, kDsaTbl.inv_zetas.data());
         return;
@@ -336,6 +485,7 @@ void dsa_poly_ntt_out(std::int32_t dst[256], const std::int32_t src[256]) noexce
     fsus_mldsa_ntt_out_arm64(dst, src, kDsaTbl.zetas.data(), kDsaTbl.zetas_qinv.data());
 #else
 #if defined(__x86_64__)
+    if (dsa_has_ifma()) return dsa_ntt_ifma<false>(dst, src);
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_ntt_out_avx2(dst, src, kDsaTbl.zetas.data());
         return;
