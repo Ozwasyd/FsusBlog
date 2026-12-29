@@ -11,6 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         mode: [portable, native]
+        sample: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -38,8 +39,8 @@ jobs:
           set -euo pipefail
           lscpu
           clang++-19 --version
-          git worktree add --detach "$RUNNER_TEMP/a" 20fda3cb1dfdea330da410ec4a3932ab48da97c7
-          git worktree add --detach "$RUNNER_TEMP/b" fa26948688a08228f415ea7fb02eb3e3b0c4b8cd
+          git worktree add --detach "$RUNNER_TEMP/a" b9cb1bc744dc308f7f13de2e80c8734d8d424094
+          git worktree add --detach "$RUNNER_TEMP/b" 9fcc896ee7eaa65aa02ba11df7ea44936ae2a3bf
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
           from pathlib import Path
@@ -70,6 +71,7 @@ jobs:
           done
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
+          from pathlib import Path
           p = Path('tests/bench/native_microbench.cpp')
           s = p.read_text()
           marker = 'void run_h2_upload_benchmarks() {'
