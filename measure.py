@@ -25,6 +25,7 @@ def variant(name,s,num=512):
  calls+=f'    run("{name}",{name});\n'
 for kind,src in [('old',sha(base)),('pair',sha(current))]:
  for tgt in ['avx2,bmi2','avx2,bmi2,bmi','avx2,bmi2,bmi,avx512vl,avx512f']:
+    if 'avx512' in tgt and 'avx512vl' not in Path('/proc/cpuinfo').read_text(): continue
     v=src.replace('avx2,bmi2',tgt)
     for rnd in ['original','first','early','asm','asm2']:
         w=v
@@ -36,7 +37,7 @@ for kind,src in [('old',sha(base)),('pair',sha(current))]:
             w=v.replace('const std::uint64_t t1_ = (rh) + s1_ + ch_ + (wki);','std::uint64_t w_ = (rh) + (wki); asm("" : "+r"(w_)); const std::uint64_t t1_ = w_ + ch_ + s1_;')
             if rnd=='asm2':w=w.replace('((ra) & (rb)) ^ ((ra) & (rc)) ^ ((rb) & (rc))','((ra) & (rb)) | (((ra) | (rb)) & (rc))')
         variant(kind+'_'+str(len(tgt))+'_'+rnd,w)
-for name,src in [('old256',base),('new256',current)]:
+for name,src in [('old256',base),('new256',current)] if 'sha_ni' in Path('/proc/cpuinfo').read_text() else []:
  for ext in ['',',avx',',avx2']:
     variant(name+str(len(ext)),sha256(src).replace('sha,sse4.1','sha,sse4.1'+ext),256)
 code+='''
