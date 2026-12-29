@@ -1,0 +1,44 @@
+name: Temporary x86 acceptance
+on:
+  push:
+    branches: [skydive/x86-accept-20261229]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+      PG_BIN: /usr/lib/postgresql/18/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install toolchain and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
+          sudo systemctl stop postgresql || true
+          clang++-19 --version
+          /usr/lib/postgresql/18/bin/postgres --version
+      - name: Record host and prepare baseline
+        run: |
+          lscpu
+          git rev-parse HEAD
+          git worktree add --detach ../baseline 4355971
+      - name: Candidate clean full test
+        run: python3 tools/test.py full --clean
+      - name: Baseline benchmarks
+        working-directory: ../baseline
+        run: python3 tools/test.py bench --clean --suite micro,crc32,image,http-protocols,mixed-arrivals
+      - name: Candidate benchmarks
+        run: python3 tools/test.py bench --clean --suite micro,crc32,image,http-protocols,mixed-arrivals

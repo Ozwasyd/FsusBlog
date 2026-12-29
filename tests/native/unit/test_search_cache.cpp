@@ -75,6 +75,33 @@ void check_snippet_window_boundaries() {
     check(mixed.page_hits[0].snippet_field == wire::PublicSearchSnippetField::Body &&
           mixed.page_hits[0].highlights == std::vector<wire::PublicSearchHighlight>{{7, 12}, {15, 21}},
           "Adjacent ASCII+CJK words produce exact UTF-16 highlight spans without ASCII fast-path corruption");
+
+    const auto term = std::string(32, 'A') + "29";
+    const auto lowered = std::string(32, 'a') + "29";
+    set_revision_text(mixed_docs[0], "Wide ASCII", term + "\t" + std::string(30, '.') + "\r\nneedle", {});
+    mixed_engine.build(2, mixed_docs, false, false);
+    const auto wide = mixed_engine.search_page(lowered + " needle", {}, {}, false, 0, 1);
+    require(wide.page_hits.size() == 1, "Fold ASCII letters while keeping digits across a vector boundary");
+    // Markdown extraction normalizes CRLF to one newline and appends a final newline.
+    check(wide.page_hits[0].snippet == term + " " + std::string(30, '.') + " needle " &&
+        wide.page_hits[0].highlights == std::vector<wire::PublicSearchHighlight>{{0, 34}, {66, 72}},
+        "Body snippet offsets refer to extracted text");
+    set_revision_text(mixed_docs[0], "Wide ASCII", {}, term + "\t" + std::string(30, '.') + "\r\nneedle");
+    mixed_engine.build(3, mixed_docs, false, false);
+    const auto raw = mixed_engine.search_page(lowered + " needle", {}, {}, false, 0, 1);
+    require(raw.page_hits.size() == 1, "Match raw summary whitespace");
+    check(raw.page_hits[0].snippet_field == wire::PublicSearchSnippetField::Summary &&
+        raw.page_hits[0].snippet == term + " " + std::string(30, '.') + "  needle" &&
+        raw.page_hits[0].highlights == std::vector<wire::PublicSearchHighlight>{{0, 34}, {67, 73}},
+        "Summary replaces tabs and CRLF without changing highlight offsets");
+
+
+    set_revision_text(mixed_docs[0], "Mixed Title", term + "世界 suffix", {});
+    mixed_engine.build(4, mixed_docs, false, false);
+    const auto rewound = mixed_engine.search_page(lowered + " suffix", {}, {}, false, 0, 1);
+    require(rewound.page_hits.size() == 1, "Mixed token rewinds before the ASCII prefix");
+    check(rewound.page_hits[0].highlights == std::vector<wire::PublicSearchHighlight>{{0, 34}, {37, 43}},
+          "UTF-16 spans survive a long mixed word");
 }
 
 void check_search_frame_gzip_cache(contracts::PublicSearchEngine& engine) {

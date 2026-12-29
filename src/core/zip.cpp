@@ -656,6 +656,29 @@ inline std::uint32_t crc32_x64_reduce_128(__m128i x) noexcept {
     return static_cast<std::uint32_t>(_mm_extract_epi32(p, 1));
 }
 
+// Put 4..15 bytes at the high end of a zero-padded block. Both loads stay
+// in the input span, even for an unaligned record at the end of a page.
+template<unsigned Half>
+inline std::uint32_t crc32_short(std::uint32_t c, const std::uint8_t* p, std::size_t len) noexcept {
+    alignas(16) static constexpr auto order = [] {
+        std::array<std::array<std::uint8_t, 16>, Half> m{};
+        for (unsigned tail = 0; tail < Half; ++tail) {
+            m[tail].fill(0x80);
+            for (unsigned i = 0; i < Half; ++i) m[tail][16 - Half - tail + i] = static_cast<std::uint8_t>(i);
+            for (unsigned i = 0; i < tail; ++i) m[tail][16 - tail + i] = static_cast<std::uint8_t>(2 * Half - tail + i);
+        }
+        return m;
+    }();
+    __m128i x;
+    if constexpr (Half == 8) {
+        x = _mm_set_epi64x(read_u64_le(p + len - 8), read_u64_le(p) ^ c);
+    } else {
+        x = _mm_set_epi32(0, 0, read_u32_le(p + len - 4), read_u32_le(p) ^ c);
+    }
+    const auto shuffle = _mm_load_si128(reinterpret_cast<const __m128i*>(order[len - Half].data()));
+    return ~crc32_x64_reduce_128(_mm_shuffle_epi8(x, shuffle));
+}
+
 template<unsigned Bits>
 inline __m128i crc32_coeff() noexcept {
     return _mm_set_epi64x(std::uint64_t{crc32_xpow_refl(Bits - 32)} << 1,
@@ -945,7 +968,11 @@ std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noex
 #endif
     return ~crc32_arm_serial(c, p, len);
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
-    if (len < 16) return ~crc32_slice8_raw(c, p, len);
+    if (len < 16) {
+        if (len >= 8) return crc32_short<8>(c, p, len);
+        if (len >= 4) return crc32_short<4>(c, p, len);
+        return ~crc32_slice8_raw(c, p, len);
+    }
     if (len < 64) {
         const auto x = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), _mm_cvtsi32_si128(c));
         return crc32_finish(x, p + 16, len - 16);
