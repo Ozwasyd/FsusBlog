@@ -4,10 +4,6 @@ module;
 #include <arm_neon.h>
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
 #include <immintrin.h>
-#include <cpuid.h>
-#if defined(__linux__)
-#include <sys/prctl.h>
-#endif
 #endif
 
 module fsus.types;
@@ -17,30 +13,6 @@ import std;
 namespace fsus::detail {
 
 #if defined(__x86_64__)
-// Select one clock domain before starting any worker. Never calibrate by
-// sleeping, infer the rate from turbo frequency or change units mid-deadline.
-const std::uint64_t tsc_hz = []() noexcept -> std::uint64_t {
-#if defined(__linux__)
-    unsigned a, b, c, d;
-    if (!__get_cpuid(1, &a, &b, &c, &d) || !(d & (1u << 4)) || (c & (1u << 31))) return 0;
-    if (!__get_cpuid(0x80000007, &a, &b, &c, &d) || !(d & (1u << 8))) return 0;
-    if (!__get_cpuid(0x15, &a, &b, &c, &d) || !a || !b || !c) return 0;
-    const auto hz = std::uint64_t{c} * b / a;
-    if (hz < 100'000'000 || hz > 10'000'000'000ULL) return 0;
-    int mode{};
-    if (prctl(PR_GET_TSC, &mode) != 0 || mode != PR_TSC_ENABLE) return 0;
-    // The kernel checks cross-CPU synchronization and rejects unstable TSCs.
-    auto* file = std::fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "r");
-    if (!file) return 0;
-    char source[16]{};
-    const bool stable = std::fgets(source, sizeof source, file) && std::string_view(source) == "tsc\n";
-    std::fclose(file);
-    return stable ? hz : 0;
-#else
-    return 0;
-#endif
-}();
-
 __attribute__((target("avx2")))
 bool valid_text_avx2(std::string_view text, ByteRule rule) noexcept {
     const auto limit = _mm256_set1_epi8(rule == ByteRule::Path ? 0x20 : 0x1f);

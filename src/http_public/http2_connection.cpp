@@ -1111,16 +1111,20 @@ std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, s
                                             FileReaderRef read_file) {
     if (!begun_ || stopped_) return std::nullopt;
     if (max_frames == 0 || send_ready_ == 0 || send_credit_ <= 0) return 0;
-    // Keep the connection window local across sink calls. Errors must
-    // publish credit already consumed by earlier successful frames.
-    auto credit = send_credit_;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    constexpr bool local_credit = true;
+#else
+    constexpr bool local_credit = false;
+#endif
+    auto remaining_credit = send_credit_;
+    auto& credit = local_credit ? remaining_credit : send_credit_;
     const auto start = cursor_;
     const std::size_t cap = recommended_data_frame_cap();
     auto ready = std::rotr(send_ready_, static_cast<int>(start));
     std::size_t advanced = 0;
     std::size_t emitted_frames = 0;
 
-    while (ready != 0 && emitted_frames < max_frames) {
+    while (ready != 0 && emitted_frames < max_frames && (local_credit || credit > 0)) {
         const auto slot = (start + static_cast<unsigned>(std::countr_zero(ready))) % StreamCap;
         ready &= ready - ReadyMask{1};
         auto& stream = streams_[slot];
@@ -1131,7 +1135,7 @@ std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, s
             if (file.still_valid && !file.still_valid()) {
                 if (!stream_error(sink, stream_ids_[slot], Cancel)) {
                     cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
-                    send_credit_ = credit;
+                    if constexpr (local_credit) send_credit_ = credit;
                     return std::nullopt;
                 }
                 ++emitted_frames;
@@ -1155,7 +1159,7 @@ std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, s
             if (limit == 0 || file.read->received != file.read->length) {
                 if (!stream_error(sink, stream_ids_[slot], Internal)) {
                     cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
-                    send_credit_ = credit;
+                    if constexpr (local_credit) send_credit_ = credit;
                     return std::nullopt;
                 }
                 ++emitted_frames;
@@ -1168,7 +1172,7 @@ std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, s
             if (!emit(sink, Data, last ? End : 0, stream_ids_[slot],
                       std::span(file.read->bytes.get() + file.read_sent, limit), file.chunk_owner)) {
                 cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
-                send_credit_ = credit;
+                if constexpr (local_credit) send_credit_ = credit;
                 return std::nullopt;
             }
             const bool paced = file.burst_bytes > 0 && file.pace_bytes_per_sec > 0 && stream.sent >= file.burst_bytes;
@@ -1206,7 +1210,7 @@ std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, s
             const bool last = n == remaining.size();
             if (!emit(sink, Data, last ? End : 0, stream_ids_[slot], remaining.first(n), stream.response)) {
                 cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
-                send_credit_ = credit;
+                if constexpr (local_credit) send_credit_ = credit;
                 return std::nullopt;
             }
             stream.sent += n;
@@ -1224,10 +1228,10 @@ std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, s
 
         if (credit == 0 || emitted_frames == max_frames) {
             cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
-            break;
+            if constexpr (local_credit) break;
         }
     }
-    send_credit_ = credit;
+    if constexpr (local_credit) send_credit_ = credit;
     return advanced;
 }
 

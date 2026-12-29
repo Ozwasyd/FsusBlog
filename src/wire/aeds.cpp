@@ -347,8 +347,14 @@ inline std::uint16_t reduce_crc16_x86_64(__m128i state) noexcept {
 [[gnu::noinline]] static std::uint16_t crc16_wide(std::span<const std::uint8_t> payload) noexcept {
     const auto* ptr = payload.data();
     auto len = payload.size();
+#if defined(__AVX2__) && defined(__VPCLMULQDQ__) && defined(__AVX512F__)
+    auto state = fold_crc16_blocks512(ptr, len);
+#elif defined(__AVX2__) && defined(__VPCLMULQDQ__)
+    auto state = fold_crc16_blocks256(ptr, len);
+#else
     auto state = __builtin_cpu_supports("avx512f") ? fold_crc16_blocks512(ptr, len)
                                                     : fold_crc16_blocks256(ptr, len);
+#endif
     while (len >= 16) {
         state = fold_crc16<128>(state, load_crc16_block(ptr));
         ptr += 16;
@@ -370,8 +376,12 @@ std::uint16_t crc16_fold_x86_64(std::span<const std::uint8_t> payload) noexcept 
         const auto seed = _mm_cvtsi32_si128(header::CrcInitial);
         return reduce_crc16_x86_64(_mm_xor_si128(load_crc16_block(ptr), seed));
     }
+#if defined(__AVX2__) && defined(__VPCLMULQDQ__)
+    if (len >= 192) return crc16_wide(payload);
+#else
     if (len >= 192 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq"))
         return crc16_wide(payload);
+#endif
     __m128i state;
     if (len >= 64) state = fold_crc16_blocks(ptr, len);
     else {
