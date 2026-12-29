@@ -466,6 +466,22 @@ void test_http2_request_and_response_fields() {
         check(http::html_escape(pad + "&<>\"'" + tail) == pad + "&amp;&lt;&gt;&quot;&#39;" + tail,
               "HTML escaping keeps plain runs on both sides of special bytes");
     }
+    for (std::size_t len : {127uz,128uz,129uz,255uz,256uz,257uz,511uz,512uz,513uz,1024uz}) {
+        std::string path(len, 'a'); path[0] = '/';
+        std::string value(len, 'v'); value[len/2] = '\t'; value.back()=static_cast<char>(0x80);
+        fields=ordinary();fields[3].value=path;fields.push_back({"x-simd",value});
+        check(http::prepare_h2c_request(fields,true,req,length)==Status::Ok && req.path==path && req.header("x-simd")==value,
+              "Long framed value/path accepted with field HTAB and obs-text");
+        for (const auto offset : {1uz,31uz,32uz,len-1}) {
+            for (const char byte : {' ', '\t', '\r', '\0', '#', '\x7f'}) {
+                fields=ordinary();fields[3].value=path;fields[3].value[offset]=byte;bad(fields);
+            }
+            for (const char byte : {'\r','\n','\0','\x7f'}) {
+                fields=ordinary();fields[3].value=path;fields.push_back({"x-simd",value});
+                fields.back().value[offset]=byte;bad(fields);
+            }
+        }
+    }
     fields = ordinary(); fields[1].value = "https"; bad(fields, Status::Unsupported);
     fields = ordinary(); fields[4].value = "other.local"; bad(fields);
     fields = ordinary(); fields[3].value = "/x/%2e%2e/private"; bad(fields);
