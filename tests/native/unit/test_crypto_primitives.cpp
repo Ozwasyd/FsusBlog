@@ -1,3 +1,8 @@
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 import std;
 import fsus.types;
 import fsus.resources;
@@ -520,6 +525,62 @@ void test_low_level_primitives_and_crypto() {
             check(zip::crc32(bytes, 0) == ref_crc32(bytes, 0), "CRC32 large stripe with residual parity");
         }
     }
+    for (std::size_t len = 0; len <= 32; ++len) {
+        std::vector<std::uint8_t> exact(len);
+        for (std::size_t i = 0; i < len; ++i) exact[i] = static_cast<std::uint8_t>(i * 37 + len);
+        for (std::uint32_t seed : {0u, 1u, 0x13579BDFu, 0xFFFFFFFFu}) {
+            check(zip::crc32(exact, seed) == ref_crc32(exact, seed), "CRC32 short buffers and seeds match bitwise reference");
+        }
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    {
+        const long page_size = ::sysconf(_SC_PAGESIZE);
+        require(page_size >= 32, "CRC32 guard page size");
+        const auto page = static_cast<std::size_t>(page_size);
+        void* mapping = ::mmap(nullptr, 3 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        require(mapping != MAP_FAILED, "CRC32 guard page allocation");
+        auto unmap = [page](void* p) { ::munmap(p, 3 * page); };
+        std::unique_ptr<void, decltype(unmap)> guard(mapping, unmap);
+        auto* middle = static_cast<std::uint8_t*>(mapping) + page;
+        require(::mprotect(middle, page, PROT_READ | PROT_WRITE) == 0, "CRC32 guard page protection");
+        for (std::size_t len = 0; len <= 32; ++len) {
+            for (bool at_end : {false, true}) {
+                auto* p = middle + (at_end ? page - len : 0);
+                for (std::size_t i = 0; i < len; ++i) p[i] = static_cast<std::uint8_t>(i * 37 + len);
+                const std::span<const std::uint8_t> bytes(p, len);
+                for (std::uint32_t seed : {0u, 1u, 0x13579BDFu, 0xFFFFFFFFu}) {
+                    check(zip::crc32(bytes, seed) == ref_crc32(bytes, seed), "CRC32 guarded short input parity");
+                }
+            }
+        }
+        // Exercise exact input and output bounds across SIMD block transitions.
+        require(page > 128, "Base64 guard page size");
+        for (std::size_t quads = 1; quads <= 32; ++quads) {
+            const std::size_t in_size = quads * 4;
+            const std::size_t out_size = quads * 3;
+            const std::string input(in_size, 'A');
+            for (bool url_safe : {false, true}) {
+                for (bool at_end : {false, true}) {
+                    auto* p = middle + (at_end ? page - in_size : 0);
+                    std::memcpy(p, input.data(), in_size);
+                    std::vector<std::uint8_t> out(out_size, 0xff);
+                    std::size_t out_len = 0;
+                    const std::string_view guarded_input(reinterpret_cast<const char*>(p), in_size);
+                    check(base64_decode_into(guarded_input, out, out_len, url_safe, false) &&
+                        out_len == out_size && std::all_of(out.begin(), out.end(), [](auto b) { return b == 0; }),
+                        "Base64 guarded input decode");
+                    p = middle + (at_end ? page - out_size : 0);
+                    std::fill_n(p, out_size, 0xff);
+                    out_len = 0;
+                    check(base64_decode_into(input, std::span<std::uint8_t>(p, out_size), out_len, url_safe, false) &&
+                        out_len == out_size && std::all_of(p, p + out_size, [](auto b) { return b == 0; }),
+                        "Base64 guarded output decode");
+                }
+            }
+        }
+    }
+    #endif
+
     std::vector<std::uint8_t> adler_max(65536 + 16, 0xffu);
     for (std::size_t offset = 0; offset < 16; ++offset) {
         const auto random_bytes = std::span<const std::uint8_t>(big).subspan(offset);

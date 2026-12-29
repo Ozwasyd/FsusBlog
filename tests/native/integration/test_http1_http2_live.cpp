@@ -825,6 +825,7 @@ void test_websocket_trusted_loopback_proxy() {
     constexpr std::string_view forwarded = "X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-Proto: https\r\n";
     std::string authenticated(forwarded);
     authenticated += "Cookie: session=test\r\n";
+    authenticated += "X-" + std::string(63, 'T') + ": " + std::string(63, 'z') + "\tvalue\r\n";
     auto live = connect(origin, authenticated);
     auto accepted = read_loopback_response(live, "GET");
     check(accepted.status == 101 && accepted.header("Sec-WebSocket-Protocol") == "fsus-inbox-wake.v2",
@@ -832,6 +833,16 @@ void test_websocket_trusted_loopback_proxy() {
     auto ready = opened[0].get_future();
     require(ready.wait_for(3s) == std::future_status::ready, "Retain an upgraded socket on a publisher thread");
     auto retained = ready.get();
+    for (std::size_t n : {31, 32, 33, 63, 64, 65, 125}) {
+        std::vector<std::uint8_t> ping{0x89, static_cast<std::uint8_t>(0x80 | n), 0xd1, 0x6a, 0xff, 0x03};
+        for (std::size_t i = 0; i < n; ++i) ping.push_back(static_cast<std::uint8_t>(i ^ ping[2 + (i & 3)]));
+        live.write_all(ping);
+        std::vector<std::uint8_t> pong(n + 2);
+        live.read_exact(pong);
+        require(pong[0] == 0x8a && pong[1] == n &&
+                std::ranges::equal(std::span(pong).subspan(2), std::views::iota(0uz, n)),
+                "WebSocket unmask preserves every byte across vector and scalar tails");
+    }
     for (std::uint8_t i = 0; i < 32; ++i) {
         require(retained->send_binary(std::array{i}), "Publish a burst of WebSocket frames");
     }
