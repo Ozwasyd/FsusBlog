@@ -1,4 +1,4 @@
-name: Temporary integrated x86 acceptance
+name: Temporary SHA-512 codegen and noise controls
 on:
   push:
     branches: [perf/x86-comparison]
@@ -71,6 +71,49 @@ jobs:
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && git rev-parse HEAD && git diff --stat && python3 tools/build.py --${{ matrix.mode }} --targets prod,bench -j 4)
           done
+      - name: Compare generated instructions of unchanged hot functions
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import collections, os, re, subprocess
+          def collect(path):
+              result = {}
+              active = None
+              header = re.compile(r'([0-9a-f]+) <(.+)>:')
+              output = subprocess.check_output(['objdump','-d','-w','--no-show-raw-insn',path], text=True)
+              for line in output.splitlines():
+                  match = header.fullmatch(line)
+                  if match:
+                      active = None
+                      name = match[2]
+                      if any(k in name for k in ('crc16','8markdown','p256_sign_p1363','p256_scalar_mul_g_ct','sha512_compress')):
+                          active = []
+                          result[name] = active
+                      continue
+                  if active is not None and ':' in line:
+                      ins = line.partition(':')[2].partition('#')[0].strip()
+                      if ins:
+                          ins = re.sub(r'[-+]?(?:0x[0-9a-f]+)?\(%rip\)', '(%rip)', ins)
+                          ins = re.sub(r'\b[0-9a-f]+ <', '<', ins)
+                          active.append(ins)
+              return result
+          root = os.environ['RUNNER_TEMP']
+          a,b = (collect(f'{root}/{d}/build/bin/fsusblog-bench-native') for d in ('a','b'))
+          counts = collections.Counter()
+          for name in sorted(a.keys() | b.keys()):
+              kind = 'sha512' if 'sha512_compress' in name else 'crc16' if 'crc16' in name else 'markdown' if '8markdown' in name else 'P256'
+              m,n = a.get(name,[]),b.get(name,[])
+              same = m == n
+              counts[kind,same] += 1
+              if not same:
+                  print('CODE',kind,name,len(m),len(n),'different')
+                  for i,(x,y) in enumerate(zip(m,n)):
+                      if x != y:
+                          print('First difference',i,x,y)
+                          break
+          print('Normalized instruction comparison (addresses and RIP displacements excluded):',counts)
+          assert all(any(k == kind for k,_ in counts) for kind in ('markdown','crc16','sha512'))
+          PY
       - name: Isolate the scheduled-arrival producer from the service cores
         run: |
           set -euo pipefail
@@ -121,7 +164,7 @@ jobs:
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite pg-explain,transport)
           done
-          for d in a b b a; do
+          for d in b a a b; do
             echo "PRODUCTION $d"
             pushd "$RUNNER_TEMP/$d" >/dev/null
             head -n 1 /proc/stat
@@ -134,48 +177,14 @@ jobs:
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" python3 tools/test.py bench --no-build --suite micro,sha2,crc16,aead)
           done
-          for d in a b b a b a a b; do
+          for label in a0 a1 a1 a0; do
+            echo "NOISE-CONTROL $label (identical baseline binary)"
+            (cd "$RUNNER_TEMP/a" && taskset -c "$BENCH_CLIENT_CPU" python3 tools/test.py bench --no-build --suite micro,sha2,crc16,aead)
+          done
+          for d in b a a b a b b a; do
             echo "MEASUREMENT $d"
             (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" python3 tools/test.py bench --no-build --suite micro,sha2,crc16,aead)
           done
           python3 checks/sha512/measure.py
           clang++-19 -std=c++23 -stdlib=libc++ -O3 -msse4.2 -mpclmul -maes /tmp/sha512-exact.cpp -o /tmp/sha512-exact
           taskset -c "$BENCH_CLIENT_CPU" /tmp/sha512-exact
-  final-portable:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      CLANGXX: /usr/bin/clang++-19
-      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
-      PG_BIN: /usr/lib/postgresql/18/bin
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 917e5b32c3d68b100fae33d1b8893d59c3497f18
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install toolchain and PostgreSQL 18
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
-          sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
-          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18 qemu-user
-          sudo systemctl stop postgresql || true
-      - name: Clean full gate for exact portable candidate
-        run: |
-          set -euo pipefail
-          git rev-parse HEAD
-          python3 tools/test.py full --clean --portable
-      - name: Confirm older x86 fallback paths
-        run: |
-          set -euo pipefail
-          for cpu in Westmere Haswell; do
-            echo "CPU $cpu"
-            for test in crypto.low_level_primitives crypto.phase4_fast_paths_parity crypto.p256_rfc6979_vectors pqc.post_and_acvp_kats; do
-              qemu-x86_64 -cpu "$cpu" build/bin/fsusblog-test-native --filter "$test"
-            done
-          done
