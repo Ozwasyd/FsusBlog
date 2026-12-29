@@ -466,7 +466,7 @@ void test_http2_request_and_response_fields() {
         check(http::html_escape(pad + "&<>\"'" + tail) == pad + "&amp;&lt;&gt;&quot;&#39;" + tail,
               "HTML escaping keeps plain runs on both sides of special bytes");
     }
-    for (std::size_t len : {127uz,128uz,129uz,255uz,256uz,257uz,1024uz}) {
+    for (std::size_t len : {127uz,128uz,129uz,255uz,256uz,257uz,511uz,512uz,513uz,1024uz}) {
         std::string path(len, 'a'); path[0] = '/';
         std::string value(len, 'v'); value[len/2] = '\t'; value.back()=static_cast<char>(0x80);
         fields=ordinary();fields[3].value=path;fields.push_back({"x-simd",value});

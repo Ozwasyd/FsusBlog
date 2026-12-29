@@ -6,6 +6,9 @@ module;
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 module fsus.http;
 
 import std;
@@ -2003,7 +2006,43 @@ alignas(16) constexpr std::array<std::uint8_t, 16> kH1TokenHiBit = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
+#if defined(__x86_64__)
+[[nodiscard]] inline bool is_valid_h1_token(std::string_view s) noexcept;
+
+__attribute__((target("avx2")))
+bool is_valid_h1_token_avx2(std::string_view s) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
+    std::size_t i = 0;
+    const auto lo_tbl = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kH1TokenLoMask.data())));
+    const auto hi_tbl = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kH1TokenHiBit.data())));
+    const auto mask = _mm256_set1_epi8(0xf);
+    for (; s.size() - i >= 32; i += 32) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const auto lo = _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v, mask));
+        const auto hi = _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask));
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), _mm256_setzero_si256()))) return false;
+    }
+    return i == s.size() ? i != 0 : is_valid_h1_token(s.substr(i));
+}
+
+#if !defined(__AVX2__)
+__attribute__((target("avx2")))
+std::size_t unmask_websocket_avx2(std::uint8_t* p, std::size_t n, std::uint32_t m) noexcept {
+    const auto mask = _mm256_set1_epi32(std::bit_cast<std::int32_t>(m));
+    std::size_t i = 0;
+    for (; n - i >= 32; i += 32) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + i), _mm256_xor_si256(v, mask));
+    }
+    return i;
+}
+#endif
+#endif
+
 [[nodiscard]] inline bool is_valid_h1_token(std::string_view s) noexcept {
+#if defined(__x86_64__)
+    if (s.size() >= 128 && fsus::detail::has_avx2()) return is_valid_h1_token_avx2(s);
+#endif
     const std::size_t n = s.size();
     if (n == 0) return false;
     const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
@@ -2046,6 +2085,10 @@ alignas(16) constexpr std::array<std::uint8_t, 16> kH1TokenHiBit = {
 }
 
 [[nodiscard]] inline bool is_valid_h1_value(std::string_view s) noexcept {
+#if defined(__x86_64__)
+    if (s.size() >= 128 && fsus::detail::has_avx2())
+        return fsus::detail::valid_text_avx2(s, fsus::detail::ByteRule::FieldValue);
+#endif
     const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
     const std::size_t n = s.size();
     std::size_t i = 0;
@@ -6311,6 +6354,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     std::memcpy(&mask4, p + hdr_sz, 4);
                                     const std::uint64_t mask8 = static_cast<std::uint64_t>(mask4) | (static_cast<std::uint64_t>(mask4) << 32);
                                     std::size_t bi = 0;
+#if defined(__x86_64__) && !defined(__AVX2__)
+                                    if (nbytes >= 256 && fsus::detail::has_avx2())
+                                        bi = unmask_websocket_avx2(payload_ptr, nbytes, mask4);
+#endif
                                     for (; bi + 8 <= nbytes; bi += 8) {
                                         std::uint64_t w;
                                         std::memcpy(&w, payload_ptr + bi, 8);
