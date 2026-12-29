@@ -8,7 +8,7 @@ permissions:
 jobs:
   paired:
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 75
     env:
       CLANGXX: /usr/bin/clang++-19
       STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
@@ -29,7 +29,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
           sudo systemctl stop postgresql || true
-      - name: Build exact baseline, candidate and two isolated candidates
+      - name: Prepare exact and one-variable isolation worktrees
         run: |
           set -euo pipefail
           lscpu
@@ -37,51 +37,94 @@ jobs:
           baseline=0e67c42a743e3535dc3879aa83edfab89fbb189f
           candidate=4613d097cbd7bb537dc8f1ed43523121eed3ff28
           git worktree add --detach "$RUNNER_TEMP/a" "$baseline"
-          for d in b h p; do git worktree add --detach "$RUNNER_TEMP/$d" "$candidate"; done
+          for d in b h c s; do git worktree add --detach "$RUNNER_TEMP/$d" "$candidate"; done
           git show "$baseline:src/http_public/http2_connection.cpp" > "$RUNNER_TEMP/h/src/http_public/http2_connection.cpp"
-          for f in src/core/crypto.cpp src/core/pqc_keccak_kem.cpp src/core/pqc_mldsa.cpp; do
-            git show "$baseline:$f" > "$RUNNER_TEMP/p/$f"
+          git show "$baseline:src/core/crypto.cpp" > "$RUNNER_TEMP/c/src/core/crypto.cpp"
+          # Reverse only SHA-256 hunks; preserve SHA-512 and both PQC implementations.
+          git diff "$baseline" "$candidate" -- src/core/crypto.cpp > "$RUNNER_TEMP/crypto.diff"
+          python3 - <<'PY'
+          import os, pathlib, re
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          p = (root / "crypto.diff").read_text()
+          parts = re.split(r"(?m)(?=^@@ )", p)
+          keep = [x for x in parts[1:] if int(re.match(r"@@ -(\d+)", x)[1]) in {146,173,354,819,1332}]
+          assert len(keep) == 5, len(keep)
+          (root / "sha256-only.diff").write_text(parts[0] + "".join(keep))
+          PY
+          git -C "$RUNNER_TEMP/s" apply -R "$RUNNER_TEMP/sha256-only.diff"
+          for d in a b h; do
+            (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tests/bench/native_microbench.cpp')
+          s = p.read_text()
+          start = s.index('void run_transport_benchmarks() {')
+          end = s.index('    for (const bool h2', start)
+          block = s[start:end]
+          old = '    http::HttpServer server(router, std::move(cfg));\n    server.bind_and_start("127.0.0.1", 0, 1);'
+          assert old in block
+          new = '''    auto pin = [](const char* key) {
+                  const char* value = std::getenv(key);
+                  if (!value) throw std::runtime_error("Missing benchmark affinity");
+                  int cpu = std::atoi(value);
+                  if (cpu < 0 || cpu >= CPU_SETSIZE) throw std::runtime_error("Invalid CPU");
+                  cpu_set_t set;
+                  CPU_ZERO(&set);
+                  CPU_SET(cpu, &set);
+                  if (sched_setaffinity(0, sizeof(set), &set)) throw std::runtime_error("Cannot pin benchmark thread");
+              };
+              pin("BENCH_SERVER_CPU");
+              http::HttpServer server(router, std::move(cfg));
+              server.bind_and_start("127.0.0.1", 0, 1);
+              pin("BENCH_CLIENT_CPU");'''
+          p.write_text('#include <sched.h>\n' + s[:start] + block.replace(old,new,1) + s[end:])
+          PY
+            )
           done
-          for d in a b h p; do
+          for d in a b h c s; do
             echo "BUILD $d"
             (cd "$RUNNER_TEMP/$d" && git rev-parse HEAD && git diff --stat && python3 tools/build.py --native --targets prod,bench -j 4)
           done
-      - name: Prepare identical rate-aware mixed fixture
+      - name: Pace identical mixed workload setup
         run: |
           set -euo pipefail
-          for d in a b p; do
-            (cd "$RUNNER_TEMP/$d" && python3 - <<'PYFIX'
+          for d in a b c s; do
+            (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
           from pathlib import Path
           p = Path('tests/bench/run_http_bench.py')
           s = p.read_text()
           assert 'import sys\n' in s and '        for index in range(args.drafts):\n' in s
-          p.write_text(s.replace('import sys\n', 'import sys\nimport time\n', 1).replace('        for index in range(args.drafts):\n', '        for index in range(args.drafts):\n            time.sleep(0.04)\n', 1))
-          PYFIX
+          p.write_text(s.replace('import sys\n','import sys\nimport time\n',1).replace('        for index in range(args.drafts):\n','        for index in range(args.drafts):\n            time.sleep(0.04)\n',1))
+          PY
             )
           done
-      - name: Interleaved transport and complete crypto operations
+      - name: Pin producer and consumer separately and repeat H2
         run: |
           set -euo pipefail
-          # Use two distinct physical cores for client and server combined affinity.
-          cpus="$(lscpu -p=CPU,CORE,SOCKET | awk -F, '!/^#/ && !seen[$2 FS $3]++ {print $1}' | head -n 2 | paste -sd, -)"
-          echo "Affinity: $cpus"
-          [ "$(echo "$cpus" | tr -cd , | wc -c)" -eq 1 ]
+          mapfile -t cpus < <(lscpu -p=CPU,CORE,SOCKET | awk -F, '!/^#/ && !seen[$2 FS $3]++ {print $1}')
+          [ "${#cpus[@]}" -ge 2 ]
+          export BENCH_SERVER_CPU="${cpus[0]}" BENCH_CLIENT_CPU="${cpus[1]}"
+          echo "Server $BENCH_SERVER_CPU client $BENCH_CLIENT_CPU"
           i=0
-          for d in a b h p p h b a; do
+          for d in a b h h b a a b h h b a; do
             i=$((i+1))
             echo "TRANSPORT $i $d"
-            (cd "$RUNNER_TEMP/$d" && taskset -c "$cpus" python3 tools/test.py bench --no-build --suite transport)
-            if [ "$d" != h ]; then
-              echo "CRYPTO $i $d"
-              (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite micro)
-            fi
+            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite transport)
           done
-      - name: Isolate crypto contribution to production mixed arrivals
+      - name: Isolate complete crypto operations
+        run: |
+          set -euo pipefail
+          i=0
+          for d in a b s c c s b a; do
+            i=$((i+1))
+            echo "CRYPTO $i $d"
+            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite micro)
+          done
+      - name: Compare restored SHA-256 and restored SHA with PQC preserved
         run: |
           set -euo pipefail
           i=0
           rc=0
-          for d in a b p p b a; do
+          for d in a b s c c s b a; do
             i=$((i+1))
             echo "MIXED $i $d"
             pushd "$RUNNER_TEMP/$d" >/dev/null
