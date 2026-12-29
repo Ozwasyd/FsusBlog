@@ -342,6 +342,27 @@ inline std::uint16_t reduce_crc16_x86_64(__m128i state) noexcept {
 
 } // namespace
 
+// Keep the wide calls out of the small-frame leaf path to avoid a shared
+// register-save prologue. The caller has checked the ISA and the 192-byte floor.
+[[gnu::noinline]] static std::uint16_t crc16_wide(std::span<const std::uint8_t> payload) noexcept {
+    const auto* ptr = payload.data();
+    auto len = payload.size();
+    auto state = __builtin_cpu_supports("avx512f") ? fold_crc16_blocks512(ptr, len)
+                                                    : fold_crc16_blocks256(ptr, len);
+    while (len >= 16) {
+        state = fold_crc16<128>(state, load_crc16_block(ptr));
+        ptr += 16;
+        len -= 16;
+    }
+#if defined(__SSSE3__)
+    if (len) state = fold_crc16_tail(state, ptr + len, len);
+    return reduce_crc16_x86_64(state);
+#else
+    const std::uint16_t crc = reduce_crc16_x86_64(state);
+    return len == 0 ? crc : crc16_scalar({ptr, len}, crc);
+#endif
+}
+
 std::uint16_t crc16_fold_x86_64(std::span<const std::uint8_t> payload) noexcept {
     const auto* ptr = payload.data();
     auto len = payload.size();
@@ -349,17 +370,11 @@ std::uint16_t crc16_fold_x86_64(std::span<const std::uint8_t> payload) noexcept 
         const auto seed = _mm_cvtsi32_si128(header::CrcInitial);
         return reduce_crc16_x86_64(_mm_xor_si128(load_crc16_block(ptr), seed));
     }
+    if (len >= 192 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq"))
+        return crc16_wide(payload);
     __m128i state;
-    if (len >= 64) {
-        // A newly encoded frame can span several narrow stores. Prefer
-        // 128-bit loads for short inputs to reduce store forwarding stalls.
-        if (len >= 192 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq")) {
-            state = __builtin_cpu_supports("avx512f") ? fold_crc16_blocks512(ptr, len)
-                                                     : fold_crc16_blocks256(ptr, len);
-        } else {
-            state = fold_crc16_blocks(ptr, len);
-        }
-    } else {
+    if (len >= 64) state = fold_crc16_blocks(ptr, len);
+    else {
         state = _mm_xor_si128(load_crc16_block(ptr), _mm_cvtsi32_si128(header::CrcInitial));
         ptr += 16;
         len -= 16;
