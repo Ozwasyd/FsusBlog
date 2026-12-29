@@ -1,0 +1,61 @@
+name: Temporary Base64 and NTT acceptance
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [codec-kernel-bench.py, .github/workflows/x86-codec-kernel.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Record CPU and compare actual caller-buffer decode
+        run: |
+          set -euo pipefail
+          lscpu
+          command -v clang++-19 || sudo apt-get install -y clang-19
+          python3 codec-kernel-bench.py
+          for mode in native portable; do
+            if [[ "$mode" == native ]]; then flags=(-march=native); else flags=(-msse4.2 -mpclmul -maes); fi
+            echo "MODE $mode"
+            clang++-19 -std=c++23 -O3 "${flags[@]}" /tmp/codec-kernel.cpp -o /tmp/codec-kernel
+            taskset -c 1 /tmp/codec-kernel
+          done
+      - name: Compare NTT on available IFMA silicon
+        run: |
+          set -euo pipefail
+          git diff --exit-code 4613d097cbd7bb537dc8f1ed43523121eed3ff28 -- src/core/pqc_keccak_kem.cpp src/core/pqc_mldsa.cpp src/core/asm/x86_64/mlkem_ntt_x86_64.S src/core/asm/x86_64/mldsa_ntt_x86_64.S
+          python3 ntt.py
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('/tmp/ntt.cpp')
+          s=p.read_text()
+          a=s.index('    auto run=[&](auto fn)')
+          b=s.index('\n}',a)
+          s=s[:a]+r'''    std::array<std::array<double,8>,2> samples{};
+              auto measure=[&](auto fn){
+                  std::array<std::array<T,256>,64> work;
+                  double elapsed=0;
+                  for (int block=0;block<200;++block) {
+                      for(auto& poly:work)poly=a;
+                      auto start=std::chrono::steady_clock::now();
+                      for(auto& poly:work){fn(poly.data());asm volatile(""::"r"(poly.data()):"memory");}
+                      elapsed+=std::chrono::duration<double,std::nano>(std::chrono::steady_clock::now()-start).count();
+                  }
+                  return elapsed/(200*64);
+              };
+              for (int i=0;i<8;++i) {
+                  if (i%2) {samples[1][i]=measure(simd);samples[0][i]=measure(ref);}
+                  else {samples[0][i]=measure(ref);samples[1][i]=measure(simd);}
+              }
+              for(auto& row:samples)std::sort(row.begin(),row.end());
+              printf("NTT %s %.2f %.2f ns (10k exact comparisons, repeated valid inputs)\n",label,(samples[0][3]+samples[0][4])/2,(samples[1][3]+samples[1][4])/2);'''+s[b:]
+          p.write_text(s)
+          PY
+          clang++-19 -std=c++23 -O3 -msse4.2 -mpclmul -maes /tmp/ntt.cpp src/core/asm/x86_64/{mlkem,mldsa}_ntt_x86_64.S -o /tmp/ntt
+          taskset -c 1 /tmp/ntt
