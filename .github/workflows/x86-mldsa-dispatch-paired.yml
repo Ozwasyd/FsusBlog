@@ -1,0 +1,256 @@
+name: Temporary ML-DSA measured-model dispatch acceptance
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [.github/workflows/x86-mldsa-dispatch-paired.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [portable, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+      PG_BIN: /usr/lib/postgresql/18/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install toolchain and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
+          sudo systemctl stop postgresql || true
+      - name: Pin exact revised product and baseline
+        run: |
+          set -euo pipefail
+          lscpu
+          clang++-19 --version
+          git worktree add --detach "$RUNNER_TEMP/a" 20fda3cb1dfdea330da410ec4a3932ab48da97c7
+          git worktree add --detach "$RUNNER_TEMP/b" e324e974862424c2de829c14070b9e57712b9308
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tests/bench/native_microbench.cpp')
+          s = p.read_text()
+          start = s.index('void run_transport_benchmarks() {')
+          end = s.index('    for (const bool h2', start)
+          block = s[start:end]
+          old = '    http::HttpServer server(router, std::move(cfg));\n    server.bind_and_start("127.0.0.1", 0, 1);'
+          assert old in block
+          new = '''    auto pin = [](const char* key) {
+                  const char* value = std::getenv(key);
+                  if (!value) throw std::runtime_error("Missing benchmark affinity");
+                  int cpu = std::atoi(value);
+                  if (cpu < 0 || cpu >= CPU_SETSIZE) throw std::runtime_error("Invalid CPU");
+                  cpu_set_t set;
+                  CPU_ZERO(&set);
+                  CPU_SET(cpu, &set);
+                  if (sched_setaffinity(0, sizeof(set), &set)) throw std::runtime_error("Cannot pin benchmark thread");
+              };
+              pin("BENCH_SERVER_CPU");
+              http::HttpServer server(router, std::move(cfg));
+              server.bind_and_start("127.0.0.1", 0, 1);
+              pin("BENCH_CLIENT_CPU");'''
+          p.write_text('#include <sched.h>\n' + s[:start] + block.replace(old,new,1) + s[end:])
+          PY
+            )
+          done
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
+          p = Path('tests/bench/native_microbench.cpp')
+          s = p.read_text()
+          marker = 'void run_h2_upload_benchmarks() {'
+          assert s.count(marker) == 1
+          code = r'''
+          void run_dsa_transform_benchmarks() {
+              std::array<std::uint8_t, 32> seed{}, rnd{};
+              seed[0] = 0x42;
+              const auto kp = pqc::ml_dsa_65_keygen_internal(seed);
+              pqc::MlDsa65SigningContext sign;
+              pqc::MlDsa65VerifyContext verify;
+              if (!sign.init_from_sk(kp.sk.cspan()) || !verify.init_from_pk(kp.pk))
+                  throw std::runtime_error("MLDSA benchmark context failed");
+              std::array<std::uint8_t, 384> msg{};
+              std::array<std::uint8_t, pqc::kMlDsa65SigBytes> sig{}, full{};
+              constexpr unsigned count = 512;
+              std::int64_t sign_ns = 0, full_ns = 0, verify_ns = 0;
+              std::uint64_t checksum = 14695981039346656037ULL;
+              for (unsigned n = 0; n < count + 16; ++n) {
+                  msg[0] = static_cast<std::uint8_t>(n);
+                  msg[1] = static_cast<std::uint8_t>(n >> 8);
+                  rnd[0] = static_cast<std::uint8_t>(n * 19);
+                  rnd[1] = static_cast<std::uint8_t>(n >> 8);
+                  auto before = monotonic_ns();
+                  const bool ok = sign.sign_internal(msg, {}, rnd, sig);
+                  if (n >= 16) sign_ns += monotonic_ns() - before;
+                  before = monotonic_ns();
+                  const bool full_ok = pqc::ml_dsa_65_sign_internal(kp.sk.cspan(), msg, {}, rnd, full);
+                  if (n >= 16) full_ns += monotonic_ns() - before;
+                  if (!ok || !full_ok || full != sig)
+                      throw std::runtime_error("MLDSA deterministic signer mismatch");
+                  before = monotonic_ns();
+                  const bool valid = verify.verify(msg, sig);
+                  if (n >= 16) verify_ns += monotonic_ns() - before;
+                  if (!valid) throw std::runtime_error("MLDSA verification mismatch");
+                  for (auto c : sig) {
+                      checksum ^= c;
+                      checksum *= 1099511628211ULL;
+                  }
+              }
+              std::cout << std::format("DSAVariants n={} sign={:.2f} full={:.2f} verify={:.2f} ns/op checksum={}\n",
+                  count, double(sign_ns) / count, double(full_ns) / count, double(verify_ns) / count, checksum);
+          }
+
+          '''
+          s = s.replace(marker, code + marker, 1)
+          marker = '        if (std::string_view(argv[i]) == "--h2-upload") {'
+          assert s.count(marker) == 1
+          p.write_text(s.replace(marker, '        if (std::string_view(argv[i]) == "--dsa-transform") {\n            run_dsa_transform_benchmarks();\n            return 0;\n        }\n' + marker, 1))
+          PY
+            )
+          done
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && git rev-parse HEAD && git diff --stat && python3 tools/build.py --${{ matrix.mode }} --targets prod,bench -j 4)
+          done
+      - name: Verify primitive, HMAC, PBKDF2, and PQC parity
+        run: |
+          set -euo pipefail
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && python3 tools/build.py --${{ matrix.mode }} --targets native-tests -j 4)
+            for test in pqc.post_and_acvp_kats pqc.mlkem768_mldsa65_slhdsa_lifecycle pqc.dudect_constant_time pqc.phase31_pqc_asm_and_stitched_siv pqc.phase38_slh_kem_dsa_parity pqc.tls13_tcp_and_x509; do
+              "$RUNNER_TEMP/$d/build/bin/fsusblog-test-native" --filter "$test"
+            done
+          done
+      - name: Compare generated instructions of unchanged hot functions
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import collections, os, re, subprocess
+          def collect(path):
+              result = {}
+              active = None
+              header = re.compile(r'([0-9a-f]+) <(.+)>:')
+              output = subprocess.check_output(['objdump','-d','-w','--no-show-raw-insn',path], text=True)
+              for line in output.splitlines():
+                  match = header.fullmatch(line)
+                  if match:
+                      active = None
+                      name = match[2]
+                      if any(k in name for k in ('crc16','8markdown','p256_sign_p1363','p256_scalar_mul_g_ct','sha512_compress')):
+                          active = []
+                          result[name] = (int(match[1],16), active)
+                      continue
+                  if active is not None and ':' in line:
+                      ins = line.partition(':')[2].partition('#')[0].strip()
+                      if ins:
+                          ins = re.sub(r'[-+]?(?:0x[0-9a-f]+)?\(%rip\)', '(%rip)', ins)
+                          ins = re.sub(r'\b[0-9a-f]+ <', '<', ins)
+                          active.append(ins)
+              return result
+          root = os.environ['RUNNER_TEMP']
+          a,b = (collect(f'{root}/{d}/build/bin/fsusblog-bench-native') for d in ('a','b'))
+          counts = collections.Counter()
+          for name in sorted(a.keys() | b.keys()):
+              kind = 'sha512' if 'sha512_compress' in name else 'crc16' if 'crc16' in name else 'markdown' if '8markdown' in name else 'P256'
+              addr_a,m = a.get(name,(0,[]))
+              addr_b,n = b.get(name,(0,[]))
+              same = m == n
+              counts[kind,same] += 1
+              if 'render_safe_html' in name or 'render_inlines_complex' in name or 'fold_crc16_blocks' in name:
+                  print('LAYOUT',kind,name,hex(addr_a),hex(addr_b),addr_a%64,addr_b%64,len(m),len(n))
+              if not same:
+                  print('CODE',kind,name,len(m),len(n),'different')
+                  for i,(x,y) in enumerate(zip(m,n)):
+                      if x != y:
+                          print('First difference',i,x,y)
+                          break
+          print('Normalized instruction comparison (addresses and RIP displacements excluded):',counts)
+          assert all(any(k == kind for k,_ in counts) for kind in ('markdown','crc16','sha512'))
+          PY
+      - name: Isolate the scheduled-arrival producer from the service cores
+        run: |
+          set -euo pipefail
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
+          from pathlib import Path
+          p = Path("tests/bench/run_http_bench.py")
+          s = p.read_text()
+          assert "import sys\n" in s
+          s = s.replace("import sys\n", "import sys\nimport os\nimport time\n", 1)
+          marker = "    with isolated_stack(prefix=\"fsusv3_bench_arr_\") as s:"
+          assert marker in s
+          s = s.replace(marker, '    service_cpus = {int(x) for x in os.environ["SERVICE_CPUS"].split(",")}\n    client_cpus = {int(x) for x in os.environ["CLIENT_CPUS"].split(",")}\n    assert service_cpus and client_cpus and not service_cpus.intersection(client_cpus)\n    os.sched_setaffinity(0, service_cpus)\n' + marker, 1)
+          marker = "        for index in range(args.drafts):\n"
+          assert marker in s
+          s = s.replace(marker, marker + "            time.sleep(0.04)\n", 1)
+          marker = "        result = run_arrivals(\n"
+          assert marker in s
+          s = s.replace(marker, '        print("Service affinity:", os.sched_getaffinity(s.server.proc.pid), "expected", service_cpus, flush=True)\n        assert os.sched_getaffinity(s.server.proc.pid) == service_cpus\n        os.sched_setaffinity(0, client_cpus)\n        print("Client affinity:", os.sched_getaffinity(0), flush=True)\n' + marker, 1)
+          marker = '    with isolated_stack(prefix="fsusv3_bench_h2_") as s:'
+          assert marker in s
+          s = s.replace(marker, '    os.sched_setaffinity(0, {int(x) for x in os.environ["SERVICE_CPUS"].split(",")})\n' + marker, 1)
+          marker = "        art_id, _ = s.ensure_articles()"
+          assert marker in s
+          s = s.replace(marker, marker + '\n        os.sched_setaffinity(0, {int(x) for x in os.environ["CLIENT_CPUS"].split(",")})', 1)
+          p.write_text(s)
+          PY
+            )
+          done
+          read -r service client < <(python3 - <<'PY'
+          import subprocess
+          groups = {}
+          for row in subprocess.check_output(["lscpu", "-p=CPU,CORE,SOCKET"], text=True).splitlines():
+              if row.startswith("#"): continue
+              cpu, core, socket = row.split(",")
+              groups.setdefault((core, socket), []).append(cpu)
+          assert len(groups) >= 2, groups
+          g = list(groups.values())
+          print(",".join(g[0]), ",".join(cpu for group in g[1:] for cpu in group))
+          PY
+          )
+          export SERVICE_CPUS="$service" CLIENT_CPUS="$client"
+          echo "Service and PG physical core(s): $SERVICE_CPUS; independent client core(s): $CLIENT_CPUS"
+          mapfile -t cpus < <(lscpu -p=CPU,CORE,SOCKET | awk -F, '!/^#/ && !seen[$2 FS $3]++ {print $1}')
+          [ "${#cpus[@]}" -ge 2 ]
+          export BENCH_SERVER_CPU="${cpus[0]}" BENCH_CLIENT_CPU="${cpus[1]}"
+          echo "Server $BENCH_SERVER_CPU client $BENCH_CLIENT_CPU"
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite pg-explain,transport)
+          done
+          for d in b a a b; do
+            echo "PRODUCTION $d"
+            pushd "$RUNNER_TEMP/$d" >/dev/null
+            head -n 1 /proc/stat
+            python3 tests/bench/run_http_bench.py --mode http-protocols --no-build --count 96 --pairs 9 --parallel 8
+            python3 tools/test.py bench --no-build --suite transport
+            python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 100 --rps 50 --workers 16 --backlog 32
+            head -n 1 /proc/stat
+            popd >/dev/null
+          done
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" python3 tools/test.py bench --no-build --suite micro,sha2,crc16,aead)
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" build/bin/fsusblog-bench-native --dsa-transform)
+          done
+          for label in a0 a1 a1 a0; do
+            echo "NOISE-CONTROL $label (identical baseline binary)"
+            (cd "$RUNNER_TEMP/a" && taskset -c "$BENCH_CLIENT_CPU" python3 tools/test.py bench --no-build --suite micro,sha2,crc16,aead)
+            (cd "$RUNNER_TEMP/a" && taskset -c "$BENCH_CLIENT_CPU" build/bin/fsusblog-bench-native --dsa-transform)
+          done
+          for d in b a a b a b b a; do
+            echo "MEASUREMENT $d"
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" python3 tools/test.py bench --no-build --suite micro,sha2,crc16,aead)
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" build/bin/fsusblog-bench-native --dsa-transform)
+          done
