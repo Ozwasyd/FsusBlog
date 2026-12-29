@@ -23,19 +23,28 @@ def variant(name,s,num=512):
  fn='sha512_compress_blocks_avx2' if num==512 else 'sha256_compress_blocks_shani'
  code+=s.replace('void '+fn,'[[gnu::noinline]] void '+name)+'\n'
  calls+=f'    run("{name}",{name});\n'
-for kind,src in [('old',sha(base)),('pair',sha(current))]:
+def single(base,paired):
+    # Overlap one 128-bit schedule with eight integer round pairs.
+    pre=between(paired,'        __m256i words[8];','        for (unsigned pass')
+    pre=pre.replace('            const auto second = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 128 + i * 16));\n','')
+    pre=pre.replace('_mm256_set_m128i(second, first), bswap64','first, _mm256_castsi256_si128(bswap64)')
+    pre=pre.replace('_mm256_broadcastsi128_si256(', '(').replace('_mm256_castsi256_si128(sums)','sums')
+    pre='\n'.join(line for line in pre.splitlines() if '(next +' not in line)
+    pre=pre.replace('_mm256_','_mm_').replace('__m256i','__m128i').replace('_mm_castsi256_si128(bswap64)','_mm256_castsi256_si128(bswap64)')
+    return base[:base.index('        __m256i w0 =')].replace('_mm256_or_si256(_mm256_srli_epi64((v), (r)), _mm256_slli_epi64((v), 64 - (r)))','_mm_or_si128(_mm_srli_epi64((v), (r)), _mm_slli_epi64((v), 64 - (r)))') +pre+'\n'+base[base.index('        for (std::size_t r = 0; r < 16; r += 8)'):]
+for kind,src in [('old',sha(base)),('single',single(sha(base),sha(current)))]:
  for tgt in ['avx2,bmi2','avx2,bmi2,bmi','avx2,bmi2,bmi,avx512vl,avx512f']:
     if 'avx512' in tgt and 'avx512vl' not in Path('/proc/cpuinfo').read_text(): continue
-    v=src.replace('avx2,bmi2',tgt)
-    for rnd in ['original','first','early','asm','asm2']:
-        w=v
-        if rnd=='first':
-            w=v.replace('(rh) + s1_ + ch_ + (wki)','((rh) + (wki)) + (ch_ + s1_)')
-        elif rnd=='early':
-            w=v.replace('(rh) + s1_ + ch_ + (wki)','((rh) + (wki)) + ch_ + s1_').replace('((ra) & (rb)) ^ ((ra) & (rc)) ^ ((rb) & (rc))','((rb) & (rc)) ^ ((ra) & ((rb) ^ (rc)))')
-        elif rnd.startswith('asm'):
-            w=v.replace('const std::uint64_t t1_ = (rh) + s1_ + ch_ + (wki);','std::uint64_t w_ = (rh) + (wki); asm("" : "+r"(w_)); const std::uint64_t t1_ = w_ + ch_ + s1_;')
-            if rnd=='asm2':w=w.replace('((ra) & (rb)) ^ ((ra) & (rc)) ^ ((rb) & (rc))','((ra) & (rb)) | (((ra) | (rb)) & (rc))')
+    for rnd in ['default','early','earlyCh','maj2','add','delayed','delayedCh','unroll']:
+        w=src.replace('avx2,bmi2',tgt)
+        if rnd!='default':
+            w=w.replace('((ra) & (rb)) ^ ((ra) & (rc)) ^ ((rb) & (rc))','((rb) & (rc)) ^ ((ra) & ((rb) ^ (rc)))')
+            w=w.replace('(rh) + s1_ + ch_ + (wki)','((rh) + (wki)) + ch_ + s1_')
+        if 'Ch' in rnd: w=w.replace('((re) & (rf)) ^ ((~(re)) & (rg))','(rg) ^ ((re) & ((rf) ^ (rg)))')
+        if rnd=='maj2':w=w.replace('((rb) & (rc)) ^ ((ra) & ((rb) ^ (rc)))','((rb) & (rc)) | ((ra) & ((rb) | (rc)))')
+        if rnd=='add':w=w.replace('((rh) + (wki)) + ch_ + s1_','((rh) + (wki)) + (ch_ + s1_)')
+        if 'delayed' in rnd:w=w.replace('((rh) + (wki)) + ch_ + s1_', '((rh) + (wki)) + ch_ + s1_').replace('(rd) += t1_;','(rd) += (rh) + (wki); asm("" : "+r"(rd)); (rd) += ch_ + s1_;')
+        if rnd=='unroll':w=w.replace('        for (std::size_t r = 0; r < 64;', '        #pragma clang loop unroll(full)\n        for (std::size_t r = 0; r < 64;').replace('        for (unsigned r = 16;', '        #pragma clang loop unroll(full)\n        for (unsigned r = 16;')
         variant(kind+'_'+str(len(tgt))+'_'+rnd,w)
 for name,src in [('old256',base),('new256',current)] if 'sha_ni' in Path('/proc/cpuinfo').read_text() else []:
  for ext in ['',',avx',',avx2']:
