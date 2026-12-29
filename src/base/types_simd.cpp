@@ -877,7 +877,11 @@ static void base64_encode_blocks_avx2(char* dst, const std::uint8_t* src, std::s
         : _mm_setr_epi8(71,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-19,-16,65,0,0));
     for (std::size_t q = 0; q < triplets; q += 8) {
         const auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
-        const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 8));
+        auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 8));
+        // Force the second load to materialize in an XMM register. The
+        // memory-form VINSERTI128 faulted at an exact guard-page boundary
+        // on the Haswell compatibility emulator despite its m128 operand.
+        asm volatile("" : "+x"(hi));
         const auto in = _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1), shuf);
         const auto t0 = _mm256_mulhi_epu16(_mm256_and_si256(in, mask0), mul0);
         const auto t1 = _mm256_mullo_epi16(_mm256_and_si256(in, mask1), mul1);
