@@ -1,4 +1,4 @@
-name: Temporary exact route backscan acceptance
+name: Temporary route mixed-load reversal and noise controls
 on:
   push:
     branches: [perf/x86-comparison]
@@ -173,28 +173,22 @@ jobs:
           [ "${#cpus[@]}" -ge 2 ]
           export BENCH_SERVER_CPU="${cpus[0]}" BENCH_CLIENT_CPU="${cpus[1]}"
           echo "Server $BENCH_SERVER_CPU client $BENCH_CLIENT_CPU"
-          for d in a b; do
-            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite pg-explain,transport)
+          # Repeat scheduled-arrival comparisons in both orders. Preserve
+          # independent physical cores and include identical-binary controls.
+          for label in a0 a1; do
+            echo "CONTROL $label"
+            (cd "$RUNNER_TEMP/a" && python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 100 --rps 50 --workers 16 --backlog 32)
           done
-          for d in b a a b; do
+          for d in a b b a b a a b; do
             echo "PRODUCTION $d"
             pushd "$RUNNER_TEMP/$d" >/dev/null
             head -n 1 /proc/stat
-            python3 tests/bench/run_http_bench.py --mode http-protocols --no-build --count 96 --pairs 9 --parallel 8
-            python3 tools/test.py bench --no-build --suite transport
             python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 100 --rps 50 --workers 16 --backlog 32
             head -n 1 /proc/stat
             popd >/dev/null
           done
-          for d in a b; do
-            (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" build/bin/fsusblog-bench-native --route-backscan)
-          done
-          for label in a0 a1 a1 a0; do
-            echo "NOISE-CONTROL $label (identical baseline binary)"
-            (cd "$RUNNER_TEMP/a" && taskset -c "$BENCH_CLIENT_CPU" build/bin/fsusblog-bench-native --route-backscan)
-          done
-          for d in b a a b a b b a; do
+          for d in a b b a; do
             echo "MEASUREMENT $d"
             (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" build/bin/fsusblog-bench-native --route-backscan)
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" build/bin/fsusblog-bench-native --route-match)
           done
-
