@@ -629,6 +629,20 @@ void test_low_level_primitives_and_crypto() {
                   "Reject invalid Base64 and hex bytes at any offset");
         }
     }
+    // Exercise malformed short inputs at each byte, not just bulk SIMD blocks.
+    for (const std::size_t length : {16uz, 20uz, 24uz, 28uz, 32uz, 36uz, 60uz}) {
+        for (std::size_t lane = 0; lane < length; ++lane) {
+            std::string value(length, 'A');
+            value[lane] = '+';
+            check(base64_decode(value) && !base64url_decode(value), "Short Base64 standard alphabet");
+            value[lane] = '_';
+            check(base64url_decode(value) && !base64_decode(value), "Short Base64 URL alphabet");
+            for (const char c : {'\x7f', static_cast<char>(0x80), static_cast<char>(0xff)}) {
+                value[lane] = c;
+                check(!base64_decode(value) && !base64url_decode(value), "Short Base64 invalid byte");
+            }
+        }
+    }
     check(!from_hex("zz", false).has_value() && !from_hex("AB", true).has_value(), "LUT from_hex rejects invalid");
     check(!base64_decode("@@@@").has_value() && !base64url_decode("abc+").has_value(), "LUT base64_decode rejects invalid");
 
