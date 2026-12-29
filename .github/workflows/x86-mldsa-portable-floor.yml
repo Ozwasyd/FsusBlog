@@ -1,4 +1,4 @@
-name: Temporary SHA-512 portable ISA floor
+name: Temporary combined SHA-2 portable ISA floor
 on:
   push:
     branches: [perf/x86-comparison]
@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 80fe6b2508c0abe4b17c213b30cf711f02f8e454
+          ref: 911e69b4318c6c677d7dfe49349b052315441589
           fetch-depth: 0
           persist-credentials: false
       - name: Install toolchain and PostgreSQL 18
