@@ -40,6 +40,22 @@ def _der_to_raw_hex(der: bytes) -> str:
 
 
 class SupportInfrastructureTest(unittest.TestCase):
+    def test_fixed_arrival_wait_releases_gil_until_absolute_deadline(self) -> None:
+        from tests.bench.bench_http_arrivals import _wait_until
+        with patch("tests.bench.bench_http_arrivals.time.perf_counter",
+                   side_effect=[1.0, 1.5, 2.0]), \
+             patch("tests.bench.bench_http_arrivals.time.sleep") as sleep:
+            _wait_until(2.0)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(1.0,), (0.5,)])
+
+    def test_fixed_arrival_wait_does_not_delay_late_requests(self) -> None:
+        from tests.bench.bench_http_arrivals import _wait_until
+        with patch("tests.bench.bench_http_arrivals.time.perf_counter",
+                   return_value=2.5), \
+             patch("tests.bench.bench_http_arrivals.time.sleep") as sleep:
+            _wait_until(2.0)
+        sleep.assert_not_called()
+
     def test_free_tcp_port_returns_valid_ephemeral_port(self) -> None:
         port = free_tcp_port()
         self.assertGreater(port, 0)
