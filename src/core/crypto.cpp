@@ -614,8 +614,8 @@ void sha512_compress_blocks(std::array<std::uint64_t, 8>& st, const std::uint8_t
     static const CompressBlocks selected = []() noexcept -> CompressBlocks {
         if (has_sha512_ni()) return sha512_compress_blocks_ni;
         if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
-            // The revised VL schedule was beneficial on Granite Rapids
-            // but not on all AVX-512 hosts. Keep the established AVX2
+            // The revised VL schedule was beneficial on measured Granite Rapids and Emerald Rapids
+            // systems, but not on all AVX-512 hosts. Keep the established AVX2
             // path for all other models.
             unsigned a,b,c,d;
             const bool intel = __get_cpuid(0, &a, &b, &c, &d) &&
@@ -623,7 +623,7 @@ void sha512_compress_blocks(std::array<std::uint64_t, 8>& st, const std::uint8_t
             if (intel && __get_cpuid(1, &a, &b, &c, &d)) {
                 const unsigned family = (a >> 8) & 0xf;
                 const unsigned model = ((a >> 4) & 0xf) | ((a >> 12) & 0xf0);
-                if (family == 6 && model == 0xad &&
+                if (family == 6 && (model == 0xad || model == 0xcf) &&
                     __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
                     __builtin_cpu_supports("bmi")) return sha512_compress_blocks_vl;
             }
