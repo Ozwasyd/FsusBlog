@@ -38,8 +38,8 @@ jobs:
           set -euo pipefail
           lscpu
           clang++-19 --version
-          git worktree add --detach "$RUNNER_TEMP/a" c03df36396787d30a8399e91876a103c42279b11
-          git worktree add --detach "$RUNNER_TEMP/b" 4fda7a0c21a0ae767ed3bacfa6db9ae66aa2c6a9
+          git worktree add --detach "$RUNNER_TEMP/a" f88c1d92a24a5d7c296e13d5c5a07fcc082f8f2f
+          git worktree add --detach "$RUNNER_TEMP/b" bc3afd4352cc20ba1090bcbbc1f614ba8a0bd763
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
           from pathlib import Path
