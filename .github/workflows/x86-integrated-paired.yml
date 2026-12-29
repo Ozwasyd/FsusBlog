@@ -55,7 +55,7 @@ jobs:
               cd "$RUNNER_TEMP/$d"
               git rev-parse HEAD
               python3 tools/test.py bench --no-build --suite crc16,crc32,sha2,http1,transport
-              python3 tests/bench/run_http_bench.py --mode http-protocols --no-build --count 4096 --pairs 3 --parallel 8
+              python3 tests/bench/run_http_bench.py --mode http-protocols --no-build --count 256 --pairs 9 --parallel 8
               python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 100 --rps 50 --workers 16 --backlog 32
             )
           done
