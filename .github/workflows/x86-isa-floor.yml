@@ -1,0 +1,41 @@
+name: Temporary x86 portable floor acceptance
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [.github/workflows/x86-isa-floor.yml]
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install compiler and emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev qemu-user
+          clang++-19 --version
+          qemu-x86_64 --version
+      - name: Build exact portable candidate
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/candidate" 4613d097cbd7bb537dc8f1ed43523121eed3ff28
+          cd "$RUNNER_TEMP/candidate"
+          git rev-parse HEAD
+          python3 tools/build.py --portable --targets native-tests -j 4
+      - name: Verify baseline and AVX2 fallback paths
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/candidate"
+          for cpu in Westmere Haswell; do
+            echo "CPU $cpu"
+            for test in crypto.low_level_primitives crypto.phase4_fast_paths_parity aeds.crc16_fold_boundaries engines.zip_image_js pqc.post_and_acvp_kats; do
+              qemu-x86_64 -cpu "$cpu" build/bin/fsusblog-test-native --filter "$test"
+            done
+          done
