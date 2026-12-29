@@ -1,4 +1,4 @@
-name: Temporary production mixed-load hotspot profile
+name: Temporary fixed-arrival driver control
 on:
   push:
     branches: [perf/x86-comparison]
@@ -37,7 +37,7 @@ jobs:
         run: |
           set -euo pipefail
           lscpu
-          git worktree add --detach "$RUNNER_TEMP/profile" 20fda3cb1dfdea330da410ec4a3932ab48da97c7
+          git worktree add --detach "$RUNNER_TEMP/profile" f4f16f9305d6bd30f20d4bc883d5d39099139d1e
           cd "$RUNNER_TEMP/profile"
           python3 tools/build.py --native --targets prod -j 4
           if ! perf --version; then
@@ -73,7 +73,7 @@ jobs:
                           try: data[name] = (root/name).read_text()
                           except OSError as exc: data[name] = str(exc)
                       return data
-                  before = snap()
+                  before = snap()\n                  client_cpu_start = time.process_time()
                   duration = len(workload)/args.rps + 2
                   perf = os.environ.get("PERF_BIN","")
                   work = pathlib.Path(os.environ["RUNNER_TEMP"])
@@ -95,7 +95,7 @@ jobs:
           marker='        print("Mixed fixed arrivals: "'
           assert marker in s
           after = r'''
-                  after = snap()
+                  after = snap()\n                  print("Client CPU seconds:",time.process_time()-client_cpu_start,flush=True)
                   print("Profile process baseline:",json.dumps(before),flush=True)
                   print("Profile process final:",json.dumps(after),flush=True)
                   for name,proc,out in procs:
@@ -116,16 +116,23 @@ jobs:
           p.write_text(s)
           PY
           python3 -m py_compile tests/bench/run_http_bench.py
-      - name: Profile 60-second mixed workloads
+      - name: Compare fixed-arrival scheduler on the same server binary
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/profile"
-          for pair in "300 150" "600 300"; do
-            read -r drafts rps <<< "$pair"
-            echo "PROFILE LOAD drafts=$drafts rps=$rps"
-            if python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts "$drafts" --rps "$rps" --workers 32 --backlog 256; then
-              echo "PROFILE RESULT $rps successful"
-            else
-              echo "PROFILE RESULT $rps nonzero exit; investigate failure and capacity, not acceptance"
-            fi
+          cp tests/bench/bench_http_arrivals.py "$RUNNER_TEMP/driver-original.py"
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('tests/bench/bench_http_arrivals.py')
+          s=p.read_text()
+          # Indentation is exact, and all arrivals retain the original due time.
+          old="                if delay > 0.011:\\n                    time.sleep(delay - 0.010)\\n                while time.perf_counter() < due:\\n                    pass".replace("\\n","\n")
+          assert s.count(old)==1
+          p.write_text(s.replace(old,"                if delay > 0:\\n                    time.sleep(delay)".replace("\\n","\n")))
+          PY
+          cp tests/bench/bench_http_arrivals.py "$RUNNER_TEMP/driver-sleep.py"
+          for mode in original sleep sleep original; do
+            cp "$RUNNER_TEMP/driver-$mode.py" tests/bench/bench_http_arrivals.py
+            echo "DRIVER CONTROL $mode"
+            python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 300 --rps 150 --workers 32 --backlog 256
           done
