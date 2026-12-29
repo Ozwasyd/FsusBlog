@@ -27,3 +27,9 @@ jobs:
           command -v clang++-19 || sudo apt-get install -y clang-19
           clang++-19 -std=c++23 -O3 -msse4.2 -mpclmul -maes /tmp/kernels.cpp -o /tmp/bench
           taskset -c 1 /tmp/bench
+
+      - name: Confirm coefficient parity and measure accelerated transforms
+        run: |
+          python3 ntt.py
+          clang++-19 -std=c++23 -O3 -msse4.2 -mpclmul -maes /tmp/ntt.cpp src/core/asm/x86_64/{mlkem,mldsa}_ntt_x86_64.S -o /tmp/ntt
+          taskset -c 1 /tmp/ntt

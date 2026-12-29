@@ -932,11 +932,138 @@ void kem_polyvec_dot3_x3(KemPoly r[3], const KemPoly a[3][3], const KemPoly b[3]
 #endif
 }
 
+#if defined(__x86_64__)
+inline bool kem_has_ifma() noexcept {
+    return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw")
+        && __builtin_cpu_supports("avx512ifma");
+}
+
+// The outer butterflies share one twiddle across 128 coefficients. Bias
+// the signed low Montgomery word by 2^15 in bits 36..51. IFMA ignores bits
+// above bit 51, so the carry out of the biased word is discarded for free.
+template<std::int16_t Z, std::int16_t ZInv>
+__attribute__((target("avx512f,avx512bw,avx512ifma"), always_inline))
+inline __m128i kem_outer_mul(__m128i input) noexcept {
+    const auto x = _mm512_cvtepi16_epi64(input);
+    const auto factor = _mm512_set1_epi64(std::uint64_t{static_cast<std::uint16_t>(ZInv)} << 36);
+    const auto t = _mm512_madd52lo_epu64(_mm512_set1_epi64(1LL << 51), x, factor);
+    const auto correction = _mm512_madd52hi_epu64(_mm512_setzero_si512(), t, _mm512_set1_epi64(kKemQ));
+    const auto product = _mm512_madd52lo_epu64(_mm512_set1_epi64(kKemQ << 15), x, _mm512_set1_epi64(Z));
+    return _mm512_cvtepi64_epi16(_mm512_sub_epi64(_mm512_srli_epi64(product, 16), correction));
+}
+
+template<int Len, bool Inverse>
+__attribute__((target("avx512f,avx512bw,avx512ifma"), always_inline))
+inline void kem_stage(__m512i (&rows)[8]) noexcept {
+    // Deinterleave groups of Len coefficients. The same index permutation
+    // restores the output order when applied in reverse.
+    static constexpr auto indices = [] {
+        std::array<std::array<std::uint16_t, 32>, 4> idx{};
+        for (int j = 0; j < 32; ++j) {
+            idx[0][j] = j / Len * 2 * Len + j % Len;
+            idx[1][j] = idx[0][j] + Len;
+            idx[2][j] = (j / Len % 2) * 32 + j / (2 * Len) * Len + j % Len;
+            idx[3][j] = idx[2][j] + 16;
+        }
+        return idx;
+    }();
+    static constexpr auto factors = [] {
+        std::array<std::array<std::int16_t, 128>, 2> t{};
+        for (int i = 0; i < 128; ++i) {
+            const int k = (Inverse ? 128 - 256 / Len : 128 / Len) + i / Len;
+            t[0][i] = Inverse ? kKemTbl.inv_zetas[k] : kKemTbl.zetas[k];
+            t[1][i] = Inverse ? kKemTbl.inv_zetas_qinv[k] : kKemTbl.zetas_qinv[k];
+        }
+        return t;
+    }();
+    #pragma clang loop unroll(full)
+    for (int i = 0; i < 4; ++i) {
+        constexpr int step = Len >= 32 ? Len / 32 : 1;
+        auto& lo = rows[i / step * 2 * step + i % step];
+        auto& hi = rows[i / step * 2 * step + i % step + step];
+        auto a = lo, b = hi;
+        if constexpr (Len < 32) {
+            a = _mm512_permutex2var_epi16(lo, _mm512_loadu_si512(indices[0].data()), hi);
+            b = _mm512_permutex2var_epi16(lo, _mm512_loadu_si512(indices[1].data()), hi);
+        }
+        const auto q = _mm512_set1_epi16(kKemQ);
+        const auto x = Inverse ? _mm512_sub_epi16(b, a) : b;
+        const auto t = _mm512_mullo_epi16(x, _mm512_loadu_si512(factors[1].data() + 32 * i));
+        const auto m = _mm512_sub_epi16(_mm512_mulhi_epi16(x, _mm512_loadu_si512(factors[0].data() + 32 * i)),
+                                        _mm512_mulhi_epi16(q, t));
+        if constexpr (Inverse) {
+            a = _mm512_add_epi16(a, b);
+            b = m;
+        } else {
+            b = _mm512_sub_epi16(a, m);
+            a = _mm512_add_epi16(a, m);
+        }
+        // Match the AVX2 representative used between layers.
+        if constexpr (Inverse || Len == 2) {
+            const auto v = _mm512_set1_epi16(20159);
+            a = _mm512_sub_epi16(a, _mm512_mullo_epi16(q, _mm512_srai_epi16(_mm512_mulhi_epi16(a, v), 10)));
+            if constexpr (!Inverse)
+                b = _mm512_sub_epi16(b, _mm512_mullo_epi16(q, _mm512_srai_epi16(_mm512_mulhi_epi16(b, v), 10)));
+        }
+        if constexpr (Len < 32) {
+            lo = _mm512_permutex2var_epi16(a, _mm512_loadu_si512(indices[2].data()), b);
+            hi = _mm512_permutex2var_epi16(a, _mm512_loadu_si512(indices[3].data()), b);
+        } else {
+            lo = a;
+            hi = b;
+        }
+    }
+}
+
+template<bool Inverse>
+__attribute__((target("avx512f,avx512bw,avx512ifma")))
+void kem_ntt_ifma(std::int16_t* p) noexcept {
+    __m512i rows[8];
+    if constexpr (!Inverse) {
+        for (int i = 0; i < 128; i += 8) {
+            const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+            const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 128));
+            const auto m = kem_outer_mul<kKemTbl.zetas[1], kKemTbl.zetas_qinv[1]>(b);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i), _mm_add_epi16(a, m));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i + 128), _mm_sub_epi16(a, m));
+        }
+    }
+    for (int i = 0; i < 8; ++i) rows[i] = _mm512_loadu_si512(p + 32 * i);
+    if constexpr (Inverse) {
+        kem_stage<2, true>(rows);
+        kem_stage<4, true>(rows);
+        kem_stage<8, true>(rows);
+        kem_stage<16, true>(rows);
+        kem_stage<32, true>(rows);
+        kem_stage<64, true>(rows);
+    } else {
+        kem_stage<64, false>(rows);
+        kem_stage<32, false>(rows);
+        kem_stage<16, false>(rows);
+        kem_stage<8, false>(rows);
+        kem_stage<4, false>(rows);
+        kem_stage<2, false>(rows);
+    }
+    for (int i = 0; i < 8; ++i) _mm512_storeu_si512(p + 32 * i, rows[i]);
+    if constexpr (Inverse) {
+        for (int i = 0; i < 128; i += 8) {
+            const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+            const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 128));
+            const auto u = kem_outer_mul<kKemTbl.inv_zetas[127], kKemTbl.inv_zetas_qinv[127]>(_mm_add_epi16(a, b));
+            const auto v = kem_outer_mul<kKemTbl.inv_zetas[126], kKemTbl.inv_zetas_qinv[126]>(_mm_sub_epi16(b, a));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i), u);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i + 128), v);
+        }
+    }
+}
+#endif
+
 void kem_poly_ntt(KemPoly& p) noexcept {
 #if defined(__aarch64__)
     fsus_mlkem_ntt_arm64(p.c, kKemTbl.zetas.data(), kKemTbl.zetas_qinv.data());
 #else
 #if defined(__x86_64__)
+    if (kem_has_ifma()) return kem_ntt_ifma<false>(p.c);
     if (x86_has_avx2()) [[likely]] {
         fsus_mlkem_ntt_avx2(p.c, kKemTbl.zetas.data(), kKemTbl.zetas_qinv.data());
         return;
@@ -962,6 +1089,7 @@ void kem_poly_invntt(KemPoly& p) noexcept {
     fsus_mlkem_invntt_arm64(p.c, kKemTbl.inv_zetas.data(), kKemTbl.inv_zetas_qinv.data());
 #else
 #if defined(__x86_64__)
+    if (kem_has_ifma()) return kem_ntt_ifma<true>(p.c);
     if (x86_has_avx2()) [[likely]] {
         fsus_mlkem_invntt_avx2(p.c, kKemTbl.inv_zetas.data(), kKemTbl.inv_zetas_qinv.data());
         return;
