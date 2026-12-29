@@ -1,4 +1,4 @@
-name: Temporary route reverse scan full portable verification
+name: Temporary CRLF portable full verification
 on:
   push:
     branches: [perf/x86-comparison]
@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5f239bdc949317462f5cafba8036106fa08c0350
+          ref: 3127f6b0fc8be263874568d935ebd79812bc3667
           fetch-depth: 0
           persist-credentials: false
       - name: Install toolchain and PostgreSQL 18
