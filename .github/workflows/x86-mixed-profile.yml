@@ -56,6 +56,10 @@ jobs:
           marker = '    with isolated_stack(prefix="fsusv3_bench_arr_") as s:'
           assert s.count(marker)==1
           s = s.replace(marker, '    rows = subprocess.check_output(["lscpu","-p=CPU,CORE,SOCKET"],text=True).splitlines()\n    groups = {}\n    for row in rows:\n        if not row.startswith("#"):\n            cpu,core,socket=row.split(",")\n            groups.setdefault((core,socket),[]).append(int(cpu))\n    g=list(groups.values())\n    service=set(g[0]); client=set(sum(g[1:],[]))\n    assert client and not service & client\n    os.sched_setaffinity(0,service)\n'+marker,1)
+          # Prepare fixtures below the actual authenticated write admission rate.
+          marker = '        for index in range(args.drafts):\n'
+          assert s.count(marker)==1
+          s=s.replace(marker,marker+'            time.sleep(0.075)\n',1)
           marker = '        result = run_arrivals(\n'
           assert s.count(marker)==1
           pre = r'''
