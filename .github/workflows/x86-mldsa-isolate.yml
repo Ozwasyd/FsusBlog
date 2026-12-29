@@ -11,6 +11,7 @@ jobs:
       fail-fast: false
       matrix:
         mode: [portable]
+        attempt: [1, 2, 3]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     env:
@@ -22,7 +23,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Probe hardware IFMA before compiling
+        id: cpu
+        run: |
+          lscpu
+          if grep -qw avx512ifma /proc/cpuinfo && grep -qw avx512f /proc/cpuinfo; then
+            echo "supported=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "supported=false" >> "$GITHUB_OUTPUT"
+            echo "No hardware IFMA exposed; skip performance qualification."
+          fi
       - name: Install toolchain and PostgreSQL 18
+        if: steps.cpu.outputs.supported == 'true'
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -34,6 +46,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
           sudo systemctl stop postgresql || true
       - name: Prepare four isolated transform variants
+        if: steps.cpu.outputs.supported == 'true'
         run: |
           set -euo pipefail
           lscpu
@@ -117,6 +130,7 @@ jobs:
             )
           done
       - name: Build and validate each variant
+        if: steps.cpu.outputs.supported == 'true'
         run: |
           set -euo pipefail
           for d in a f i b; do
@@ -125,6 +139,7 @@ jobs:
             "$RUNNER_TEMP/$d/build/bin/fsusblog-test-native" --filter pqc.post_and_acvp_kats
           done
       - name: Compare deterministic signing and verification
+        if: steps.cpu.outputs.supported == 'true'
         run: |
           set -euo pipefail
           cpu="$(lscpu -p=CPU,CORE,SOCKET | awk -F, '!/^#/ {print $1;exit}')"
