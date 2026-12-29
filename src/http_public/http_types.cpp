@@ -1469,6 +1469,26 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     out_params.assign_path_slice(n0, path, v0);
 }
 
+// Subtraction-based zero detection may propagate a borrow into an adjacent
+// byte equal to one. A reverse search needs an exact mask, not merely a
+// reliable indication that some byte is zero.
+[[nodiscard]] constexpr std::uint64_t route_zero_byte_mask(std::uint64_t value) noexcept {
+    constexpr std::uint64_t low7 = 0x7F7F7F7F7F7F7F7FULL;
+    return ~(((value & low7) + low7) | value | low7) & 0x8080808080808080ULL;
+}
+static_assert([] {
+    for (unsigned lane = 0; lane < 8; ++lane) {
+        for (unsigned byte = 0; byte < 256; ++byte) {
+            const auto shift = lane * 8;
+            const auto value = (0x0101010101010101ULL & ~(0xFFULL << shift)) |
+                               (std::uint64_t{byte} << shift);
+            const auto expected = byte == 0 ? (0x80ULL << shift) : 0;
+            if (route_zero_byte_mask(value) != expected) return false;
+        }
+    }
+    return true;
+}());
+
 [[nodiscard]] [[gnu::always_inline]] inline const char* find_last_slash_fast(const char* p0, std::size_t len) noexcept {
     // Caller guarantees len >= 2, p0[0] == '/', p0[len - 1] != '/'.
     const char* cur = p0 + len - 1;
@@ -1483,7 +1503,7 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
         cur -= 16;
     }
 #elif defined(__SSE2__)
-    if (len >= 17) [[likely]] {
+    while (cur - p0 >= 16) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur - 16));
         const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8('/'))));
         if (mask != 0) [[likely]] {
@@ -1498,7 +1518,7 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
             std::uint64_t w;
             std::memcpy(&w, cur - 8, 8);
             const std::uint64_t x = w ^ kSlashMask;
-            const std::uint64_t hits = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+            const std::uint64_t hits = route_zero_byte_mask(x);
             if (hits != 0) [[likely]] {
                 if constexpr (std::endian::native == std::endian::little) {
                     return (cur - 1) - (static_cast<std::size_t>(std::countl_zero(hits)) >> 3);
