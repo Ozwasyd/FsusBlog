@@ -1,0 +1,29 @@
+name: Temporary H1 validation and WebSocket kernel qualification
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [h1-ws-kernel-bench.cpp, .github/workflows/x86-h1-ws-kernel.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      matrix:
+        sample: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare portable and native machine code paths
+        run: |
+          set -euo pipefail
+          lscpu
+          command -v clang++-19 || sudo apt-get install -y clang-19
+          for mode in portable native; do
+            echo "MODE $mode"
+            if [ "$mode" = portable ]; then flags="-msse4.2 -mpclmul -maes"; else flags="-march=native"; fi
+            clang++-19 -std=c++23 -O3 $flags h1-ws-kernel-bench.cpp -o /tmp/h1-ws-kernel
+            taskset -c 1 /tmp/h1-ws-kernel
+          done
