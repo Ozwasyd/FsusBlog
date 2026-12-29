@@ -44,18 +44,38 @@ jobs:
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite crc16,sha2,http1,transport)
           done
+      - name: Prepare identical rate-aware benchmark fixtures
+        run: |
+          set -euo pipefail
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && python3 - <<'PYFIX'
+          from pathlib import Path
+          p = Path('tests/bench/run_http_bench.py')
+          s = p.read_text()
+          assert 'import sys\n' in s and '        for index in range(args.drafts):\n' in s
+          p.write_text(s.replace('import sys\n', 'import sys\nimport time\n', 1).replace('        for index in range(args.drafts):\n', '        for index in range(args.drafts):\n            time.sleep(0.04)  # Pace setup below the unchanged 60/s command budget.\n', 1))
+          p = Path('tests/bench/bench_http_protocols.py')
+          s = p.read_text()
+          old = 'result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True)'
+          assert old in s
+          p.write_text(s.replace(old, 'result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)\n    if result.returncode:\n        from collections import Counter\n        received = Counter(row.split()[1] for row in result.stdout.splitlines() if len(row.split()) >= 2)\n        raise RuntimeError(f"curl exit={result.returncode}; HTTP statuses={received}; stderr={result.stderr[:500]}")', 1))
+          PYFIX
+            )
+          done
       - name: ABBA integrated comparison
         run: |
           set -euo pipefail
           i=0
+          rc=0
           for d in a b b a; do
             i=$((i+1))
             echo "MEASUREMENT $i $d"
-            (
-              cd "$RUNNER_TEMP/$d"
-              git rev-parse HEAD
-              python3 tools/test.py bench --no-build --suite crc16,crc32,sha2,http1,transport
-              python3 tests/bench/run_http_bench.py --mode http-protocols --no-build --count 256 --pairs 9 --parallel 8
-              python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 100 --rps 50 --workers 16 --backlog 32
-            )
+            pushd "$RUNNER_TEMP/$d" >/dev/null
+            git rev-parse HEAD
+            python3 tools/test.py bench --no-build --suite crc16,crc32,sha2,aead,image,http1,transport || rc=1
+            # 96 is the fixture default; the unmodified shared per-IP budget is 400/s.
+            python3 tests/bench/run_http_bench.py --mode http-protocols --no-build --count 96 --pairs 9 --parallel 8 || rc=1
+            python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 100 --rps 50 --workers 16 --backlog 32 || rc=1
+            popd >/dev/null
           done
+          exit "$rc"
