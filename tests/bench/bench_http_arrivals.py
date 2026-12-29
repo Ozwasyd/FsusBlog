@@ -71,6 +71,14 @@ def summarize(results: list[Result], scheduled_seconds: float, wall_seconds: flo
     }
 
 
+def _wait_until(due: float) -> None:
+    # A busy wait holds the Python GIL and delays request workers even
+    # when the producer and service are assigned separate physical cores.
+    # Keep the original absolute deadline, including any late arrival.
+    while (delay := due - time.perf_counter()) > 0:
+        time.sleep(delay)
+
+
 def run(origin: str, workload: list[Request], *, rps: float, seconds: float,
         workers: int = 16, backlog: int = 32, timeout: float = 3.0) -> dict:
     target = urlsplit(origin)
@@ -129,11 +137,7 @@ def run(origin: str, workload: list[Request], *, rps: float, seconds: float,
             for i in range(count):
                 request = workload[i % len(workload)]
                 due = started + i / rps
-                delay = due - time.perf_counter()
-                if delay > 0.011:
-                    time.sleep(delay - 0.010)
-                while time.perf_counter() < due:
-                    pass
+                _wait_until(due)
                 if not capacity.acquire(blocking=False):
                     dropped.append(Result(request.kind, "dropped", None, None, None, None, 0))
                     continue
