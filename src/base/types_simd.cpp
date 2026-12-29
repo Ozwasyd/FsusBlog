@@ -1081,7 +1081,7 @@ std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {
     const auto* p = reinterpret_cast<const std::uint8_t*>(data);
     const __m128i cr = _mm_set1_epi8('\r');
     std::size_t i = 0;
-    if (len >= 256) {
+    if (i + 19 <= len) {
         const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
         const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 2));
         const __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(v0, cr), _mm_cmpeq_epi8(v2, cr));
@@ -1093,10 +1093,10 @@ std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {
             mask &= (mask - 1u);
         }
         i += 16;
-    }
-    if (i == 16 && has_avx2()) {
-        const auto hit=scan_crlf_wide<true>(p,len,i);
-        if(hit!=std::string_view::npos)return hit;
+        if (len >= 256 && has_avx2()) {
+            const auto hit=scan_crlf_wide<true>(p,len,i);
+            if(hit!=std::string_view::npos)return hit;
+        }
     }
     while (i + 19 <= len) {
         const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
@@ -1121,7 +1121,7 @@ std::size_t find_crlf_simd(const char* data, std::size_t len) noexcept {
     const auto* p = reinterpret_cast<const std::uint8_t*>(data);
     const __m128i cr = _mm_set1_epi8('\r');
     std::size_t i = 0;
-    if (len >= 256) {
+    if (i + 17 <= len) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
         unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, cr)));
         while (mask != 0) {
@@ -1131,10 +1131,10 @@ std::size_t find_crlf_simd(const char* data, std::size_t len) noexcept {
             mask &= (mask - 1u);
         }
         i += 16;
-    }
-    if (i == 16 && has_avx2()) {
-        const auto hit=scan_crlf_wide<false>(p,len,i);
-        if(hit!=std::string_view::npos)return hit;
+        if (len >= 256 && has_avx2()) {
+            const auto hit=scan_crlf_wide<false>(p,len,i);
+            if(hit!=std::string_view::npos)return hit;
+        }
     }
     while (i + 17 <= len) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
