@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: d1242db142bae77c84e93df7e67c9970c884ba64
+          ref: 16c5d49714d3ebff1d705d906680de0f6bc7268c
           fetch-depth: 0
           persist-credentials: false
       - name: Install toolchain and PostgreSQL 18
