@@ -1,0 +1,25 @@
+name: Temporary SHA-256 no-SHA-NI software path
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [sha256-software-bench.cpp, .github/workflows/x86-sha256-software.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      matrix:
+        sample: [1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Evaluate forced software paths on actual hardware
+        run: |
+          set -euo pipefail
+          lscpu
+          command -v clang++-19 || sudo apt-get install -y clang-19
+          clang++-19 -std=c++23 -O3 -msse4.2 -mpclmul -maes sha256-software-bench.cpp -o /tmp/sha256-software
+          taskset -c 1 /tmp/sha256-software
