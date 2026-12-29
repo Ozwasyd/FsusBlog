@@ -1,4 +1,4 @@
-name: Temporary issue 305 final codec and checksum qualification
+name: Temporary issue 305 common-harness final qualification
 on:
   push:
     branches: [perf/x86-comparison]
@@ -39,7 +39,7 @@ jobs:
           lscpu
           clang++-19 --version
           git worktree add --detach "$RUNNER_TEMP/a" 4355971cf558be2038cdb531cad0cb510db46d5c
-          git worktree add --detach "$RUNNER_TEMP/b" c03df36396787d30a8399e91876a103c42279b11
+          git worktree add --detach "$RUNNER_TEMP/b" f88c1d92a24a5d7c296e13d5c5a07fcc082f8f2f
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
           from pathlib import Path
@@ -65,6 +65,92 @@ jobs:
               server.bind_and_start("127.0.0.1", 0, 1);
               pin("BENCH_CLIENT_CPU");'''
           p.write_text('#include <sched.h>\n' + s[:start] + block.replace(old,new,1) + s[end:])
+          PY
+            )
+          done
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
+          from pathlib import Path
+          p=Path("tests/bench/native_microbench.cpp")
+          s=p.read_text()
+          marker="void run_h2_upload_benchmarks() {"
+          assert s.count(marker)==1
+          code=r'''
+          void issue305_crc32() {
+              std::vector<std::uint8_t> data(1048576 + 64);
+              for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i * 43 + i / 79);
+              for (std::size_t size : {7, 15, 16, 31, 48, 63, 64, 79, 128, 192, 255, 256, 1024, 16384, 1048576}) {
+                  const auto n = 64 * 1048576 / (size + 32);
+                  std::uint32_t sum = 0;
+                  const auto start = monotonic_ns();
+                  for (std::size_t i = 0; i < n; ++i)
+                      sum += zip::crc32(std::span(data).subspan(i & 63, size), static_cast<std::uint32_t>(i));
+                  const auto ns = static_cast<double>(monotonic_ns() - start) / n;
+                  std::cout << std::format("CRC-32 bytes={} n={} {:.2f} ns/op {:.1f} MiB/s sum={}\n",
+                      size, n, ns, 1e9 * size / (ns * 1048576.0), sum);
+              }
+          }
+          
+          void issue305_image() {
+              image::RgbaBitmap bmp{513, 257, std::vector<std::uint8_t>(513 * 257 * 4)};
+              for (std::size_t i = 0; i < bmp.pixels.size(); ++i)
+                  bmp.pixels[i] = i % 4 == 3 ? 255 : static_cast<std::uint8_t>(i * 17 + i / 513);
+              auto measure = [&](std::string_view name, auto encode, auto decode, bool lossless) {
+                  const auto sample = encode(bmp);
+                  const auto pixels = decode(sample);
+                  if (!pixels || (lossless && pixels->pixels != bmp.pixels)) throw std::runtime_error("image round trip");
+                  constexpr int n = 48;
+                  std::uint32_t sum = 0;
+                  auto start = monotonic_ns();
+                  for (int i = 0; i < n; ++i) sum += encode(bmp)[i];
+                  const auto enc = monotonic_ns() - start;
+                  start = monotonic_ns();
+                  for (int i = 0; i < n; ++i) sum += decode(sample).value().pixels[i];
+                  const auto dec = monotonic_ns() - start;
+                  std::cout << std::format("{} encode={:.2f} decode={:.2f} us/op encoded_crc={} pixel_crc={} sum={}\n",
+                      name, enc / (1000.0 * n), dec / (1000.0 * n), zip::crc32(sample), zip::crc32(pixels->pixels), sum);
+              };
+              measure("JPEG", image::encode_jpeg_q90, image::decode_jpeg, false);
+              measure("PNG", image::encode_png, image::decode_png, true);
+              measure("VP8L", image::encode_lossless_webp, image::decode_static_webp, true);
+          }
+          
+          
+          void run_issue305_codecs() {
+              issue305_crc32();
+              issue305_image();
+              for(std::size_t n:{12uz,21uz,24uz,27uz,36uz,45uz,57uz,96uz,3072uz,65536uz}) {
+                  std::vector<std::uint8_t> input(n);
+                  for(std::size_t i=0;i<n;++i)input[i]=static_cast<std::uint8_t>(i*37+17);
+                  for(bool url:{false,true}) {
+                      const auto encoded=base64_encode(input,url,true);
+                      std::vector<std::uint8_t> dst(n);
+                      std::size_t count=std::clamp<std::size_t>(2000000/n,1000,200000);
+                      std::uint64_t sum=0;
+                      const auto start=monotonic_ns();
+                      for(std::size_t i=0;i<count;++i) {
+                          auto s=base64_encode(input,url,true);
+                          asm volatile(""::"g"(s.data()):"memory");
+                          sum+=s.size();
+                      }
+                      const auto mid=monotonic_ns();
+                      for(std::size_t i=0;i<count;++i){
+                          std::size_t decoded=0;
+                          if(!base64_decode_into(encoded,dst,decoded,url,true)||decoded!=n)throw std::runtime_error("decode");
+                          sum+=dst[i%n];
+                      }
+                      const auto end=monotonic_ns();
+                      if(dst!=input)throw std::runtime_error("base64 parity");
+                      std::cout<<std::format("Issue305Base64 raw={} encoded={} url={} encode={:.3f} decode={:.3f} ns/op sum={}\n",n,encoded.size(),url,double(mid-start)/count,double(end-mid)/count,sum);
+                  }
+              }
+          }
+          
+          '''
+          s=s.replace(marker,code+marker,1)
+          marker='        if (std::string_view(argv[i]) == "--h2-upload") {'
+          assert s.count(marker)==1
+          p.write_text(s.replace(marker,'        if (std::string_view(argv[i]) == "--issue305-codecs") {\n            run_issue305_codecs();\n            return 0;\n        }\n'+marker,1))
           PY
             )
           done
@@ -132,6 +218,10 @@ jobs:
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite pg-explain,transport)
           done
+          for label in a0 a1; do
+            echo "CONTROL $label"
+            (cd "$RUNNER_TEMP/a" && python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 300 --rps 150 --workers 32 --backlog 256)
+          done
           for d in b a a b; do
             echo "PRODUCTION $d"
             pushd "$RUNNER_TEMP/$d" >/dev/null
@@ -143,14 +233,14 @@ jobs:
             popd >/dev/null
           done
           for d in a b; do
-            (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" python3 tools/test.py bench --no-build --suite micro,crc32,image)
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" build/bin/fsusblog-bench-native --issue305-codecs)
           done
           for label in a0 a1 a1 a0; do
             echo "NOISE-CONTROL $label (identical baseline binary)"
-            (cd "$RUNNER_TEMP/a" && taskset -c "$BENCH_CLIENT_CPU" python3 tools/test.py bench --no-build --suite micro,crc32,image)
+            (cd "$RUNNER_TEMP/a" && taskset -c "$BENCH_CLIENT_CPU" build/bin/fsusblog-bench-native --issue305-codecs)
           done
           for d in b a a b; do
             echo "MEASUREMENT $d"
-            (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" python3 tools/test.py bench --no-build --suite micro,crc32,image)
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$BENCH_CLIENT_CPU" build/bin/fsusblog-bench-native --issue305-codecs)
           done
 
