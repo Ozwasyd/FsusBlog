@@ -10,6 +10,9 @@ module;
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 module fsus.http.types;
 
 import std;
@@ -308,6 +311,19 @@ bool assign_request_target(std::string_view target, Request& out_req) {
 }
 
 std::optional<std::string> url_decode(std::string_view encoded, bool plus_as_space) {
+#if defined(__x86_64__)
+    // Ordinary long paths do not need a byte-at-a-time copy. Keep the
+    // original decoder for any escape or query-space transformation.
+    if (encoded.size() >= 64 && fsus::detail::has_avx2()) {
+        const auto special = plus_as_space
+            ? fsus::detail::find_any_avx2(encoded.data(), 0, encoded.size(), '%', '+')
+            : fsus::detail::find_any_avx2(encoded.data(), 0, encoded.size(), '%');
+        if (special == encoded.size()) {
+            if (!is_valid_utf8_no_nul(encoded)) return std::nullopt;
+            return std::string(encoded);
+        }
+    }
+#endif
     auto hex = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -338,7 +354,51 @@ std::optional<std::string> url_decode(std::string_view encoded, bool plus_as_spa
     return out;
 }
 
+#if defined(__x86_64__)
+__attribute__((target("avx2")))
+static std::string html_escape_runs_avx2(std::string_view raw) {
+    std::string out;
+    std::size_t start = 0;
+    auto emit = [&](std::size_t pos) {
+        if (start == 0) out.reserve(raw.size() + 16);
+        out.append(raw.data() + start, pos - start);
+        switch (raw[pos]) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+        }
+        start = pos + 1;
+    };
+    std::size_t i = 0;
+    for (; raw.size() - i >= 32; i += 32) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(raw.data() + i));
+        const auto hit = _mm256_cmpeq_epi8(v, _mm256_set1_epi8('&')) |
+                         _mm256_cmpeq_epi8(v, _mm256_set1_epi8('<')) |
+                         _mm256_cmpeq_epi8(v, _mm256_set1_epi8('>')) |
+                         _mm256_cmpeq_epi8(v, _mm256_set1_epi8('"')) |
+                         _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\''));
+        auto mask = static_cast<std::uint32_t>(_mm256_movemask_epi8(hit));
+        while (mask != 0) {
+            emit(i + std::countr_zero(mask));
+            mask &= mask - 1;
+        }
+    }
+    for (; i < raw.size(); ++i) {
+        const char ch = raw[i];
+        if (ch == '&' || ch == '<' || ch == '>' || ch == '"' || ch == '\'') emit(i);
+    }
+    if (start == 0) return std::string(raw);
+    out.append(raw.data() + start, raw.size() - start);
+    return out;
+}
+#endif
+
 std::string html_escape(std::string_view raw) {
+#if defined(__x86_64__)
+    if (raw.size() >= 64 && fsus::detail::has_avx2()) return html_escape_runs_avx2(raw);
+#endif
     std::string out;
     out.reserve(raw.size() + 16);
     for (char c : raw) {
@@ -1326,6 +1386,15 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     };
     out_len = 0;
     const bool fit = encoded.size() <= dst.size();
+#if defined(__x86_64__)
+    if (encoded.size() >= 64 && fsus::detail::has_avx2() &&
+        fsus::detail::find_any_avx2(encoded.data(), 0, encoded.size(), '%') == encoded.size() &&
+        is_valid_utf8_no_nul(encoded)) {
+        out_len = encoded.size();
+        if (fit) std::memcpy(dst.data(), encoded.data(), out_len);
+        return true;
+    }
+#endif
     // Streaming RFC 3629 UTF-8 state when input exceeds stack buffer
     std::uint8_t utf8_buf[4]{};
     std::size_t utf8_have = 0;
