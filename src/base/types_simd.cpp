@@ -893,11 +893,12 @@ static void base64_encode_blocks_avx2(char* dst, const std::uint8_t* src, std::s
 
 void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_triplets, bool url_safe) noexcept {
     std::size_t i = 0;
-    // Preserve the established short-input path; amortize dispatch and
-    // AVX2 setup across at least four complete wide blocks.
-    if (full_triplets >= 32 && has_avx2()) {
+    // The wide helper consumes exactly 24 bytes per iteration, so an
+    // eight-triplet block can bypass the SSE setup and scalar tail entirely.
+    if (full_triplets >= 8 && has_avx2()) {
         i = full_triplets & ~std::size_t{7};
         base64_encode_blocks_avx2(dst, src, i, url_safe);
+        if (i == full_triplets) return;
         src += i * 3;
         dst += i * 4;
     }
