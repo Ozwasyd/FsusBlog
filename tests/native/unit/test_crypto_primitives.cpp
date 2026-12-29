@@ -178,6 +178,30 @@ void test_low_level_primitives_and_crypto() {
     check(to_lower_hex(crypto::Sha512::hash(as_bytes(sha_long))) ==
               "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
               "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909", "SHA-512 NIST vector");
+    // Synthetic TLS transcript fragments. Independent SHA-384/HMAC vectors
+    // cover a snapshot inside a block and the 112-byte padding boundary.
+    std::array<std::uint8_t, 1648> messages{};
+    for (std::size_t i = 0; i < messages.size(); ++i)
+        messages[i] = static_cast<std::uint8_t>(37 * i + i / 19);
+    crypto::Sha384 transcript;
+    const auto fragments = std::span(messages);
+    transcript.update(fragments.first(127));
+    transcript.update(fragments.subspan(127, 1282));
+    auto snapshot = transcript;
+    check(to_lower_hex(snapshot.finalize()) ==
+              "5522bb826bd0eca7178a5d21e7b09ada6830b82392331fc3"
+              "bebded35870c4141c065f9c5b1e6f56fac253e44c3ca097f", "SHA-384 transcript snapshot");
+    transcript.update(fragments.subspan(1409));
+    const auto digest = transcript.finalize();
+    check(to_lower_hex(digest) ==
+              "6f472b6cae5b7d723962f5b5679b14970f4f49d4eae0acc0"
+              "ba56ce8e1af485b0b9a7ed32e29b3283e175df028c2f69bb", "SHA-384 complete transcript");
+    std::array<std::uint8_t, 48> finished_key{};
+    std::iota(finished_key.begin(), finished_key.end(), 0);
+    check(to_lower_hex(crypto::hmac_sha384(finished_key, digest)) ==
+              "c3e3c372a2b546ef6dd9e4162de9aecf7225385a5d2289e0"
+              "368ab0f1c0bfe388ed0600054101301ac04949b7ffae4e9d", "HMAC-SHA384 Finished value");
+
     const auto check_repeated_blocks = []<class Hash>(std::string_view expected) {
         // NIST's million-'a' vector exercises multiple blocks per update and buffered tails.
         const std::string chunk(1000, 'a');
