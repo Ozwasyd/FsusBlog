@@ -4,7 +4,7 @@ module;
 #include <arm_neon.h>
 #endif
 #if defined(__SSSE3__)
-#include <tmmintrin.h>
+#include <immintrin.h>
 #elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
 #endif
@@ -163,6 +163,10 @@ enum MdFeatureMask : std::uint8_t {
         pos += 8;
     }
 #elif defined(__SSSE3__) || defined(__SSE2__)
+    if (pos + 32 <= n && fsus::detail::has_avx2()) {
+        const auto hit = fsus::detail::find_any_avx2(data, pos, n, target);
+        return hit == n ? std::string_view::npos : hit;
+    }
     if (n - pos >= 16) {
         const __m128i vt = _mm_set1_epi8(target);
         const unsigned m_first = static_cast<unsigned>(_mm_movemask_epi8(
@@ -215,6 +219,10 @@ enum MdFeatureMask : std::uint8_t {
         pos += 8;
     }
 #elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    if (pos + 32 <= n && fsus::detail::has_avx2()) {
+        const auto hit = fsus::detail::find_any_avx2(data, pos, n, c0, c1);
+        return hit == n ? std::string_view::npos : hit;
+    }
     if (pos + 16 <= n) {
         const __m128i v0 = _mm_set1_epi8(c0);
         const __m128i v1 = _mm_set1_epi8(c1);
@@ -264,6 +272,10 @@ enum MdFeatureMask : std::uint8_t {
         pos += 8;
     }
 #elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    if (pos + 32 <= n && fsus::detail::has_avx2()) {
+        const auto hit = fsus::detail::find_any_avx2(data, pos, n, c0, c1, c2, c3);
+        return hit == n ? std::string_view::npos : hit;
+    }
     if (pos + 16 <= n) {
         const __m128i v0 = _mm_set1_epi8(c0);
         const __m128i v1 = _mm_set1_epi8(c1);
@@ -319,6 +331,31 @@ enum MdFeatureMask : std::uint8_t {
     return std::string_view::npos;
 }
 
+#if defined(__x86_64__)
+template<const InlineByteClass& syntax, bool Copy = false>
+__attribute__((target("avx2")))
+std::size_t inline_end_avx2(const char* data, std::size_t pos, std::size_t n, char* dst = nullptr) noexcept {
+    const auto low = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(syntax.low_masks.data())));
+    const auto high = _mm256_broadcastsi128_si256(_mm_loadu_si128(reinterpret_cast<const __m128i*>(InlineHighMasks.data())));
+    const auto nibble = _mm256_set1_epi8(15);
+    for (; pos + 32 <= n; pos += 32) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + pos));
+        const auto flags = _mm256_shuffle_epi8(low, v & nibble) & _mm256_shuffle_epi8(high, _mm256_srli_epi16(v, 4) & nibble);
+        if constexpr (Copy) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), v);
+            dst += 32;
+        }
+        const auto mask = ~static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(flags, _mm256_setzero_si256())));
+        if (mask) return pos + std::countr_zero(mask);
+    }
+    while (pos < n && !syntax.flags[static_cast<unsigned char>(data[pos])]) {
+        if constexpr (Copy) *dst++ = data[pos];
+        ++pos;
+    }
+    return pos;
+}
+#endif
+
 template <const InlineByteClass& syntax>
 [[nodiscard]] std::size_t plain_inline_end(std::string_view line, std::size_t pos) noexcept {
     if (pos == line.size() || syntax.flags[static_cast<unsigned char>(line[pos])]) return pos;
@@ -348,6 +385,8 @@ template <const InlineByteClass& syntax>
         }
     }
 #elif defined(__SSSE3__)
+    if (line.size() - pos >= 32 && fsus::detail::has_avx2())
+        return inline_end_avx2<syntax>(line.data(), pos, line.size());
     if (line.size() - pos >= 16) {
         const auto low_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(syntax.low_masks.data()));
         const auto high_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(InlineHighMasks.data()));
@@ -409,6 +448,11 @@ template <const InlineByteClass& syntax>
         }
     }
 #elif defined(__SSSE3__)
+    if (n - pos >= 32 && fsus::detail::has_avx2()) {
+        const auto stop = inline_end_avx2<syntax, true>(src, pos, n, dst);
+        dst += stop - pos;
+        return stop;
+    }
     if (n - pos >= 16) {
         const __m128i low_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(syntax.low_masks.data()));
         const __m128i high_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(InlineHighMasks.data()));
@@ -695,6 +739,11 @@ private:
         const uint8x8_t v = vld1_u8(reinterpret_cast<const std::uint8_t*>(p + i));
         if (vminv_u8(v) < 0x20u || vmaxv_u8(vceq_u8(v, vdup_n_u8(0x7Fu))) != 0) [[unlikely]] return false;
         i += 8;
+    }
+#elif defined(__x86_64__)
+    if (n >= 32 && fsus::detail::has_avx2()) {
+        if (!fsus::detail::valid_text_avx2(url, fsus::detail::ByteRule::Url)) return false;
+        i = n;
     }
 #endif
     for (; i < n; ++i) {

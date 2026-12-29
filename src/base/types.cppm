@@ -223,6 +223,46 @@ template <std::integral T>
 
 namespace detail {
 
+#if defined(__x86_64__)
+[[nodiscard]] inline bool has_avx2() noexcept {
+#if defined(__AVX2__)
+    return true;
+#else
+    return __builtin_cpu_supports("avx2");
+#endif
+}
+
+// No vector type crosses a portable call boundary. n is the sentinel for
+// no match, so callers can append a complete unescaped span directly.
+template<class... Chars>
+__attribute__((target("avx2")))
+std::size_t find_any_avx2(const char* data, std::size_t pos, std::size_t n, Chars... chars) noexcept {
+    using Bytes = char __attribute__((ext_vector_type(32)));
+    for (; pos + 32 <= n; pos += 32) {
+        Bytes v;
+        std::memcpy(&v, data + pos, 32);
+        const auto hits = ((v == chars) | ...);
+        const auto mask = static_cast<unsigned>(__builtin_ia32_pmovmskb256((Bytes)hits));
+        if (mask) return pos + std::countr_zero(mask);
+    }
+    for (; pos < n; ++pos) if (((data[pos] == chars) || ...)) return pos;
+    return n;
+}
+
+enum class ByteRule { FieldValue, Path, Url };
+[[nodiscard]] bool valid_text_avx2(std::string_view text, ByteRule rule) noexcept;
+#endif
+
+[[nodiscard]] inline std::size_t find_byte(std::string_view s, char c, std::size_t pos = 0) noexcept {
+#if defined(__x86_64__)
+    if (pos < s.size() && s.size() - pos >= 32 && has_avx2()) {
+        const auto hit = find_any_avx2(s.data(), pos, s.size(), c);
+        return hit == s.size() ? std::string_view::npos : hit;
+    }
+#endif
+    return s.find(c, pos);
+}
+
 // Strict scalar rules also serve constexpr and non-ARM builds.
 template <bool RejectNul = false>
 [[nodiscard]] constexpr bool validate_utf8_scalar(std::span<const std::uint8_t> data) noexcept {

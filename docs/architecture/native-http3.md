@@ -24,6 +24,7 @@
 - **Native TCP PQ-TLS 1.3 Record Engine (`fsus.tls`)**:
   - Full client and server TLS 1.3 state machine over TCP records (`0x17` encrypted records, `0x16` handshake, `0x15` alert, `0x14` middlebox CCS compat) shared by `fsusblog-server` TCP HTTPS (`ALPN h2` / `http/1.1`, `WSS`) and `fsus.pg` PostgreSQL `SSLRequest` (`sslmode=verify-full`, hostname/SAN check, CA chain validation, RFC 5929 channel binding for `SCRAM-SHA-256-PLUS`).
   - Client, HTTP/1.1 and HTTP/2 reads share a record parser. It copies only a split record, authenticates complete records from the input buffer and enforces the 16,385-byte TLSInnerPlaintext limit including padding. Key transitions must end on a record boundary. Once protection is active, only an authenticated alert can signal a clean shutdown.
+  - Linux kTLS can offload TCP transmission. Receive stays in userspace. The [kernel receive interface](https://docs.kernel.org/networking/tls.html) delivers decrypted data and record types. The reactor needs the start of a partial encrypted record to arm its read deadline, and the parser checks the original record length including padding before decryption. Both checks must survive any future receive offload, along with authenticated KeyUpdate boundaries and per-key record counts.
   - TCP endpoints send an authenticated KeyUpdate before exceeding 2^23 application records on a traffic key. A bounded burst reserves the entire update before writing anything. The receive side enforces the RFC 8446 §5.5 AES-GCM budget of 2^24.5 records per traffic key.
   - Automatic first-byte protocol sniffing on the TCP listener seamlessly handles plaintext (`h1`/`h2c` on loopback) or native TLS 1.3 (`ClientHello` byte `0x16`) when TLS certs are configured.
 - **Packet & Wire Codec (RFC 9000 / RFC 9001)**:
@@ -58,6 +59,7 @@
 ### 1.3 QPACK & HTTP/3 Framing (`fsus.http3.*`)
 
 - **Stateless QPACK (RFC 9204)**:
+  - QPACK shares the x86_64 AVX2 header-value scanner with HPACK for runs of at least 32 bytes. The SIMD and scalar paths permit horizontal tab and reject all other C0 controls and DEL.
   - Full 99-entry RFC 9204 Appendix A static table, shared compile-time Huffman decoder from `fsus.http2.hpack`, and **zero dynamic table** (`SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0`, `SETTINGS_QPACK_BLOCKED_STREAMS = 0`) for **zero cross-stream head-of-line blocking**. Reused QPACK decode slots and recycled stream `Request` objects keep identical field bytes, including Huffman-decoded literals. Parsed cookies and query maps stay in place when the coalesced `Cookie` bytes and raw query bytes are unchanged, and they are dropped or rebuilt when those fields are absent or different.
   - Bounds: `MaxBlockBytes = 32 KiB`, `MaxHeaderListBytes = 32 KiB`, `MaxFields = 96`.
   - Pre-encoded static FsusBlog security header block matching HTTP/1.1 and HTTP/2 parity.

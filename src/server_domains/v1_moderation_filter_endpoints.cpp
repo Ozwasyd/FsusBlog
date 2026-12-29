@@ -2,7 +2,7 @@ module;
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #elif defined(__x86_64__) && defined(__SSE2__)
-#include <emmintrin.h>
+#include <immintrin.h>
 #endif
 
 module fsus.server.domains;
@@ -94,7 +94,7 @@ struct TcScNormalizer {
             }
         };
 
-        // Fast path: stream pure-ASCII prefix directly into uninitialized output buffer with 16-byte SIMD.
+        // Fast path: stream pure-ASCII prefix directly into uninitialized output buffer using SIMD.
         if (ascii_fast_safe_) {
             std::size_t ascii_done = 0;
             out.resize_and_overwrite(n, [&](char* raw_dst, std::size_t) noexcept -> std::size_t {
@@ -128,6 +128,31 @@ struct TcScNormalizer {
                     i += 16;
                 }
 #elif defined(__x86_64__) && defined(__SSE2__)
+                if (n >= 32 && fsus::detail::has_avx2()) {
+                    [&]() __attribute__((target("avx2"))) {
+                        for (; i + 32 <= n; i += 32) {
+                            const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+                            if (_mm256_movemask_epi8(v)) break;
+                            const auto upper = _mm256_cmpgt_epi8(v, _mm256_set1_epi8('A' - 1))
+                                             & _mm256_cmpgt_epi8(_mm256_set1_epi8('Z' + 1), v);
+                            const auto lo = v | (upper & _mm256_set1_epi8(32));
+                            const auto alpha = _mm256_cmpgt_epi8(lo, _mm256_set1_epi8('a' - 1))
+                                             & _mm256_cmpgt_epi8(_mm256_set1_epi8('z' + 1), lo);
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), lo);
+                            stats.upper += std::popcount(static_cast<unsigned>(_mm256_movemask_epi8(upper)));
+                            stats.alpha += std::popcount(static_cast<unsigned>(_mm256_movemask_epi8(alpha)));
+                            if (stats.has_repeat_6) continue;
+                            const auto prior = _mm256_permute2x128_si256(_mm256_set1_epi8(prev_byte), lo, 0x21);
+                            const auto shifted = _mm256_alignr_epi8(lo, prior, 15);
+                            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(lo, shifted))) {
+                                for (std::size_t k = 0; k < 32; ++k) track_byte(dst[i + k]);
+                            } else {
+                                prev_byte = dst[i + 31];
+                                cur_run = 1;
+                            }
+                        }
+                    }();
+                }
                 const __m128i vA_off = _mm_set1_epi8(static_cast<char>(-128 - 'A'));
                 const __m128i v26 = _mm_set1_epi8(static_cast<char>(-128 + 26));
                 const __m128i va_off = _mm_set1_epi8(static_cast<char>(-128 - 'a'));

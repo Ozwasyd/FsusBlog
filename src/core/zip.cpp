@@ -656,7 +656,102 @@ inline std::uint32_t crc32_x64_reduce_128(__m128i x) noexcept {
     return static_cast<std::uint32_t>(_mm_extract_epi32(p, 1));
 }
 
+// Put 4..15 bytes at the high end of a zero-padded block. Both loads stay
+// in the input span, even for an unaligned record at the end of a page.
+template<unsigned Half>
+inline std::uint32_t crc32_short(std::uint32_t c, const std::uint8_t* p, std::size_t len) noexcept {
+    alignas(16) static constexpr auto order = [] {
+        std::array<std::array<std::uint8_t, 16>, Half> m{};
+        for (unsigned tail = 0; tail < Half; ++tail) {
+            m[tail].fill(0x80);
+            for (unsigned i = 0; i < Half; ++i) m[tail][16 - Half - tail + i] = static_cast<std::uint8_t>(i);
+            for (unsigned i = 0; i < tail; ++i) m[tail][16 - tail + i] = static_cast<std::uint8_t>(2 * Half - tail + i);
+        }
+        return m;
+    }();
+    __m128i x;
+    if constexpr (Half == 8) {
+        x = _mm_set_epi64x(read_u64_le(p + len - 8), read_u64_le(p) ^ c);
+    } else {
+        x = _mm_set_epi32(0, 0, read_u32_le(p + len - 4), read_u32_le(p) ^ c);
+    }
+    const auto shuffle = _mm_load_si128(reinterpret_cast<const __m128i*>(order[len - Half].data()));
+    return ~crc32_x64_reduce_128(_mm_shuffle_epi8(x, shuffle));
+}
+
+template<unsigned Bits>
+inline __m128i crc32_coeff() noexcept {
+    return _mm_set_epi64x(std::uint64_t{crc32_xpow_refl(Bits - 32)} << 1,
+                          std::uint64_t{crc32_xpow_refl(Bits + 32)} << 1);
+}
+
+// SSE4.2 CRC32 computes Castagnoli. ZIP and gzip require the IEEE polynomial.
+// Fold the final 1..15 bytes into the pending block before reducing it. The
+// overlapping load always ends at the last byte of the caller's span.
+inline std::uint32_t crc32_finish(__m128i x, const std::uint8_t* p, std::size_t len) noexcept {
+    const auto k = crc32_coeff<128>();
+    while (len >= 16) {
+        x = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)),
+            _mm_xor_si128(_mm_clmulepi64_si128(x, k, 0), _mm_clmulepi64_si128(x, k, 0x11)));
+        p += 16;
+        len -= 16;
+    }
+    if (len != 0) {
+        alignas(16) static constexpr std::uint8_t shifts[] = {
+            128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,
+            0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+            128,128,128,128,128,128,128,128,128,128,128,128,128,128,128,128
+        };
+        auto left = _mm_loadu_si128(reinterpret_cast<const __m128i*>(shifts + len));
+        auto right = _mm_loadu_si128(reinterpret_cast<const __m128i*>(shifts + 16 + len));
+        auto suffix = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + len - 16));
+        auto a = _mm_shuffle_epi8(x, left);
+        auto b = _mm_blendv_epi8(_mm_shuffle_epi8(x, right), suffix, right);
+        x = _mm_xor_si128(b, _mm_xor_si128(_mm_clmulepi64_si128(a, k, 0), _mm_clmulepi64_si128(a, k, 0x11)));
+    }
+    return ~crc32_x64_reduce_128(x);
+}
+
 #if defined(__clang__) || defined(__GNUC__)
+template<unsigned Bits>
+__attribute__((target("avx2,avx512f,vpclmulqdq")))
+inline __m512i crc32_fold512(__m512i x, __m512i next) noexcept {
+    const auto k = _mm512_broadcast_i32x4(crc32_coeff<Bits>());
+    return _mm512_ternarylogic_epi64(next, _mm512_clmulepi64_epi128(x, k, 0),
+                                    _mm512_clmulepi64_epi128(x, k, 0x11), 0x96);
+}
+
+__attribute__((target("avx2,avx512f,vpclmulqdq")))
+std::uint32_t crc32_x64_fold512(std::uint32_t seed, const std::uint8_t* p, std::size_t len) noexcept {
+    auto a = _mm512_xor_si512(_mm512_loadu_si512(p), _mm512_zextsi128_si512(_mm_cvtsi32_si128(seed)));
+    auto b = _mm512_loadu_si512(p + 64);
+    auto c = _mm512_loadu_si512(p + 128);
+    auto d = _mm512_loadu_si512(p + 192);
+    p += 256;
+    len -= 256;
+    while (len >= 256) {
+        a = crc32_fold512<2048>(a, _mm512_loadu_si512(p));
+        b = crc32_fold512<2048>(b, _mm512_loadu_si512(p + 64));
+        c = crc32_fold512<2048>(c, _mm512_loadu_si512(p + 128));
+        d = crc32_fold512<2048>(d, _mm512_loadu_si512(p + 192));
+        p += 256;
+        len -= 256;
+    }
+    a = crc32_fold512<1536>(a, d) ^ crc32_fold512<1024>(b, {}) ^ crc32_fold512<512>(c, {});
+    while (len >= 64) {
+        a = crc32_fold512<512>(a, _mm512_loadu_si512(p));
+        p += 64;
+        len -= 64;
+    }
+    auto k = _mm512_zextsi128_si512(crc32_coeff<384>());
+    k = _mm512_inserti32x4(k, crc32_coeff<256>(), 1);
+    k = _mm512_inserti32x4(k, crc32_coeff<128>(), 2);
+    auto merged = _mm512_mask_mov_epi64(_mm512_clmulepi64_epi128(a, k, 0) ^
+                                        _mm512_clmulepi64_epi128(a, k, 0x11), 0xc0, a);
+    auto half = _mm512_castsi512_si256(merged) ^ _mm512_extracti64x4_epi64(merged, 1);
+    return crc32_finish(_mm256_castsi256_si128(half) ^ _mm256_extracti128_si256(half, 1), p, len);
+}
+
 __attribute__((target("avx2,vpclmulqdq")))
 std::uint32_t crc32_x64_fold_vpclmul(std::uint32_t c, const std::uint8_t* p, std::size_t len) noexcept {
     constexpr std::uint64_t kFold1024Lo = static_cast<std::uint64_t>(crc32_xpow_refl(1024 + 32)) << 1;
@@ -717,13 +812,7 @@ std::uint32_t crc32_x64_fold_vpclmul(std::uint32_t c, const std::uint8_t* p, std
         _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x0, rk384, 0x00), _mm_clmulepi64_si128(x0, rk384, 0x11)),
                       _mm_xor_si128(_mm_clmulepi64_si128(x1, rk256, 0x00), _mm_clmulepi64_si128(x1, rk256, 0x11))),
         _mm_xor_si128(x3, _mm_xor_si128(_mm_clmulepi64_si128(x2, rk128, 0x00), _mm_clmulepi64_si128(x2, rk128, 0x11))));
-    while (len >= 16) {
-        const __m128i nb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
-        x = _mm_xor_si128(nb, _mm_xor_si128(_mm_clmulepi64_si128(x, rk128, 0x00), _mm_clmulepi64_si128(x, rk128, 0x11)));
-        p += 16;
-        len -= 16;
-    }
-    return ~crc32_slice8_raw(crc32_x64_reduce_128(x), p, len);
+    return crc32_finish(x, p, len);
 }
 #endif
 
@@ -796,14 +885,7 @@ inline std::uint32_t crc32_x64_fold_sse(std::uint32_t c, const std::uint8_t* p, 
     __m128i x = _mm_xor_si128(
         _mm_xor_si128(fold(x0, zero, rk384), fold(x1, zero, rk256)),
         fold(x2, x3, rk128));
-
-    while (len >= 16) {
-        x = fold(x, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), rk128);
-        p += 16;
-        len -= 16;
-    }
-
-    return ~crc32_slice8_raw(crc32_x64_reduce_128(x), p, len);
+    return crc32_finish(x, p, len);
 }
 #endif
 
@@ -886,14 +968,25 @@ std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noex
 #endif
     return ~crc32_arm_serial(c, p, len);
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
-    if (len < 64) return ~crc32_slice8_raw(c, p, len);
+    if (len < 16) {
+        if (len >= 8) return crc32_short<8>(c, p, len);
+        if (len >= 4) return crc32_short<4>(c, p, len);
+        return ~crc32_slice8_raw(c, p, len);
+    }
+    if (len < 64) {
+        const auto x = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)), _mm_cvtsi32_si128(c));
+        return crc32_finish(x, p + 16, len - 16);
+    }
 #if defined(__clang__) || defined(__GNUC__)
     if (len >= 128) {
         static const bool has_vpclmul = []() noexcept -> bool {
             __builtin_cpu_init();
             return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq");
         }();
-        if (has_vpclmul) return crc32_x64_fold_vpclmul(c, p, len);
+        if (has_vpclmul) {
+            if (len >= 256 && __builtin_cpu_supports("avx512f")) return crc32_x64_fold512(c, p, len);
+            return crc32_x64_fold_vpclmul(c, p, len);
+        }
     }
 #endif
     return crc32_x64_fold_sse(c, p, len);
@@ -1159,6 +1252,31 @@ DeflateWorkspace& deflate_workspace() noexcept {
     return workspace;
 }
 
+#if defined(__x86_64__)
+__attribute__((target("avx2")))
+int extend_match_avx2(const std::uint8_t* a, const std::uint8_t* b, int limit) noexcept {
+    int i = 8;
+    while (i + 64 <= limit) {
+        const auto lo = _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+        const auto hi = _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 32)),
+                                          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 32)));
+        if (_mm256_movemask_epi8(lo & hi) != -1) {
+            const auto mask = static_cast<std::uint32_t>(_mm256_movemask_epi8(lo)) |
+                              (static_cast<std::uint64_t>(_mm256_movemask_epi8(hi)) << 32);
+            return i + std::countr_zero(~mask);
+        }
+        i += 64;
+    }
+    if (i + 32 <= limit) {
+        const auto eq = _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+        i += std::countr_zero(~static_cast<unsigned>(_mm256_movemask_epi8(eq)));
+    }
+    return i;
+}
+#endif
+
 template<bool FastLevel, class EmitLiteral, class EmitMatch>
 [[gnu::always_inline]] inline void emit_lz77_tokens(std::span<const std::uint8_t> input,
                                                    int max_chain_param,
@@ -1251,16 +1369,13 @@ template<bool FastLevel, class EmitLiteral, class EmitMatch>
             const std::uint64_t q3 = vgetq_lane_u64(u1, 1);
             return l + 24 + (std::countr_zero(q3) >> 3);
         }
-#elif defined(__AVX2__)
-        while (l + 32 <= max_len) {
-            const __m256i eq = _mm256_cmpeq_epi8(
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pcur + l)),
-                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ppos + l)));
-            const std::uint32_t mm = ~static_cast<std::uint32_t>(_mm256_movemask_epi8(eq));
-            if (mm != 0) return l + static_cast<int>(std::countr_zero(mm));
-            l += 32;
-        }
 #elif defined(__SSE2__)
+#if defined(__x86_64__)
+        if (max_len >= 40 && __builtin_cpu_supports("avx2")) {
+            l = extend_match_avx2(pcur, ppos, max_len);
+            if (l == max_len || pcur[l] != ppos[l]) return l;
+        }
+#endif
         while (l + 16 <= max_len) {
             const __m128i eq = _mm_cmpeq_epi8(
                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(pcur + l)),
