@@ -1,0 +1,29 @@
+name: Temporary revised CRLF early-hit qualification
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [crlf-revised-bench.cpp, .github/workflows/x86-crlf-revised-kernel.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      matrix:
+        sample: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare baseline and early-first CRLF scans
+        run: |
+          set -euo pipefail
+          lscpu
+          command -v clang++-19 || sudo apt-get install -y clang-19
+          for mode in portable native; do
+            echo "MODE $mode"
+            if [ "$mode" = portable ]; then flags="-msse4.2 -mpclmul -maes"; else flags="-march=native"; fi
+            clang++-19 -std=c++23 -O3 $flags crlf-revised-bench.cpp -o /tmp/crlf-revised
+            taskset -c 1 /tmp/crlf-revised
+          done
