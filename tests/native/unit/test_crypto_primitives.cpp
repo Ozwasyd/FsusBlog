@@ -879,6 +879,31 @@ void test_low_level_primitives_and_crypto() {
         check(crc_ok, "AEDS CRC-16 SIMD/slice8 matches bitwise reference across lengths 0..512 and alignments 0..15");
     }
 
+    {
+        // Exercise the wide dispatch threshold and overlapping vector
+        // boundaries with adversarial single CR/LF bytes and first-hit parity.
+        std::uint64_t rng = 0x91f73b9d6c2a105eULL;
+        bool wide_ok = true;
+        for (std::size_t trial = 0; trial < 8192 && wide_ok; ++trial) {
+            rng = rng * 6364136223846793005ULL + 1;
+            const auto len = static_cast<std::size_t>(rng >> 32) % 1025;
+            std::string text(len, 'x');
+            for (auto& ch : text) {
+                rng = rng * 6364136223846793005ULL + 1;
+                constexpr std::string_view alphabet = "xx\rxx\nxyz";
+                ch = alphabet[(rng >> 32) % alphabet.size()];
+            }
+            const auto from = len == 0 ? 0 : static_cast<std::size_t>(rng >> 16) % (len + 1);
+            if (len >= 4 && (trial & 1u)) {
+                const auto pos = static_cast<std::size_t>(rng >> 32) % (len - 3);
+                text.replace(pos, 4, "\r\n\r\n");
+            }
+            const std::string_view sv(text);
+            wide_ok = find_crlf(sv, from) == sv.find("\r\n", from) &&
+                      find_crlfcrlf(sv, from) == sv.find("\r\n\r\n", from);
+        }
+        check(wide_ok, "Wide CRLF scans preserve first match and boundaries");
+    }
     // SIMD find_crlfcrlf exhaustive length/offset/false-CRLF parity against std::string_view::find
     {
         bool crlf_ok = true;

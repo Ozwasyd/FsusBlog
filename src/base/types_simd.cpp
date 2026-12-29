@@ -1050,10 +1050,33 @@ bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
     return true;
 }
 
+template<bool Double>
+__attribute__((target("avx2")))
+static std::size_t scan_crlf_wide(const std::uint8_t* p, std::size_t len, std::size_t& i) noexcept {
+    const auto cr = _mm256_set1_epi8('\r');
+    const auto lf = _mm256_set1_epi8('\n');
+    // One bounded load supplies both byte masks. Adjacent blocks overlap
+    // by the delimiter length minus one, preserving all boundary matches.
+    constexpr std::size_t stride = Double ? 29 : 31;
+    for (; len - i >= 32; i += stride) {
+        const auto bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const auto cr_bits = static_cast<std::uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, cr)));
+        const auto lf_bits = static_cast<std::uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(bytes, lf)));
+        auto hit = cr_bits & (lf_bits >> 1);
+        if constexpr (Double) hit &= (cr_bits >> 2) & (lf_bits >> 3);
+        if (hit) return i + std::countr_zero(hit);
+    }
+    return std::string_view::npos;
+}
+
 std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {
     const auto* p = reinterpret_cast<const std::uint8_t*>(data);
     const __m128i cr = _mm_set1_epi8('\r');
     std::size_t i = 0;
+    if (len >= 128 && has_avx2()) {
+        const auto hit = scan_crlf_wide<true>(p, len, i);
+        if (hit != std::string_view::npos) return hit;
+    }
     while (i + 19 <= len) {
         const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
         const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 2));
@@ -1077,6 +1100,10 @@ std::size_t find_crlf_simd(const char* data, std::size_t len) noexcept {
     const auto* p = reinterpret_cast<const std::uint8_t*>(data);
     const __m128i cr = _mm_set1_epi8('\r');
     std::size_t i = 0;
+    if (len >= 128 && has_avx2()) {
+        const auto hit = scan_crlf_wide<false>(p, len, i);
+        if (hit != std::string_view::npos) return hit;
+    }
     while (i + 17 <= len) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
         unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, cr)));
