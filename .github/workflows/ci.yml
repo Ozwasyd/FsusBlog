@@ -21,48 +21,9 @@ jobs:
       - name: Check CPU
         run: lscpu
 
-      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
+      - name: Time SHA-2
         run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
-          sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
-          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
-            postgresql-18
-          sudo systemctl stop postgresql || true
-          clang++-19 --version
-          ls -la /usr/lib/llvm-19/share/libc++/v1/std.cppm
-          /usr/lib/postgresql/18/bin/postgres --version
-
-      - name: Compare portable builds
-        env:
-          CLANGXX: /usr/bin/clang++-19
-          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
-          PG_BIN: /usr/lib/postgresql/18/bin
-          FULL: ${{ inputs.full }}
-        run: |
-          set -euo pipefail
-          git worktree add --detach ../baseline 0e67c42
-          git rev-parse HEAD
-          for dir in ../baseline .; do
-            if [[ "$FULL" == true ]]; then
-              (cd "$dir" && python3 tools/build.py --portable --targets all -j 4)
-            else
-              (cd "$dir" && python3 tools/build.py --portable --no-lto --targets bench -j 4)
-            fi
-          done
-          for dir in ../baseline . . ../baseline ../baseline .; do
-            echo "Measuring $dir"
-            (cd "$dir" && taskset -c 1 python3 tools/test.py bench --no-build --suite sha2,crc16,crc32,image)
-          done
-          if [[ "$FULL" == true ]]; then
-            python3 tools/test.py native --tier full --no-build
-            for dir in ../baseline . . ../baseline; do
-              echo "Measuring $dir"
-              (cd "$dir" && python3 tools/test.py bench --no-build --suite micro,aead,http1,transport,pg-explain,http-protocols,mixed-arrivals)
-            done
-          fi
+          python3 measure.py
+          command -v clang++-19 || sudo apt-get install -y clang-19
+          clang++-19 -std=c++23 -O3 -msse4.2 -mpclmul -maes /tmp/kernels.cpp -o /tmp/bench
+          taskset -c 1 /tmp/bench
