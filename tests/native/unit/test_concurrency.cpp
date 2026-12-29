@@ -885,6 +885,23 @@ void test_lock_free_primitives_and_hot_paths() {
         check(conc_ok.load() + conc_429.load() == 160 && conc_ok.load() <= 14 && conc_429.load() >= 146,
               "Lock-free GCRA preserves tight concurrent burst bound across 8 threads");
 
+        // Long, dot-prefixed route segments exercise reverse scans across
+        // all word and SIMD boundaries; a word borrow must not become a slash.
+        router.add(http::Method::Get, "/backscan/{tail}", [](const http::Request&) {
+            return http::Response::text("ok", 200);
+        }, {.nonblocking_fast_path = true});
+        for (std::size_t len = 1; len <= 128; ++len) {
+            auto tail = std::string(len, '.');
+            if (len > 4) tail[len - 1] = 'x';
+            const std::string path = "/backscan/" + tail;
+            http::RouteParams params;
+            const auto matched = router.match(http::Method::Get, path, params);
+            check(matched.handler != nullptr && params.size() == 1 &&
+                  params.name(0) == "tail" && params.value(0, path) == tail &&
+                  router.is_nonblocking_fast_path(http::Method::Get, path),
+                  "Router reverse scan preserves dot-prefixed segment and fast-path classification");
+        }
+
         // Router HEAD fallback with multi-param percent-encoded SSO segments must not dangle after decoded_pool growth
         router.add(http::Method::Get, "/r/{a}/{b}/{c}/{d}", [](const http::Request&) {
             return http::Response::text("ok", 200);
