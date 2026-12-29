@@ -29,30 +29,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
           sudo systemctl stop postgresql || true
-      - name: Prepare exact and one-variable isolation worktrees
+      - name: Pin exact revised product and baseline
         run: |
           set -euo pipefail
           lscpu
           clang++-19 --version
-          baseline=0e67c42a743e3535dc3879aa83edfab89fbb189f
-          candidate=4613d097cbd7bb537dc8f1ed43523121eed3ff28
-          git worktree add --detach "$RUNNER_TEMP/a" "$baseline"
-          for d in b h c s; do git worktree add --detach "$RUNNER_TEMP/$d" "$candidate"; done
-          git show "$baseline:src/http_public/http2_connection.cpp" > "$RUNNER_TEMP/h/src/http_public/http2_connection.cpp"
-          git show "$baseline:src/core/crypto.cpp" > "$RUNNER_TEMP/c/src/core/crypto.cpp"
-          # Reverse only SHA-256 hunks; preserve SHA-512 and both PQC implementations.
-          git diff "$baseline" "$candidate" -- src/core/crypto.cpp > "$RUNNER_TEMP/crypto.diff"
-          python3 - <<'PY'
-          import os, pathlib, re
-          root = pathlib.Path(os.environ["RUNNER_TEMP"])
-          p = (root / "crypto.diff").read_text()
-          parts = re.split(r"(?m)(?=^@@ )", p)
-          keep = [x for x in parts[1:] if int(re.match(r"@@ -(\d+)", x)[1]) in {146,173,354,819,1332}]
-          assert len(keep) == 5, len(keep)
-          (root / "sha256-only.diff").write_text(parts[0] + "".join(keep))
-          PY
-          git -C "$RUNNER_TEMP/s" apply -R "$RUNNER_TEMP/sha256-only.diff"
-          for d in a b h; do
+          git worktree add --detach "$RUNNER_TEMP/a" 0e67c42a743e3535dc3879aa83edfab89fbb189f
+          git worktree add --detach "$RUNNER_TEMP/b" a436a41fd3b1bb91ef5f8e0b244fc6772e2478c3
+          for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
           from pathlib import Path
           p = Path('tests/bench/native_microbench.cpp')
@@ -80,14 +64,13 @@ jobs:
           PY
             )
           done
-          for d in a b h c s; do
-            echo "BUILD $d"
+          for d in a b; do
             (cd "$RUNNER_TEMP/$d" && git rev-parse HEAD && git diff --stat && python3 tools/build.py --native --targets prod,bench -j 4)
           done
       - name: Pace identical mixed workload setup
         run: |
           set -euo pipefail
-          for d in a b c s; do
+          for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
           from pathlib import Path
           p = Path('tests/bench/run_http_bench.py')
@@ -97,37 +80,24 @@ jobs:
           PY
             )
           done
-      - name: Pin producer and consumer separately and repeat H2
+      - name: Final interleaved native and mixed workload comparison
         run: |
           set -euo pipefail
           mapfile -t cpus < <(lscpu -p=CPU,CORE,SOCKET | awk -F, '!/^#/ && !seen[$2 FS $3]++ {print $1}')
           [ "${#cpus[@]}" -ge 2 ]
           export BENCH_SERVER_CPU="${cpus[0]}" BENCH_CLIENT_CPU="${cpus[1]}"
           echo "Server $BENCH_SERVER_CPU client $BENCH_CLIENT_CPU"
-          i=0
-          for d in a b h h b a a b h h b a; do
-            i=$((i+1))
-            echo "TRANSPORT $i $d"
-            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite transport)
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite crc16,crc32,transport,micro)
           done
-      - name: Isolate complete crypto operations
-        run: |
-          set -euo pipefail
-          i=0
-          for d in a b s c c s b a; do
-            i=$((i+1))
-            echo "CRYPTO $i $d"
-            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite micro)
-          done
-      - name: Compare restored SHA-256 and restored SHA with PQC preserved
-        run: |
-          set -euo pipefail
           i=0
           rc=0
-          for d in a b s c c s b a; do
+          for d in a b b a; do
             i=$((i+1))
-            echo "MIXED $i $d"
+            echo "MEASUREMENT $i $d"
             pushd "$RUNNER_TEMP/$d" >/dev/null
+            python3 tools/test.py bench --no-build --suite crc16,crc32,image,sha2,transport,micro || rc=1
+            python3 tests/bench/run_http_bench.py --mode http-protocols --no-build --count 96 --pairs 9 --parallel 8 || rc=1
             head -n 1 /proc/stat
             cat /proc/pressure/cpu || true
             python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 100 --rps 50 --workers 16 --backlog 32 || rc=1
@@ -136,3 +106,31 @@ jobs:
             popd >/dev/null
           done
           exit "$rc"
+  portable-full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+      PG_BIN: /usr/lib/postgresql/18/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a436a41fd3b1bb91ef5f8e0b244fc6772e2478c3
+          persist-credentials: false
+      - name: Install toolchain and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
+          sudo systemctl stop postgresql || true
+      - name: Exact-head clean full native and PG gate
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          python3 tools/test.py full --clean
