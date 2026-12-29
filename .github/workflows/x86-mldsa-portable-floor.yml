@@ -1,4 +1,4 @@
-name: Temporary ML-DSA portable ISA floor
+name: Temporary SHA-512 portable ISA floor
 on:
   push:
     branches: [perf/x86-comparison]
@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: fa26948688a08228f415ea7fb02eb3e3b0c4b8cd
+          ref: 80fe6b2508c0abe4b17c213b30cf711f02f8e454
           fetch-depth: 0
           persist-credentials: false
       - name: Install toolchain and PostgreSQL 18
@@ -40,7 +40,7 @@ jobs:
           set -euo pipefail
           for cpu in Westmere Haswell; do
             echo "CPU $cpu"
-            for test in pqc.post_and_acvp_kats pqc.mlkem768_mldsa65_slhdsa_lifecycle; do
+            for test in crypto.low_level_primitives crypto.phase4_fast_paths_parity pqc.post_and_acvp_kats; do
               qemu-x86_64 -cpu "$cpu" build/bin/fsusblog-test-native --filter "$test"
             done
           done
