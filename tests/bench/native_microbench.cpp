@@ -1177,6 +1177,27 @@ void run_markdown_microbenchmarks() {
 
 void run_microbenchmarks() {
     std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
+    // Base64 decode into a caller buffer at SIMD block boundaries.
+    for (std::size_t raw_size : {12u, 21u, 24u, 27u, 48u, 192u, 768u, 3072u}) {
+        std::vector<std::uint8_t> raw(raw_size);
+        for (std::size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<std::uint8_t>(i * 37 + 11);
+        auto encoded = base64_encode(raw, false, false);
+        std::vector<std::uint8_t> output(raw_size);
+        std::size_t out_len = 0;
+        if (!base64_decode_into(encoded, output, out_len, false, false) || out_len != raw_size || output != raw)
+            throw std::runtime_error("Base64 benchmark roundtrip mismatch");
+        const std::size_t iterations = std::max<std::size_t>(10000, 16 * 1024 * 1024 / raw_size);
+        std::uint64_t sum = 0;
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < iterations; ++i) {
+            encoded[0] = (i & 1) ? 'A' : 'B';
+            if (!base64_decode_into(encoded, output, out_len, false, false))
+                throw std::runtime_error("Base64 benchmark decode failed");
+            sum += output[0];
+        }
+        const double ns = static_cast<double>(monotonic_ns() - start) / iterations;
+        std::cout << std::format("  Base64 decode ({} B) : {:.2f} ns/op (sum={})\n", encoded.size(), ns, sum);
+    }
 
     // 1. SHA-256 throughput (1 MiB x 16 = 16 MiB; 2-iter warmup to avoid cold-start DVFS/page-fault jitter)
     std::vector<std::uint8_t> buf(1024 * 1024, 0x5Au);
