@@ -2010,7 +2010,7 @@ alignas(16) constexpr std::array<std::uint8_t, 16> kH1TokenHiBit = {
 [[nodiscard]] inline bool is_valid_h1_token(std::string_view s) noexcept;
 
 __attribute__((target("avx2")))
-[[nodiscard]] bool is_valid_h1_token_avx2(std::string_view s) noexcept {
+bool is_valid_h1_token_avx2(std::string_view s) noexcept {
     const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
     std::size_t i = 0;
     const auto lo_tbl = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kH1TokenLoMask.data())));
@@ -2027,7 +2027,7 @@ __attribute__((target("avx2")))
 
 #if !defined(__AVX2__)
 __attribute__((target("avx2")))
-[[nodiscard]] std::size_t unmask_websocket_avx2(std::uint8_t* p, std::size_t n, std::uint32_t m) noexcept {
+std::size_t unmask_websocket_avx2(std::uint8_t* p, std::size_t n, std::uint32_t m) noexcept {
     const auto mask = _mm256_set1_epi32(std::bit_cast<std::int32_t>(m));
     std::size_t i = 0;
     for (; n - i >= 32; i += 32) {
