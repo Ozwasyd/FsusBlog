@@ -173,49 +173,31 @@ void sha256_compress_blocks_shani(std::array<std::uint32_t, 8>& st, const std::u
                 st0 = _mm_sha256rnds2_epu32(st0, st1, t_);                                                 \
             } while (0)
 
-        // Rounds 0..15 with pipelined schedule preparation
+        // Keep the schedule two groups ahead. Split MSG1 and MSG2 across
+        // round pairs so that MSG2 does not block the next round's input.
         SHA256_SHANI_RND4(m0, 0);
         m0 = _mm_sha256msg1_epu32(m0, m1);
         SHA256_SHANI_RND4(m1, 4);
         m1 = _mm_sha256msg1_epu32(m1, m2);
-        SHA256_SHANI_RND4(m2, 8);
-        m0 = _mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4));
-        m0 = _mm_sha256msg2_epu32(m0, m3);
-        m2 = _mm_sha256msg1_epu32(m2, m3);
-        SHA256_SHANI_RND4(m3, 12);
-        m1 = _mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4));
-        m1 = _mm_sha256msg2_epu32(m1, m0);
-
-        for (std::size_t r = 16; r < 48; r += 16) {
-            m3 = _mm_sha256msg1_epu32(m3, m0);
-            SHA256_SHANI_RND4(m0, r);
-            m2 = _mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4));
-            m2 = _mm_sha256msg2_epu32(m2, m1);
-
-            m0 = _mm_sha256msg1_epu32(m0, m1);
-            SHA256_SHANI_RND4(m1, r + 4);
-            m3 = _mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4));
-            m3 = _mm_sha256msg2_epu32(m3, m2);
-
-            m1 = _mm_sha256msg1_epu32(m1, m2);
-            SHA256_SHANI_RND4(m2, r + 8);
-            m0 = _mm_add_epi32(m0, _mm_alignr_epi8(m3, m2, 4));
-            m0 = _mm_sha256msg2_epu32(m0, m3);
-
-            m2 = _mm_sha256msg1_epu32(m2, m3);
-            SHA256_SHANI_RND4(m3, r + 12);
-            m1 = _mm_add_epi32(m1, _mm_alignr_epi8(m0, m3, 4));
-            m1 = _mm_sha256msg2_epu32(m1, m0);
-        }
-
-        // Rounds 48..63 (no more message schedule needed after m3)
-        m3 = _mm_sha256msg1_epu32(m3, m0);
-        SHA256_SHANI_RND4(m0, 48);
-        m2 = _mm_add_epi32(m2, _mm_alignr_epi8(m1, m0, 4));
-        m2 = _mm_sha256msg2_epu32(m2, m1);
-        SHA256_SHANI_RND4(m1, 52);
-        m3 = _mm_add_epi32(m3, _mm_alignr_epi8(m2, m1, 4));
-        m3 = _mm_sha256msg2_epu32(m3, m2);
+        #define SHA256_PIPE(A, C, D, I) do {                                      \
+            A = _mm_add_epi32(A, _mm_alignr_epi8(D, C, 4));                          \
+            SHA256_SHANI_RND4(C, I);                                                  \
+            A = _mm_sha256msg2_epu32(A, D);                                           \
+            if constexpr ((I) < 48) C = _mm_sha256msg1_epu32(C, D);                  \
+        } while (0)
+        SHA256_PIPE(m0, m2, m3, 8);
+        SHA256_PIPE(m1, m3, m0, 12);
+        SHA256_PIPE(m2, m0, m1, 16);
+        SHA256_PIPE(m3, m1, m2, 20);
+        SHA256_PIPE(m0, m2, m3, 24);
+        SHA256_PIPE(m1, m3, m0, 28);
+        SHA256_PIPE(m2, m0, m1, 32);
+        SHA256_PIPE(m3, m1, m2, 36);
+        SHA256_PIPE(m0, m2, m3, 40);
+        SHA256_PIPE(m1, m3, m0, 44);
+        SHA256_PIPE(m2, m0, m1, 48);
+        SHA256_PIPE(m3, m1, m2, 52);
+        #undef SHA256_PIPE
         SHA256_SHANI_RND4(m2, 56);
         SHA256_SHANI_RND4(m3, 60);
         #undef SHA256_SHANI_RND4
