@@ -268,6 +268,23 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
                 if (bpp == 4 && stride >= 16) {
                     __m128i carry = _mm_setzero_si128();
+                    if (stride >= 32 && fsus::detail::has_avx2()) {
+                        [&]() __attribute__((target("avx2"))) {
+                            auto prev_pixel = _mm256_setzero_si256();
+                            for (; x + 32 <= stride; x += 32) {
+                                auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fdata + x));
+                                v = _mm256_add_epi8(v, _mm256_slli_si256(v, 4));
+                                v = _mm256_add_epi8(v, _mm256_slli_si256(v, 8));
+                                // Each lane computed its own prefix. Propagate pixel 3 to the high lane.
+                                const auto mid = _mm256_permute2x128_si256(v, v, 0x08);
+                                v = _mm256_add_epi8(v, _mm256_shuffle_epi32(mid, 0xff));
+                                v = _mm256_add_epi8(v, prev_pixel);
+                                _mm256_storeu_si256(reinterpret_cast<__m256i*>(cur + x), v);
+                                prev_pixel = _mm256_permutevar8x32_epi32(v, _mm256_set1_epi32(7));
+                            }
+                            carry = _mm_cvtsi32_si128(_mm256_extract_epi32(prev_pixel, 0));
+                        }();
+                    }
                     for (; x + 16 <= stride; x += 16) {
                         __m128i v = _mm_add_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(fdata + x)), carry);
                         v = _mm_add_epi8(v, _mm_slli_si128(v, 4));
@@ -302,6 +319,15 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                     vst1q_u8(cur + x, vaddq_u8(vld1q_u8(fdata + x), vld1q_u8(prev + x)));
                 }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+                if (stride >= 32 && fsus::detail::has_avx2()) {
+                    [&]() __attribute__((target("avx2"))) {
+                        for (; x + 32 <= stride; x += 32) {
+                            const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fdata + x));
+                            const auto up = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(prev + x));
+                            _mm256_storeu_si256(reinterpret_cast<__m256i*>(cur + x), _mm256_add_epi8(v, up));
+                        }
+                    }();
+                }
                 for (; x + 16 <= stride; x += 16) {
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(cur + x),
                         _mm_add_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(fdata + x)),
@@ -471,6 +497,22 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
             const __m128i rgb_to_rgba = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
             const __m128i alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+            if (width >= 16 && fsus::detail::has_avx2()) {
+                [&]() __attribute__((target("avx2"))) {
+                    const auto permute = _mm256_broadcastsi128_si256(rgb_to_rgba);
+                    const auto alpha = _mm256_broadcastsi128_si256(alpha_mask);
+                    for (; x + 16 <= width; x += 16) {
+                        const auto* p = cur + x * 3;
+                        const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
+                        const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16));
+                        const auto c = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32));
+                        const auto lo = _mm256_set_m128i(_mm_alignr_epi8(b, a, 12), a);
+                        const auto hi = _mm256_set_m128i(_mm_srli_si128(c, 4), _mm_alignr_epi8(c, b, 8));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + x * 4), alpha | _mm256_shuffle_epi8(lo, permute));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + x * 4 + 32), alpha | _mm256_shuffle_epi8(hi, permute));
+                    }
+                }();
+            }
             for (; x + 6 <= width; x += 4) {
                 const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur + static_cast<std::size_t>(x) * 3));
                 _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + static_cast<std::size_t>(x) * 4),
@@ -592,6 +634,15 @@ std::vector<std::uint8_t> encode_png(const RgbaBitmap& bmp) {
             vst1q_u8(dst_raw + x, vsubq_u8(vld1q_u8(row + x), vld1q_u8(row + x - 4)));
         }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+        if (row_bytes >= 36 && fsus::detail::has_avx2()) {
+            [&]() __attribute__((target("avx2"))) {
+                for (; x + 32 <= row_bytes; x += 32) {
+                    const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + x));
+                    const auto left = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + x - 4));
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_raw + x), _mm256_sub_epi8(v, left));
+                }
+            }();
+        }
         for (; x + 16 <= row_bytes; x += 16) {
             _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_raw + x),
                 _mm_sub_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x)),
@@ -1750,36 +1801,10 @@ inline void idct_1d_8col_sse_top4(
     _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out + 48), _mm_unpackhi_epi16(rg_hi, ba_hi));
 }
 
-[[nodiscard]] inline std::uint64_t fdct_quant_8x8_sse(
-    __m128i r0, __m128i r1, __m128i r2, __m128i r3,
-    __m128i r4, __m128i r5, __m128i r6, __m128i r7,
-    const Q90QuantTable& qt, std::int16_t out_zz[64]) noexcept {
-    r0 = _mm_slli_epi16(r0, 1); r1 = _mm_slli_epi16(r1, 1);
-    r2 = _mm_slli_epi16(r2, 1); r3 = _mm_slli_epi16(r3, 1);
-    r4 = _mm_slli_epi16(r4, 1); r5 = _mm_slli_epi16(r5, 1);
-    r6 = _mm_slli_epi16(r6, 1); r7 = _mm_slli_epi16(r7, 1);
-    fdct_1d_8col_sse(r0, r1, r2, r3, r4, r5, r6, r7);
-    transpose_8x8_s16_sse(r0, r1, r2, r3, r4, r5, r6, r7);
-    fdct_1d_8col_sse(r0, r1, r2, r3, r4, r5, r6, r7);
-    // Keep transposed: quantize via qt.{q4_t,recip_t} and gather via ZigZag_T (eliminates 2nd transpose!)
-
-    const __m128i one = _mm_set1_epi16(1);
-    const __m128i zero = _mm_setzero_si128();
-    auto quant_row = [&](__m128i v, std::size_t off) noexcept -> __m128i {
-        v = _mm_srai_epi16(_mm_add_epi16(v, one), 1);
-        const __m128i sign = _mm_srai_epi16(v, 15);
-        const __m128i absv = _mm_abs_epi16(v);
-        const __m128i q4v = _mm_load_si128(reinterpret_cast<const __m128i*>(qt.q4_t.data() + off));
-        const __m128i rec = _mm_load_si128(reinterpret_cast<const __m128i*>(qt.recip_t.data() + off));
-        const __m128i u = _mm_srli_epi16(_mm_add_epi16(absv, q4v), 3);
-        const __m128i mag = _mm_mulhi_epu16(u, rec);
-        return _mm_sub_epi16(_mm_xor_si128(mag, sign), sign);
-    };
-    const __m128i qr0 = quant_row(r0,  0), qr1 = quant_row(r1,  8);
-    const __m128i qr2 = quant_row(r2, 16), qr3 = quant_row(r3, 24);
-    const __m128i qr4 = quant_row(r4, 32), qr5 = quant_row(r5, 40);
-    const __m128i qr6 = quant_row(r6, 48), qr7 = quant_row(r7, 56);
-
+inline std::uint64_t pack_quantized_sse(
+    __m128i qr0, __m128i qr1, __m128i qr2, __m128i qr3,
+    __m128i qr4, __m128i qr5, __m128i qr6, __m128i qr7, std::int16_t out_zz[64]) noexcept {
+    const auto zero = _mm_setzero_si128();
     auto nz16 = [&](std::size_t off) noexcept -> std::uint64_t {
         const __m128i a = _mm_cmpeq_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(out_zz + off)), zero);
         const __m128i b = _mm_cmpeq_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(out_zz + off + 8)), zero);
@@ -1846,6 +1871,196 @@ inline void idct_1d_8col_sse_top4(
     _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 56), qr7);
     for (std::size_t i = 0; i < 64; ++i) out_zz[i] = qbuf[ZigZag_T[i]];
     return nz16(0) | (nz16(16) << 16) | (nz16(32) << 32) | (nz16(48) << 48);
+}
+
+[[nodiscard]] inline std::uint64_t fdct_quant_8x8_sse(
+    __m128i r0, __m128i r1, __m128i r2, __m128i r3,
+    __m128i r4, __m128i r5, __m128i r6, __m128i r7,
+    const Q90QuantTable& qt, std::int16_t out_zz[64]) noexcept {
+    r0 = _mm_slli_epi16(r0, 1); r1 = _mm_slli_epi16(r1, 1);
+    r2 = _mm_slli_epi16(r2, 1); r3 = _mm_slli_epi16(r3, 1);
+    r4 = _mm_slli_epi16(r4, 1); r5 = _mm_slli_epi16(r5, 1);
+    r6 = _mm_slli_epi16(r6, 1); r7 = _mm_slli_epi16(r7, 1);
+    fdct_1d_8col_sse(r0, r1, r2, r3, r4, r5, r6, r7);
+    transpose_8x8_s16_sse(r0, r1, r2, r3, r4, r5, r6, r7);
+    fdct_1d_8col_sse(r0, r1, r2, r3, r4, r5, r6, r7);
+    // Keep transposed: quantize via qt.{q4_t,recip_t} and gather via ZigZag_T (eliminates 2nd transpose!)
+
+    const __m128i one = _mm_set1_epi16(1);
+    auto quant_row = [&](__m128i v, std::size_t off) noexcept -> __m128i {
+        v = _mm_srai_epi16(_mm_add_epi16(v, one), 1);
+        const __m128i sign = _mm_srai_epi16(v, 15);
+        const __m128i absv = _mm_abs_epi16(v);
+        const __m128i q4v = _mm_load_si128(reinterpret_cast<const __m128i*>(qt.q4_t.data() + off));
+        const __m128i rec = _mm_load_si128(reinterpret_cast<const __m128i*>(qt.recip_t.data() + off));
+        const __m128i u = _mm_srli_epi16(_mm_add_epi16(absv, q4v), 3);
+        const __m128i mag = _mm_mulhi_epu16(u, rec);
+        return _mm_sub_epi16(_mm_xor_si128(mag, sign), sign);
+    };
+    const __m128i qr0 = quant_row(r0,  0), qr1 = quant_row(r1,  8);
+    const __m128i qr2 = quant_row(r2, 16), qr3 = quant_row(r3, 24);
+    const __m128i qr4 = quant_row(r4, 32), qr5 = quant_row(r5, 40);
+    const __m128i qr6 = quant_row(r6, 48), qr7 = quant_row(r7, 56);
+
+    return pack_quantized_sse(qr0, qr1, qr2, qr3, qr4, qr5, qr6, qr7, out_zz);
+}
+
+// Two independent 8x8 blocks occupy the low and high lanes. All shuffles
+// stay lane-local, including the transpose between the two Loeffler passes.
+__attribute__((target("avx2"), always_inline))
+inline void transpose_8x8_s16_pair(
+    __m256i& r0, __m256i& r1, __m256i& r2, __m256i& r3,
+    __m256i& r4, __m256i& r5, __m256i& r6, __m256i& r7) noexcept {
+    __m256i a0 = _mm256_unpacklo_epi16(r0, r1), a1 = _mm256_unpackhi_epi16(r0, r1);
+    __m256i a2 = _mm256_unpacklo_epi16(r2, r3), a3 = _mm256_unpackhi_epi16(r2, r3);
+    __m256i a4 = _mm256_unpacklo_epi16(r4, r5), a5 = _mm256_unpackhi_epi16(r4, r5);
+    __m256i a6 = _mm256_unpacklo_epi16(r6, r7), a7 = _mm256_unpackhi_epi16(r6, r7);
+
+    __m256i b0 = _mm256_unpacklo_epi32(a0, a2), b1 = _mm256_unpackhi_epi32(a0, a2);
+    __m256i b2 = _mm256_unpacklo_epi32(a1, a3), b3 = _mm256_unpackhi_epi32(a1, a3);
+    __m256i b4 = _mm256_unpacklo_epi32(a4, a6), b5 = _mm256_unpackhi_epi32(a4, a6);
+    __m256i b6 = _mm256_unpacklo_epi32(a5, a7), b7 = _mm256_unpackhi_epi32(a5, a7);
+
+    r0 = _mm256_unpacklo_epi64(b0, b4); r1 = _mm256_unpackhi_epi64(b0, b4);
+    r2 = _mm256_unpacklo_epi64(b1, b5); r3 = _mm256_unpackhi_epi64(b1, b5);
+    r4 = _mm256_unpacklo_epi64(b2, b6); r5 = _mm256_unpackhi_epi64(b2, b6);
+    r6 = _mm256_unpacklo_epi64(b3, b7); r7 = _mm256_unpackhi_epi64(b3, b7);
+}
+
+__attribute__((target("avx2"), always_inline))
+inline void fdct_1d_8col_pair(
+    __m256i& x0, __m256i& x1, __m256i& x2, __m256i& x3,
+    __m256i& x4, __m256i& x5, __m256i& x6, __m256i& x7) noexcept {
+    const __m256i c1 = _mm256_set1_epi16(kLoefflerC1);
+    const __m256i s1 = _mm256_set1_epi16(kLoefflerS1);
+    const __m256i c3 = _mm256_set1_epi16(kLoefflerC3);
+    const __m256i s3 = _mm256_set1_epi16(kLoefflerS3);
+    const __m256i sq2m1 = _mm256_set1_epi16(kLoefflerSq2M1);
+    const __m256i sq2c6 = _mm256_set1_epi16(kLoefflerSq2C6);
+    const __m256i sq2s6m1 = _mm256_set1_epi16(kLoefflerSq2S6M1);
+
+    const __m256i v0 = _mm256_add_epi16(x0, x7), v7 = _mm256_sub_epi16(x0, x7);
+    const __m256i v1 = _mm256_add_epi16(x1, x6), v6 = _mm256_sub_epi16(x1, x6);
+    const __m256i v2 = _mm256_add_epi16(x2, x5), v5 = _mm256_sub_epi16(x2, x5);
+    const __m256i v3 = _mm256_add_epi16(x3, x4), v4 = _mm256_sub_epi16(x3, x4);
+
+    const __m256i t0 = _mm256_add_epi16(v0, v3), t3 = _mm256_sub_epi16(v0, v3);
+    const __m256i t1 = _mm256_add_epi16(v1, v2), t2 = _mm256_sub_epi16(v1, v2);
+    x0 = _mm256_add_epi16(t0, t1);
+    x4 = _mm256_sub_epi16(t0, t1);
+    x2 = _mm256_add_epi16(_mm256_add_epi16(t3, _mm256_mulhrs_epi16(t3, sq2s6m1)), _mm256_mulhrs_epi16(t2, sq2c6));
+    x6 = _mm256_sub_epi16(_mm256_mulhrs_epi16(t3, sq2c6), _mm256_add_epi16(t2, _mm256_mulhrs_epi16(t2, sq2s6m1)));
+
+    const __m256i a4 = _mm256_add_epi16(_mm256_mulhrs_epi16(v4, c3), _mm256_mulhrs_epi16(v7, s3));
+    const __m256i a7 = _mm256_sub_epi16(_mm256_mulhrs_epi16(v7, c3), _mm256_mulhrs_epi16(v4, s3));
+    const __m256i a5 = _mm256_add_epi16(_mm256_mulhrs_epi16(v5, c1), _mm256_mulhrs_epi16(v6, s1));
+    const __m256i a6 = _mm256_sub_epi16(_mm256_mulhrs_epi16(v6, c1), _mm256_mulhrs_epi16(v5, s1));
+
+    const __m256i b7 = _mm256_add_epi16(a7, a5), b5 = _mm256_sub_epi16(a7, a5);
+    const __m256i b4 = _mm256_add_epi16(a4, a6), b6 = _mm256_sub_epi16(a4, a6);
+    x1 = _mm256_add_epi16(b7, b4);
+    x7 = _mm256_sub_epi16(b7, b4);
+    x3 = _mm256_add_epi16(b5, _mm256_mulhrs_epi16(b5, sq2m1));
+    x5 = _mm256_add_epi16(b6, _mm256_mulhrs_epi16(b6, sq2m1));
+}
+
+__attribute__((target("avx2"), always_inline))
+inline void idct_1d_8col_pair(
+    __m256i& y0, __m256i& y1, __m256i& y2, __m256i& y3,
+    __m256i& y4, __m256i& y5, __m256i& y6, __m256i& y7) noexcept {
+    const __m256i c1 = _mm256_set1_epi16(kLoefflerC1);
+    const __m256i s1 = _mm256_set1_epi16(kLoefflerS1);
+    const __m256i c3 = _mm256_set1_epi16(kLoefflerC3);
+    const __m256i s3 = _mm256_set1_epi16(kLoefflerS3);
+    const __m256i sq2m1 = _mm256_set1_epi16(kLoefflerSq2M1);
+    const __m256i sq2c6 = _mm256_set1_epi16(kLoefflerSq2C6);
+    const __m256i sq2s6m1 = _mm256_set1_epi16(kLoefflerSq2S6M1);
+
+    const __m256i t0 = _mm256_add_epi16(y0, y4), t1 = _mm256_sub_epi16(y0, y4);
+    const __m256i t3 = _mm256_add_epi16(_mm256_add_epi16(y2, _mm256_mulhrs_epi16(y2, sq2s6m1)), _mm256_mulhrs_epi16(y6, sq2c6));
+    const __m256i t2 = _mm256_sub_epi16(_mm256_mulhrs_epi16(y2, sq2c6), _mm256_add_epi16(y6, _mm256_mulhrs_epi16(y6, sq2s6m1)));
+    const __m256i s0 = _mm256_add_epi16(t0, t3), s3_ = _mm256_sub_epi16(t0, t3);
+    const __m256i s1_ = _mm256_add_epi16(t1, t2), s2 = _mm256_sub_epi16(t1, t2);
+
+    const __m256i b7 = _mm256_add_epi16(y1, y7), b4 = _mm256_sub_epi16(y1, y7);
+    const __m256i b5 = _mm256_add_epi16(y3, _mm256_mulhrs_epi16(y3, sq2m1));
+    const __m256i b6 = _mm256_add_epi16(y5, _mm256_mulhrs_epi16(y5, sq2m1));
+    const __m256i a7 = _mm256_add_epi16(b7, b5), a5 = _mm256_sub_epi16(b7, b5);
+    const __m256i a4 = _mm256_add_epi16(b4, b6), a6 = _mm256_sub_epi16(b4, b6);
+
+    const __m256i v7 = _mm256_add_epi16(_mm256_mulhrs_epi16(a7, c3), _mm256_mulhrs_epi16(a4, s3));
+    const __m256i v4 = _mm256_sub_epi16(_mm256_mulhrs_epi16(a4, c3), _mm256_mulhrs_epi16(a7, s3));
+    const __m256i v6 = _mm256_add_epi16(_mm256_mulhrs_epi16(a6, c1), _mm256_mulhrs_epi16(a5, s1));
+    const __m256i v5 = _mm256_sub_epi16(_mm256_mulhrs_epi16(a5, c1), _mm256_mulhrs_epi16(a6, s1));
+
+    y0 = _mm256_add_epi16(s0, v7);  y7 = _mm256_sub_epi16(s0, v7);
+    y1 = _mm256_add_epi16(s1_, v6); y6 = _mm256_sub_epi16(s1_, v6);
+    y2 = _mm256_add_epi16(s2, v5);  y5 = _mm256_sub_epi16(s2, v5);
+    y3 = _mm256_add_epi16(s3_, v4); y4 = _mm256_sub_epi16(s3_, v4);
+}
+
+__attribute__((target("avx2")))
+void idct_pair(const std::int16_t* left, const std::int16_t* right, __m128i* a, __m128i* b) noexcept {
+    __m256i r[8];
+    for (int i = 0; i < 8; ++i) {
+        const auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(left + i * 8));
+        const auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(right + i * 8));
+        r[i] = _mm256_slli_epi16(_mm256_set_m128i(hi, lo), 1);
+    }
+    idct_1d_8col_pair(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+    for (auto& row : r) row = _mm256_srai_epi16(_mm256_add_epi16(row, _mm256_set1_epi16(1)), 1);
+    transpose_8x8_s16_pair(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+    idct_1d_8col_pair(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+    for (int i = 0; i < 8; ++i) {
+        const auto row = _mm256_srai_epi16(_mm256_add_epi16(r[i], _mm256_set1_epi16(4)), 3);
+        a[i] = _mm256_castsi256_si128(row);
+        b[i] = _mm256_extracti128_si256(row, 1);
+    }
+}
+
+__attribute__((target("avx2")))
+void encode_pair(const std::uint8_t* row, std::size_t stride, std::int16_t zz[6][64], std::uint64_t nz[6]) noexcept {
+    __m256i planes[3][8];
+    for (int i = 0; i < 8; ++i, row += stride) {
+        const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row));
+        const auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(row + 32));
+        const auto mask = _mm256_set1_epi32(255);
+        const auto r = _mm256_permute4x64_epi64(_mm256_packus_epi32(a & mask, b & mask), 0xd8);
+        const auto g = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_srli_epi32(a, 8) & mask, _mm256_srli_epi32(b, 8) & mask), 0xd8);
+        const auto bl = _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_srli_epi32(a, 16) & mask, _mm256_srli_epi32(b, 16) & mask), 0xd8);
+        const auto bias = _mm256_set1_epi16(128);
+        const auto y = _mm256_add_epi16(_mm256_mullo_epi16(r, _mm256_set1_epi16(77)), _mm256_mullo_epi16(g, _mm256_set1_epi16(150)));
+        const auto cb = _mm256_add_epi16(_mm256_mullo_epi16(r, _mm256_set1_epi16(43)), _mm256_mullo_epi16(g, _mm256_set1_epi16(85)));
+        const auto cr = _mm256_add_epi16(_mm256_mullo_epi16(g, _mm256_set1_epi16(107)), _mm256_mullo_epi16(bl, _mm256_set1_epi16(21)));
+        const auto ysum = _mm256_add_epi16(y, _mm256_add_epi16(_mm256_mullo_epi16(bl, _mm256_set1_epi16(29)), bias));
+        const auto c127 = _mm256_set1_epi16(127);
+        planes[0][i] = _mm256_sub_epi16(_mm256_srli_epi16(ysum, 8), bias);
+        planes[1][i] = _mm256_srai_epi16(_mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(bl, 7), cb), c127), 8);
+        planes[2][i] = _mm256_srai_epi16(_mm256_add_epi16(_mm256_sub_epi16(_mm256_slli_epi16(r, 7), cr), c127), 8);
+    }
+    for (int plane = 0; plane < 3; ++plane) {
+        auto& r = planes[plane];
+        for (auto& v : r) v = _mm256_slli_epi16(v, 1);
+        fdct_1d_8col_pair(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        transpose_8x8_s16_pair(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        fdct_1d_8col_pair(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        const auto& qt = plane ? kQ90Chr : kQ90Lum;
+        __m128i halves[2][8];
+        for (int i = 0; i < 8; ++i) {
+            const auto v = _mm256_srai_epi16(_mm256_add_epi16(r[i], _mm256_set1_epi16(1)), 1);
+            const auto q = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(qt.q4_t.data() + 8 * i)));
+            const auto rec = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(qt.recip_t.data() + 8 * i)));
+            const auto u = _mm256_srli_epi16(_mm256_add_epi16(_mm256_abs_epi16(v), q), 3);
+            const auto signed_q = _mm256_sign_epi16(_mm256_mulhi_epu16(u, rec), v);
+            halves[0][i] = _mm256_castsi256_si128(signed_q);
+            halves[1][i] = _mm256_extracti128_si256(signed_q, 1);
+        }
+        for (int side = 0; side < 2; ++side) {
+            const auto& h = halves[side];
+            const auto k = plane + side * 3;
+            nz[k] = pack_quantized_sse(h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], zz[k]);
+        }
+    }
 }
 
 #else
@@ -2313,7 +2528,11 @@ template <bool Is420>
                 (restart_interval == 0 || ((mcu_counter + 1) % restart_interval) != 0);
             const int n_blks = (Is420 || pair_mcu) ? 6 : 3;
             mcu_counter += pair_mcu ? 2 : 1;
-            // Single compact L1i-hot decode + sparse IDCT loop (0 code duplication!)
+#if defined(__x86_64__) && defined(__SSSE3__)
+            alignas(16) std::int16_t pending_coef[64];
+            int pending = -1;
+            std::uint8_t pending_flags = 0;
+#endif
             for (int bi = 0; bi < n_blks; ++bi) {
                 const int ci = kCompIdx[bi];
                 const JpegDcHuffTable& dch = *dc_h[ci];
@@ -2454,7 +2673,16 @@ template <bool Is420>
 #if defined(__aarch64__) || defined(__ARM_NEON)
                         idct_8x8_simd_s16_rows_t(coef16, hi_flags, blks[bi]);
 #else
-                        idct_8x8_simd_s16_rows_t_sse(coef16, hi_flags, blks[bi]);
+                        if (pending >= 0) {
+                            idct_pair(pending_coef, coef16, blks[pending], blks[bi]);
+                            pending = -1;
+                        } else if (bi + 1 < n_blks && hi_flags && fsus::detail::has_avx2()) {
+                            std::memcpy(pending_coef, coef16, sizeof pending_coef);
+                            pending = bi;
+                            pending_flags = hi_flags;
+                        } else {
+                            idct_8x8_simd_s16_rows_t_sse(coef16, hi_flags, blks[bi]);
+                        }
 #endif
                     } else {
                         idct_8x8_safe_from_s16_t_simd(coef16, blks[bi]);
@@ -2467,6 +2695,9 @@ template <bool Is420>
                 }
             }
 
+#if defined(__x86_64__) && defined(__SSSE3__)
+            if (pending >= 0) idct_8x8_simd_s16_rows_t_sse(pending_coef, pending_flags, blks[pending]);
+#endif
             if constexpr (Is420) {
                 std::uint8_t* row = strip_base + static_cast<std::size_t>(mx * 16) * 4;
                 if (mx < full_mcus_x) [[likely]] {
@@ -2895,10 +3126,9 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
 
                     const int y_lim = std::min(mcu_h, height - my * mcu_h);
                     const int x_lim = std::min(mcu_w, width - mx * mcu_w);
-#if defined(__aarch64__) || defined(__ARM_NEON)
-                    const bool fused_444_neon = is_444 && (x_lim == 8);
-                    int16x8_t fused_rows[3][8];
-                    bool fused_ok = fused_444_neon;
+#if defined(__aarch64__) || defined(__ARM_NEON) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+                    JpegSimdRow fused_rows[3][8];
+                    bool fused_ok = is_444 && x_lim == 8;
 #endif
                     // Up to 3 components, up to 2x2 blocks per component in MCU
                     alignas(16) std::array<std::array<std::array<std::uint8_t, 64>, 4>, 3> comp_blocks;
@@ -3140,25 +3370,43 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                     }
                                 }
 
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if defined(__aarch64__) || defined(__ARM_NEON) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
                                 if (fused_ok) {
                                     if (!has_ac) {
                                         const std::int16_t fv = static_cast<std::int16_t>(
                                             std::clamp((dc_val + 4) >> 3, -128, 127));
+#if defined(__aarch64__) || defined(__ARM_NEON)
                                         const int16x8_t v = vdupq_n_s16(fv);
+#else
+                                        const __m128i v = _mm_set1_epi16(fv);
+#endif
                                         for (int r = 0; r < 8; ++r) fused_rows[ci][r] = v;
                                         continue;
                                     }
                                     if (!use_safe) [[likely]] {
+#if defined(__aarch64__) || defined(__ARM_NEON)
                                         idct_8x8_simd_s16_rows_t(coef16, hi_flags, fused_rows[ci]);
+#else
+                                        idct_8x8_simd_s16_rows_t_sse(coef16, hi_flags, fused_rows[ci]);
+#endif
                                         continue;
                                     }
                                     // Extremely rare crafted block in 4:4:4: materialize prior fused components to u8
+#if defined(__aarch64__) || defined(__ARM_NEON)
                                     const int16x8_t bias = vdupq_n_s16(128);
+#else
+                                    const __m128i bias = _mm_set1_epi16(128);
+#endif
                                     for (std::size_t prev_ci = 0; prev_ci < ci; ++prev_ci) {
                                         auto& pb = comp_blocks[prev_ci][0];
                                         for (int r = 0; r < 8; ++r) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
                                             vst1_u8(pb.data() + r * 8, vqmovun_s16(vaddq_s16(fused_rows[prev_ci][r], bias)));
+#else
+                                            const auto shifted = _mm_add_epi16(fused_rows[prev_ci][r], bias);
+                                            _mm_storel_epi64(reinterpret_cast<__m128i*>(pb.data() + r * 8),
+                                                             _mm_packus_epi16(shifted, shifted));
+#endif
                                         }
                                     }
                                     fused_ok = false;
@@ -3182,13 +3430,17 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                         }
                     }
 
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if defined(__aarch64__) || defined(__ARM_NEON) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
                     if (fused_ok) [[likely]] {
                         std::uint8_t* row = bmp.pixels.data() +
                             (static_cast<std::size_t>(my * 8) * static_cast<std::size_t>(width) + static_cast<std::size_t>(mx * 8)) * 4;
                         const std::size_t row_bytes = static_cast<std::size_t>(width) * 4;
                         for (int py = 0; py < y_lim; ++py, row += row_bytes) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
                             ycbcr16_to_rgba_row_neon(fused_rows[0][py], fused_rows[1][py], fused_rows[2][py], row);
+#else
+                            ycbcr16_to_rgba_row_sse(fused_rows[0][py], fused_rows[1][py], fused_rows[2][py], row);
+#endif
                         }
                         continue;
                     }
@@ -3456,6 +3708,20 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
                     const int16x8_t* const r = blk_rows[bi];
                     const std::uint64_t nz = fdct_quant_8x8_neon(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], *blk_qt[bi], zz);
                     jpeg_encode_block(bit_buf, bit_cnt, op, zz, nz, *blk_dc[bi], *blk_dch[bi], eh_ac);
+                }
+            }
+        }
+#elif defined(__x86_64__) && defined(__SSSE3__)
+        if (full_y && fsus::detail::has_avx2()) {
+            for (; bx + 16 <= bmp.width; bx += 16) {
+                alignas(32) std::int16_t zz[6][64];
+                std::uint64_t nz[6];
+                encode_pair(px_base + by * row_stride + bx * 4, row_stride, zz, nz);
+                for (int j : {0, 3}) {
+                    if (op >= op_limit) [[unlikely]] flush_chunk();
+                    jpeg_encode_block(bit_buf, bit_cnt, op, zz[j], nz[j], dc_y, eh_dc_lum, eh_ac);
+                    jpeg_encode_block(bit_buf, bit_cnt, op, zz[j + 1], nz[j + 1], dc_cb, eh_dc_chr, eh_ac);
+                    jpeg_encode_block(bit_buf, bit_cnt, op, zz[j + 2], nz[j + 2], dc_cr, eh_dc_chr, eh_ac);
                 }
             }
         }
@@ -4132,6 +4398,20 @@ std::optional<RgbaBitmap> decode_static_webp(std::span<const std::uint8_t> bytes
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
             const __m128i bgra_to_rgba = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
             const __m128i green_dup = _mm_setr_epi8(1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1);
+            if (num_px >= 16 && fsus::detail::has_avx2()) {
+                [&]() __attribute__((target("avx2"))) {
+                    const auto swap = _mm256_broadcastsi128_si256(bgra_to_rgba);
+                    const auto green = _mm256_broadcastsi128_si256(green_dup);
+                    for (; i + 16 <= num_px; i += 16) {
+                        for (int j : {0, 32}) {
+                            auto* p = reinterpret_cast<__m256i*>(argb_bytes + i * 4 + j);
+                            auto v = _mm256_shuffle_epi8(_mm256_loadu_si256(p), swap);
+                            if (subtract_green) v = _mm256_add_epi8(v, _mm256_shuffle_epi8(v, green));
+                            _mm256_storeu_si256(p, v);
+                        }
+                    }
+                }();
+            }
             for (; i + 4 <= num_px; i += 4) {
                 __m128i px = _mm_loadu_si128(reinterpret_cast<const __m128i*>(argb_bytes + i * 4));
                 px = _mm_shuffle_epi8(px, bgra_to_rgba);
@@ -4183,6 +4463,19 @@ std::vector<std::uint8_t> encode_lossless_webp(const RgbaBitmap& bmp) {
         }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
         const __m128i alpha_mask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+        if (psz >= 64 && fsus::detail::has_avx2()) {
+            [&]() __attribute__((target("avx2"))) {
+                auto all = _mm256_set1_epi8(-1);
+                for (; ai + 64 <= psz; ai += 64) {
+                    all &= _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pp + ai))
+                         & _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pp + ai + 32));
+                }
+                if (!_mm256_testc_si256(all, _mm256_broadcastsi128_si256(alpha_mask))) {
+                    has_alpha = true;
+                    ai = psz;
+                }
+            }();
+        }
         __m128i all_a = _mm_set1_epi8(-1);
         for (; ai + 16 <= psz; ai += 16) {
             all_a = _mm_and_si128(all_a, _mm_loadu_si128(reinterpret_cast<const __m128i*>(pp + ai)));
@@ -4365,6 +4658,31 @@ std::vector<std::uint8_t> encode_lossless_webp(const RgbaBitmap& bmp) {
             0x01, 0x09, 0x05, 0x0D, 0x03, 0x0B, 0x07, 0x0F);
         const __m128i hi_lut = _mm_slli_epi16(lo_lut, 4);
         const __m128i mask0f = _mm_set1_epi8(0x0F);
+        if (num_px >= 16 && fsus::detail::has_avx2()) {
+            auto encode_blocks = [&]<bool Alpha>() __attribute__((target("avx2"))) {
+                const auto low = _mm256_broadcastsi128_si256(lo_lut);
+                const auto high = _mm256_broadcastsi128_si256(hi_lut);
+                const auto mask = _mm256_set1_epi8(15);
+                const auto green = _mm256_broadcastsi128_si256(_mm_setr_epi8(1,-1,1,-1,5,-1,5,-1,9,-1,9,-1,13,-1,13,-1));
+                const auto order = _mm256_broadcastsi128_si256(Alpha
+                    ? _mm_setr_epi8(1,0,2,3,5,4,6,7,9,8,10,11,13,12,14,15)
+                    : _mm_setr_epi8(1,0,2,5,4,6,9,8,10,13,12,14,-1,-1,-1,-1));
+                for (; i + 16 <= num_px; i += 16) {
+                    alignas(32) std::uint8_t block[64];
+                    for (int j = 0; j < 2; ++j) {
+                        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i * 4 + j * 32));
+                        const auto grb = _mm256_shuffle_epi8(_mm256_sub_epi8(v, _mm256_shuffle_epi8(v, green)), order);
+                        auto bits = _mm256_shuffle_epi8(high, grb & mask) | _mm256_shuffle_epi8(low, _mm256_srli_epi16(grb, 4) & mask);
+                        if constexpr (!Alpha)
+                            bits = _mm256_permutevar8x32_epi32(bits, _mm256_setr_epi32(0,1,2,4,5,6,3,7));
+                        _mm256_storeu_si256(reinterpret_cast<__m256i*>(block + j * (Alpha ? 32 : 24)), bits);
+                    }
+                    emit_block_aligned(block, Alpha ? 64 : 48);
+                }
+            };
+            if (has_alpha) encode_blocks.template operator()<true>();
+            else encode_blocks.template operator()<false>();
+        }
         auto rbit16 = [&](__m128i v) noexcept -> __m128i {
             const __m128i lo = _mm_and_si128(v, mask0f);
             const __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask0f);
