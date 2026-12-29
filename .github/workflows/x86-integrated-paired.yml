@@ -1,0 +1,61 @@
+name: Temporary integrated x86 acceptance
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [.github/workflows/x86-integrated-paired.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+      PG_BIN: /usr/lib/postgresql/18/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install toolchain and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
+          sudo systemctl stop postgresql || true
+      - name: Pin and build native ThinLTO revisions
+        run: |
+          set -euo pipefail
+          lscpu
+          clang++-19 --version
+          git worktree add --detach "$RUNNER_TEMP/a" 0e67c42
+          git worktree add --detach "$RUNNER_TEMP/b" 4613d097cbd7bb537dc8f1ed43523121eed3ff28
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && git rev-parse HEAD && python3 tools/build.py --native --targets prod,bench -j 4)
+          done
+      - name: Warm both builds
+        run: |
+          for d in a b; do
+            (cd "$RUNNER_TEMP/$d" && python3 tools/test.py bench --no-build --suite crc16,sha2,http1,transport)
+          done
+      - name: ABBA integrated comparison
+        run: |
+          set -euo pipefail
+          i=0
+          for d in a b b a; do
+            i=$((i+1))
+            echo "MEASUREMENT $i $d"
+            (
+              cd "$RUNNER_TEMP/$d"
+              git rev-parse HEAD
+              python3 tools/test.py bench --no-build --suite crc16,crc32,sha2,http1,transport
+              python3 tests/bench/run_http_bench.py --mode http-protocols --no-build --count 4096 --pairs 3 --parallel 8
+              python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 100 --rps 50 --workers 16 --backlog 32
+            )
+          done
