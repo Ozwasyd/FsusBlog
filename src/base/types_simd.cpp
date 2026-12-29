@@ -858,7 +858,54 @@ bool from_hex_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t out_l
     return true;
 }
 
+__attribute__((target("avx2")))
+static void base64_encode_blocks_avx2(char* dst, const std::uint8_t* src, std::size_t triplets, bool url_safe) noexcept {
+    // Overlap the two 16-byte input loads by eight bytes. Lane 1 starts
+    // at input byte 12, so even the final 24-byte block has no overread.
+    const auto shuf = _mm256_setr_epi8(
+        1,0,2,1,4,3,5,4,7,6,8,7,10,9,11,10,
+        5,4,6,5,8,7,9,8,11,10,12,11,14,13,15,14);
+    const auto mask0 = _mm256_set1_epi32(0x0FC0FC00);
+    const auto mul0 = _mm256_set1_epi32(0x04000040);
+    const auto mask1 = _mm256_set1_epi32(0x003F03F0);
+    const auto mul1 = _mm256_set1_epi32(0x01000010);
+    const auto k51 = _mm256_set1_epi8(51);
+    const auto k26 = _mm256_set1_epi8(26);
+    const auto k13 = _mm256_set1_epi8(13);
+    const auto lut = _mm256_broadcastsi128_si256(url_safe
+        ? _mm_setr_epi8(71,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-17,32,65,0,0)
+        : _mm_setr_epi8(71,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-19,-16,65,0,0));
+    for (std::size_t q = 0; q < triplets; q += 8) {
+        const auto lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+        auto hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 8));
+        // Force the second load to materialize in an XMM register. The
+        // memory-form VINSERTI128 faulted at an exact guard-page boundary
+        // on the Haswell compatibility emulator despite its m128 operand.
+        asm volatile("" : "+x"(hi));
+        const auto in = _mm256_shuffle_epi8(_mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1), shuf);
+        const auto t0 = _mm256_mulhi_epu16(_mm256_and_si256(in, mask0), mul0);
+        const auto t1 = _mm256_mullo_epi16(_mm256_and_si256(in, mask1), mul1);
+        const auto idx = _mm256_or_si256(t0, t1);
+        const auto res = _mm256_subs_epu8(idx, k51);
+        const auto less = _mm256_cmpgt_epi8(k26, idx);
+        const auto lut_idx = _mm256_or_si256(res, _mm256_and_si256(less, k13));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_add_epi8(idx, _mm256_shuffle_epi8(lut, lut_idx)));
+        src += 24;
+        dst += 32;
+    }
+}
+
 void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_triplets, bool url_safe) noexcept {
+    std::size_t i = 0;
+    // The wide helper consumes exactly 24 bytes per iteration, so an
+    // eight-triplet block can bypass the SSE setup and scalar tail entirely.
+    if (full_triplets >= 8 && has_avx2()) {
+        i = full_triplets & ~std::size_t{7};
+        base64_encode_blocks_avx2(dst, src, i, url_safe);
+        if (i == full_triplets) return;
+        src += i * 3;
+        dst += i * 4;
+    }
     const __m128i shuf = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
     const __m128i mask0 = _mm_set1_epi32(0x0FC0FC00);
     const __m128i mul0 = _mm_set1_epi32(0x04000040);
@@ -871,7 +918,6 @@ void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_tri
         ? _mm_setr_epi8(71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -17, 32, 65, 0, 0)
         : _mm_setr_epi8(71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0);
 
-    std::size_t i = 0;
     for (; i + 6 <= full_triplets; i += 4) {
         const __m128i in = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src)), shuf);
         const __m128i t0 = _mm_mulhi_epu16(_mm_and_si128(in, mask0), mul0);
