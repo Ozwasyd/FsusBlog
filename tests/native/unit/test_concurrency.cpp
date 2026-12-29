@@ -902,6 +902,32 @@ void test_lock_free_primitives_and_hot_paths() {
                   "Router reverse scan preserves dot-prefixed segment and fast-path classification");
         }
 
+        for (std::size_t n : {63uz,64uz,65uz,127uz,128uz,129uz,511uz,1024uz}) {
+            std::string plain(n, 'a');
+            check(http::url_decode(plain, false) == plain, "Long undecoded path parity");
+            check(http::url_decode(plain, true) == plain, "Long ordinary query parity");
+            check(http::html_escape(plain) == plain, "Long ordinary HTML parity");
+            std::string mixed = plain;
+            mixed.replace(n / 2, 1, "+");
+            auto spaces = mixed;
+            spaces[n / 2] = ' ';
+            check(http::url_decode(mixed, true) == spaces && http::url_decode(mixed, false) == mixed,
+                  "Long query plus policy parity");
+            mixed = plain;
+            mixed.replace(n / 2, 1, "%2F");
+            auto slash = plain;
+            slash[n / 2] = '/';
+            check(http::url_decode(mixed) == slash, "Long percent escape parity");
+            mixed = plain; mixed[n / 2] = '\0';
+            check(!http::url_decode(mixed), "Long raw NUL rejected");
+            check(http::html_escape(mixed) == mixed, "HTML preserves existing NUL semantics");
+            mixed = plain; mixed[n / 2] = static_cast<char>(0xc0);
+            check(!http::url_decode(mixed), "Long invalid UTF-8 rejected");
+            mixed = plain; mixed.replace(n / 2, 1, "&<>\x22'");
+            auto escaped = plain;
+            escaped.replace(n / 2, 1, "&amp;&lt;&gt;&quot;&#39;");
+            check(http::html_escape(mixed) == escaped, "Long HTML special characters escaped");
+        }
         // Router HEAD fallback with multi-param percent-encoded SSO segments must not dangle after decoded_pool growth
         router.add(http::Method::Get, "/r/{a}/{b}/{c}/{d}", [](const http::Request&) {
             return http::Response::text("ok", 200);

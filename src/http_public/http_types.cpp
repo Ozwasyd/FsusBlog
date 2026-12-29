@@ -308,6 +308,19 @@ bool assign_request_target(std::string_view target, Request& out_req) {
 }
 
 std::optional<std::string> url_decode(std::string_view encoded, bool plus_as_space) {
+#if defined(__x86_64__)
+    // Ordinary long paths do not need a byte-at-a-time copy. Keep the
+    // original decoder for any escape or query-space transformation.
+    if (encoded.size() >= 64 && fsus::detail::has_avx2()) {
+        const auto special = plus_as_space
+            ? fsus::detail::find_any_avx2(encoded.data(), 0, encoded.size(), '%', '+')
+            : fsus::detail::find_any_avx2(encoded.data(), 0, encoded.size(), '%');
+        if (special == encoded.size()) {
+            if (!is_valid_utf8_no_nul(encoded)) return std::nullopt;
+            return std::string(encoded);
+        }
+    }
+#endif
     auto hex = [](char c) -> int {
         if (c >= '0' && c <= '9') return c - '0';
         if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -339,6 +352,12 @@ std::optional<std::string> url_decode(std::string_view encoded, bool plus_as_spa
 }
 
 std::string html_escape(std::string_view raw) {
+#if defined(__x86_64__)
+    if (raw.size() >= 64 && fsus::detail::has_avx2() &&
+        fsus::detail::find_any_avx2(raw.data(), 0, raw.size(), '&', '<', '>', '"', '\'') == raw.size()) {
+        return std::string(raw);
+    }
+#endif
     std::string out;
     out.reserve(raw.size() + 16);
     for (char c : raw) {
@@ -1326,6 +1345,15 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     };
     out_len = 0;
     const bool fit = encoded.size() <= dst.size();
+#if defined(__x86_64__)
+    if (encoded.size() >= 64 && fsus::detail::has_avx2() &&
+        fsus::detail::find_any_avx2(encoded.data(), 0, encoded.size(), '%') == encoded.size() &&
+        is_valid_utf8_no_nul(encoded)) {
+        out_len = encoded.size();
+        if (fit) std::memcpy(dst.data(), encoded.data(), out_len);
+        return true;
+    }
+#endif
     // Streaming RFC 3629 UTF-8 state when input exceeds stack buffer
     std::uint8_t utf8_buf[4]{};
     std::size_t utf8_have = 0;
