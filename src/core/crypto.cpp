@@ -10,6 +10,7 @@ module;
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#include <cpuid.h>
 #endif
 
 module fsus.crypto;
@@ -437,8 +438,60 @@ alignas(64) constexpr std::array<std::uint64_t, 80> K512 = {
 #endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-__attribute__((target("avx2,bmi2")))
-void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
+// CPUID.7.1:EAX[0] is independent of SHA-NI. The AVX2 test also
+// verifies OS support for saving YMM state on portable binaries.
+[[nodiscard]] bool has_sha512_ni() noexcept {
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("avx2")) return false;
+    unsigned a, b, c, d;
+    if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !a) return false;
+    __cpuid_count(7, 1, a, b, c, d);
+    return (a & 1) != 0;
+}
+
+__attribute__((target("avx2,sha512")))
+void sha512_compress_blocks_ni(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t count) noexcept {
+    const auto abcd = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(st.data()));
+    const auto efgh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(st.data() + 4));
+    // RNDS2 expects ABEF and CDGH in descending lane order. Keep this
+    // layout across blocks, including the feed-forward additions.
+    auto abef = _mm256_permute4x64_epi64(_mm256_permute2x128_si256(efgh, abcd, 0x20), 0xb1);
+    auto cdgh = _mm256_permute4x64_epi64(_mm256_permute2x128_si256(efgh, abcd, 0x31), 0xb1);
+    const auto swap = _mm256_broadcastsi128_si256(_mm_setr_epi8(7,6,5,4,3,2,1,0,15,14,13,12,11,10,9,8));
+    for (; count; --count, blk += 128) {
+        const auto saved0 = abef, saved1 = cdgh;
+        __m256i w[4];
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < 20; ++i) {
+            auto& m = w[i & 3];
+            if (i < 4) {
+                m = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + i * 32)), swap);
+            } else {
+                const auto prev = w[(i - 1) & 3], older = w[(i - 2) & 3];
+                const auto mid = _mm256_permute2x128_si256(older, prev, 0x21);
+                m = _mm256_sha512msg1_epi64(m, _mm256_castsi256_si128(w[(i - 3) & 3]));
+                m = _mm256_sha512msg2_epi64(_mm256_add_epi64(m, _mm256_alignr_epi8(mid, older, 8)), prev);
+            }
+            const auto sums = _mm256_add_epi64(m, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(K512.data() + i * 4)));
+            cdgh = _mm256_sha512rnds2_epi64(cdgh, abef, _mm256_castsi256_si128(sums));
+            abef = _mm256_sha512rnds2_epi64(abef, cdgh, _mm256_extracti128_si256(sums, 1));
+        }
+        abef = _mm256_add_epi64(abef, saved0);
+        cdgh = _mm256_add_epi64(cdgh, saved1);
+    }
+    abef = _mm256_permute4x64_epi64(abef, 0xb1);
+    cdgh = _mm256_permute4x64_epi64(cdgh, 0xb1);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(st.data()), _mm256_permute2x128_si256(abef, cdgh, 0x31));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(st.data() + 4), _mm256_permute2x128_si256(abef, cdgh, 0x20));
+}
+
+// With AVX-512VL, Clang can fold the schedule rotates and three-way
+// XORs into VPROLQ and VPTERNLOGQ. Retain the established AVX2 round
+// expressions on processors without VL; the paired measurements did not
+// establish a gain for the revised integer schedule on those processors.
+template<bool Optimized>
+__attribute__((target("avx2,bmi2"), always_inline))
+inline void sha512_schedule_x86(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
     // AVX2 4-way 64-bit message schedule (sigma0 + sigma1 vectorized in ymm) + BMI2 rorx unrolled rounds.
     // Macros are used instead of nested lambdas because Clang target("avx2,bmi2") is not inherited by lambdas.
 #define SHA512_ROTR64_AVX2(v, r) \
@@ -468,9 +521,9 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
 #define SHA512_RND_AVX2(ra, rb, rc, rd, re, rf, rg, rh, wki) do { \
         const std::uint64_t s1_ = std::rotr((re), 14) ^ std::rotr((re), 18) ^ std::rotr((re), 41); \
         const std::uint64_t ch_ = ((re) & (rf)) ^ ((~(re)) & (rg)); \
-        const std::uint64_t t1_ = (rh) + s1_ + ch_ + (wki); \
+        const std::uint64_t t1_ = Optimized ? ((rh) + (wki)) + ch_ + s1_ : (rh) + s1_ + ch_ + (wki); \
         const std::uint64_t s0_ = std::rotr((ra), 28) ^ std::rotr((ra), 34) ^ std::rotr((ra), 39); \
-        const std::uint64_t maj_ = ((ra) & (rb)) ^ ((ra) & (rc)) ^ ((rb) & (rc)); \
+        const std::uint64_t maj_ = Optimized ? (((rb) & (rc)) ^ ((ra) & ((rb) ^ (rc)))) : (((ra) & (rb)) ^ ((ra) & (rc)) ^ ((rb) & (rc))); \
         (rd) += t1_; \
         (rh) = t1_ + s0_ + maj_; \
     } while (0)
@@ -534,6 +587,16 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
 #undef SHA512_SIGMA1_128
 #undef SHA512_ROTR64_AVX2
 }
+
+__attribute__((target("avx2,bmi2")))
+void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
+    sha512_schedule_x86<false>(st, blk, nblocks);
+}
+
+__attribute__((target("avx2,bmi,bmi2,avx512f,avx512vl")))
+void sha512_compress_blocks_vl(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
+    sha512_schedule_x86<true>(st, blk, nblocks);
+}
 #endif
 
 void sha512_compress_blocks(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
@@ -547,14 +610,28 @@ void sha512_compress_blocks(std::array<std::uint64_t, 8>& st, const std::uint8_t
         return;
     }
 #elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-    static const bool has_avx2_bmi2 = []() noexcept -> bool {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2");
+    using CompressBlocks = void (*)(std::array<std::uint64_t, 8>&, const std::uint8_t*, std::size_t) noexcept;
+    static const CompressBlocks selected = []() noexcept -> CompressBlocks {
+        if (has_sha512_ni()) return sha512_compress_blocks_ni;
+        if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
+            // The revised VL schedule was beneficial on Granite Rapids
+            // but not on all AVX-512 hosts. Keep the established AVX2
+            // path for all other models.
+            unsigned a,b,c,d;
+            const bool intel = __get_cpuid(0, &a, &b, &c, &d) &&
+                b == 0x756e6547u && d == 0x49656e69u && c == 0x6c65746eu;
+            if (intel && __get_cpuid(1, &a, &b, &c, &d)) {
+                const unsigned family = (a >> 8) & 0xf;
+                const unsigned model = ((a >> 4) & 0xf) | ((a >> 12) & 0xf0);
+                if (family == 6 && model == 0xad &&
+                    __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") &&
+                    __builtin_cpu_supports("bmi")) return sha512_compress_blocks_vl;
+            }
+            return sha512_compress_blocks_avx2;
+        }
+        return nullptr;
     }();
-    if (has_avx2_bmi2) {
-        sha512_compress_blocks_avx2(st, blk, nblocks);
-        return;
-    }
+    if (selected) return selected(st, blk, nblocks);
 #endif
     for (std::size_t bi = 0; bi < nblocks; ++bi, blk += 128) {
         std::uint64_t w[80];
