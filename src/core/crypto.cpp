@@ -347,6 +347,70 @@ void pbkdf2_hmac_sha256_iter_shani(
 }
 #endif
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+// Four-message-word VEX schedule interleaved with BMI2 integer rounds.
+// Dispatch uses only public CPU features, before processing input.
+
+__attribute__((target("avx2,bmi2")))
+void sha256_compress_blocks_software(std::array<std::uint32_t,8>& st,const std::uint8_t* blk,std::size_t nblocks) noexcept {
+#define ROR32(v,r) _mm_or_si128(_mm_srli_epi32((v),(r)),_mm_slli_epi32((v),32-(r)))
+#define SIG0(v) _mm_xor_si128(_mm_xor_si128(ROR32((v),7),ROR32((v),18)),_mm_srli_epi32((v),3))
+#define SIG1(v) _mm_xor_si128(_mm_xor_si128(ROR32((v),17),ROR32((v),19)),_mm_srli_epi32((v),10))
+#define SCHED(w0,w1,w2,w3,r) do { \
+    const auto p15_=_mm_alignr_epi8((w1),(w0),4); \
+    const auto p7_=_mm_alignr_epi8((w3),(w2),4); \
+    const auto base_=_mm_add_epi32(_mm_add_epi32((w0),SIG0(p15_)),p7_); \
+    const auto lower_=_mm_add_epi32(base_,SIG1(_mm_srli_si128((w3),8))); \
+    (w0)=_mm_add_epi32(lower_,SIG1(_mm_slli_si128(lower_,8))); \
+    _mm_store_si128(reinterpret_cast<__m128i*>(wk+((r)&15)),_mm_add_epi32((w0),_mm_load_si128(reinterpret_cast<const __m128i*>(K256.data()+(r))))); \
+} while(0)
+#define ROUND(a,b,c,d,e,f,g,h,w) do { \
+    const auto S1_=std::rotr((e),6)^std::rotr((e),11)^std::rotr((e),25); \
+    const auto ch_=((e)&(f))^((~(e))&(g)); \
+    const auto t1_=((h)+(w))+ch_+S1_; \
+    const auto S0_=std::rotr((a),2)^std::rotr((a),13)^std::rotr((a),22); \
+    const auto maj_=((a)&(b))^((a)&(c))^((b)&(c)); \
+    (d)+=t1_; (h)=t1_+S0_+maj_; \
+} while(0)
+#define R4(a,b,c,d,e,f,g,h,i) do { \
+    ROUND(a,b,c,d,e,f,g,h,wk[(i)]); \
+    ROUND(h,a,b,c,d,e,f,g,wk[(i)+1]); \
+    ROUND(g,h,a,b,c,d,e,f,wk[(i)+2]); \
+    ROUND(f,g,h,a,b,c,d,e,wk[(i)+3]); \
+} while(0)
+    const auto swap=_mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
+    alignas(16) std::uint32_t wk[16];
+    for(;nblocks;--nblocks,blk+=64) {
+        auto w0=_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk)),swap);
+        auto w1=_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk+16)),swap);
+        auto w2=_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk+32)),swap);
+        auto w3=_mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk+48)),swap);
+        _mm_store_si128(reinterpret_cast<__m128i*>(wk),_mm_add_epi32(w0,_mm_load_si128(reinterpret_cast<const __m128i*>(K256.data()))));
+        _mm_store_si128(reinterpret_cast<__m128i*>(wk+4),_mm_add_epi32(w1,_mm_load_si128(reinterpret_cast<const __m128i*>(K256.data()+4))));
+        _mm_store_si128(reinterpret_cast<__m128i*>(wk+8),_mm_add_epi32(w2,_mm_load_si128(reinterpret_cast<const __m128i*>(K256.data()+8))));
+        _mm_store_si128(reinterpret_cast<__m128i*>(wk+12),_mm_add_epi32(w3,_mm_load_si128(reinterpret_cast<const __m128i*>(K256.data()+12))));
+        auto [a,b,c,d,e,f,g,h]=st;
+        for(std::size_t r=0;r<48;r+=16) {
+            R4(a,b,c,d,e,f,g,h,0); SCHED(w0,w1,w2,w3,r+16);
+            R4(e,f,g,h,a,b,c,d,4); SCHED(w1,w2,w3,w0,r+20);
+            R4(a,b,c,d,e,f,g,h,8); SCHED(w2,w3,w0,w1,r+24);
+            R4(e,f,g,h,a,b,c,d,12); SCHED(w3,w0,w1,w2,r+28);
+        }
+        R4(a,b,c,d,e,f,g,h,0);
+        R4(e,f,g,h,a,b,c,d,4);
+        R4(a,b,c,d,e,f,g,h,8);
+        R4(e,f,g,h,a,b,c,d,12);
+        st[0]+=a;st[1]+=b;st[2]+=c;st[3]+=d;st[4]+=e;st[5]+=f;st[6]+=g;st[7]+=h;
+    }
+#undef R4
+#undef ROUND
+#undef SCHED
+#undef SIG1
+#undef SIG0
+#undef ROR32
+}
+#endif
+
 void sha256_compress_blocks(std::array<std::uint32_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
     if (nblocks == 0) return;
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
@@ -360,6 +424,14 @@ void sha256_compress_blocks(std::array<std::uint32_t, 8>& st, const std::uint8_t
     }();
     if (has_shani) {
         sha256_compress_blocks_shani(st, blk, nblocks);
+        return;
+    }
+    static const bool has_software_simd = []() noexcept {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2");
+    }();
+    if (has_software_simd) {
+        sha256_compress_blocks_software(st, blk, nblocks);
         return;
     }
 #endif

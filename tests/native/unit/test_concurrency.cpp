@@ -1021,6 +1021,84 @@ void test_lock_free_primitives_and_hot_paths() {
     std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA, PersistentCpuBatchPool, FlatIntMap)\n";
 }
 
+void test_long_http_headers_and_websocket_masks() {
+    http::Router router;
+    router.add(http::Method::Get, "/header-test", [](const http::Request&) {
+        return http::Response::text("ok", 200);
+    });
+    http::WebSocketHandler ws;
+    ws.authorize = [](const http::Request&, http::Response&) { return true; };
+    ws.on_message = [](std::shared_ptr<http::WebSocketConnection> connection,
+                       std::span<const std::uint8_t> data, bool is_binary) {
+        if (is_binary) (void)connection->send_binary(data);
+    };
+    router.add_websocket("/mask-test", std::move(ws));
+    http::RequestPipelineConfig config;
+    http::HttpServer server(router, config);
+    server.bind_and_start("127.0.0.1", 0, 1);
+    const auto port = server.bound_port();
+    const auto host = std::format("127.0.0.1:{}", port);
+    auto read_header = [](sys::BlockingSocket& socket) {
+        std::string response;
+        while (!response.ends_with("\r\n\r\n") && response.size() < 4096) {
+            std::array<std::uint8_t,1> byte{};
+            socket.read_exact(byte);
+            response.push_back(static_cast<char>(byte[0]));
+        }
+        return response;
+    };
+    auto header_request = [&](std::string_view name, std::string_view value) {
+        auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1", port);
+        const auto request = std::format("GET /header-test HTTP/1.1\r\nHost: {}\r\n{}: {}\r\nConnection: close\r\n\r\n", host, name, value);
+        socket.write_all(as_bytes(request));
+        return read_header(socket);
+    };
+    for (std::size_t n : {127uz,128uz,129uz,255uz,256uz,257uz,1024uz}) {
+        auto name = std::string(n,'x');
+        auto field = std::string(n,'a');
+        field[n/2] = '\t';
+        field.back() = static_cast<char>(0x80);
+        check(header_request(name,field).starts_with("HTTP/1.1 200"), "Long valid H1 token and field");
+        auto bad_name = name; bad_name[n-1] = '@';
+        check(header_request(bad_name,field).starts_with("HTTP/1.1 400"), "Long H1 invalid token rejected");
+        auto bad_field = field; bad_field[n-1] = static_cast<char>(0x7f);
+        check(header_request(name,bad_field).starts_with("HTTP/1.1 400"), "Long H1 invalid field rejected");
+    }
+    auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1",port);
+    const auto upgrade = std::format("GET /mask-test HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",host);
+    socket.write_all(as_bytes(upgrade));
+    require(read_header(socket).starts_with("HTTP/1.1 101"), "Loopback websocket handshake");
+    for (const std::size_t len : {0uz,1uz,31uz,32uz,125uz,126uz,255uz,256uz,257uz,1024uz,8192uz,65536uz}) {
+        std::vector<std::uint8_t> input(len);
+        for (std::size_t i=0;i<len;++i) input[i]=static_cast<std::uint8_t>(i*37+len);
+        std::vector<std::uint8_t> frame{0x82};
+        if (len<=125) frame.push_back(static_cast<std::uint8_t>(0x80u|len));
+        else if (len<=65535) {
+            frame.push_back(0xfe); frame.push_back(static_cast<std::uint8_t>(len>>8)); frame.push_back(static_cast<std::uint8_t>(len));
+        } else {
+            frame.push_back(0xff);
+            for (int shift=56;shift>=0;shift-=8) frame.push_back(static_cast<std::uint8_t>(static_cast<std::uint64_t>(len)>>shift));
+        }
+        constexpr std::array<std::uint8_t,4> mask{0xa7,0x01,0xf2,0x98};
+        frame.insert(frame.end(),mask.begin(),mask.end());
+        for (std::size_t i=0;i<len;++i)frame.push_back(input[i]^mask[i&3]);
+        socket.write_all(frame);
+        std::array<std::uint8_t,2> hdr{};
+        socket.read_exact(hdr);
+        require(hdr[0]==0x82 && (hdr[1]&0x80u)==0, "Echo unmasked binary frame");
+        std::size_t size=hdr[1];
+        if(size==126){std::array<std::uint8_t,2> ext{};socket.read_exact(ext);size=read_u16_be(ext.data());}
+        else if(size==127){std::array<std::uint8_t,8> ext{};socket.read_exact(ext);size=static_cast<std::size_t>(read_u64_be(ext.data()));}
+        require(size==len,"Echo frame length preserved");
+        std::vector<std::uint8_t> echoed(size);
+        if (size) socket.read_exact(echoed);
+        check(echoed==input,"WebSocket masked payload parity");
+    }
+    socket.close();
+    server.stop();
+}
+
+const fsus::test::Registrar reg_long_http_ws{"concurrency","long_http_headers_and_websocket_masks",fsus::test::Tier::Fast,test_long_http_headers_and_websocket_masks};
 const fsus::test::Registrar reg_locality_probes{"concurrency", "reactor_locality_probes", fsus::test::Tier::Fast, test_reactor_locality_probes};
 const fsus::test::Registrar reg_poller_wake{"concurrency", "event_poller_wake", fsus::test::Tier::Fast, test_event_poller_wake};
 const fsus::test::Registrar reg_mpsc_in_place{"concurrency", "mpsc_in_place_lifetimes", fsus::test::Tier::Fast, test_mpsc_in_place_lifetimes};
