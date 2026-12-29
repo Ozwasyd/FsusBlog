@@ -39,7 +39,7 @@ jobs:
           lscpu
           clang++-19 --version
           git worktree add --detach "$RUNNER_TEMP/a" 20fda3cb1dfdea330da410ec4a3932ab48da97c7
-          git worktree add --detach "$RUNNER_TEMP/b" 8d217c15593eed4b6bf5214e7fb96b1f25a5940c
+          git worktree add --detach "$RUNNER_TEMP/b" 47d1356cc02037c44873dbdf11889a4ab74b2500
           for d in a b; do
             (cd "$RUNNER_TEMP/$d" && python3 - <<'PY'
           from pathlib import Path
