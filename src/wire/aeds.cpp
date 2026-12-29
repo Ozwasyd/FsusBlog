@@ -253,7 +253,8 @@ inline __m128i fold_crc16_blocks(const std::uint8_t*& ptr, std::size_t& len) noe
     return fold_crc16<384>(a, d) ^ fold_crc16<256>(b, {}) ^ fold_crc16<128>(c, {});
 }
 
-__attribute__((target("avx2,vpclmulqdq,avx512f")))
+// Native targets select one width at compile time. Portable builds use both.
+[[maybe_unused]] __attribute__((target("avx2,vpclmulqdq,avx512f")))
 __m128i fold_crc16_blocks512(const std::uint8_t*& ptr, std::size_t& len) noexcept {
     auto a = _mm512_xor_si512(_mm512_loadu_si512(ptr), _mm512_zextsi128_si512(_mm_cvtsi32_si128(header::CrcInitial)));
     if (len >= 256) {
@@ -283,7 +284,7 @@ __m128i fold_crc16_blocks512(const std::uint8_t*& ptr, std::size_t& len) noexcep
     return collapse_crc16(a);
 }
 
-__attribute__((target("avx2,vpclmulqdq")))
+[[maybe_unused]] __attribute__((target("avx2,vpclmulqdq")))
 __m128i fold_crc16_blocks256(const std::uint8_t*& ptr, std::size_t& len) noexcept {
     auto a = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)),
                               _mm256_zextsi128_si256(_mm_cvtsi32_si128(header::CrcInitial)));
