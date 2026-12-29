@@ -1,0 +1,73 @@
+name: Temporary SHA-512 function alignment isolation
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [.github/workflows/x86-sha512-layout.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [portable, native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+      PG_BIN: /usr/lib/postgresql/18/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install toolchain and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
+          sudo systemctl stop postgresql || true
+      - name: Build baseline, exact candidate and aligned candidate
+        run: |
+          set -euo pipefail
+          lscpu
+          clang++-19 --version
+          git worktree add --detach "$RUNNER_TEMP/a" 20fda3cb1dfdea330da410ec4a3932ab48da97c7
+          git worktree add --detach "$RUNNER_TEMP/b" 658ebe839bec9c61215904e53e57d12dbe386827
+          git worktree add --detach "$RUNNER_TEMP/c" 658ebe839bec9c61215904e53e57d12dbe386827
+          (cd "$RUNNER_TEMP/c" && python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/markdown/markdown.cpp')
+          s = p.read_text()
+          a = '[[gnu::noinline]] void render_inlines_complex('
+          b = 'std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) {'
+          assert s.count(a) == 2 and s.count(b) == 1
+          s = s.replace(a, '[[gnu::noinline, gnu::aligned(64)]] void render_inlines_complex(')
+          s = s.replace(b, '[[gnu::aligned(64)]] ' + b)
+          p.write_text(s)
+          PY
+          )
+          for d in a b c; do
+            (cd "$RUNNER_TEMP/$d" && git rev-parse HEAD && git diff --stat && python3 tools/build.py --${{ matrix.mode }} --targets prod,bench -j 4)
+          done
+      - name: Check entry alignment and isolated performance
+        run: |
+          set -euo pipefail
+          for d in a b c; do
+            echo "LAYOUT $d"
+            nm -S "$RUNNER_TEMP/$d/build/bin/fsusblog-bench-native" | grep -E 'render_safe_html|render_inlines_complex' | head -20
+          done
+          cpu="$(lscpu -p=CPU,CORE,SOCKET | awk -F, '!/^#/ {print $1;exit}')"
+          for d in a b c; do
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$cpu" python3 tools/test.py bench --no-build --suite micro,sha2,crc16)
+          done
+          for d in a b c c b a b c a a c b; do
+            echo "MEASUREMENT $d"
+            (cd "$RUNNER_TEMP/$d" && taskset -c "$cpu" python3 tools/test.py bench --no-build --suite micro,sha2,crc16)
+          done
