@@ -21,15 +21,63 @@ jobs:
       - name: Check CPU
         run: lscpu
 
-      - name: Time SHA-2
+      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
         run: |
-          python3 measure.py
-          command -v clang++-19 || sudo apt-get install -y clang-19
-          clang++-19 -std=c++23 -O3 -msse4.2 -mpclmul -maes /tmp/kernels.cpp -o /tmp/bench
-          taskset -c 1 /tmp/bench
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
+            postgresql-18 qemu-user
+          sudo systemctl stop postgresql || true
+          clang++-19 --version
+          ls -la /usr/lib/llvm-19/share/libc++/v1/std.cppm
+          /usr/lib/postgresql/18/bin/postgres --version
 
-      - name: Confirm coefficient parity and measure accelerated transforms
+      - name: Check exact NTT coefficients on supported hardware
         run: |
           python3 ntt.py
           clang++-19 -std=c++23 -O3 -msse4.2 -mpclmul -maes /tmp/ntt.cpp src/core/asm/x86_64/{mlkem,mldsa}_ntt_x86_64.S -o /tmp/ntt
           taskset -c 1 /tmp/ntt
+
+      - name: Compare portable builds
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+          PG_BIN: /usr/lib/postgresql/18/bin
+          FULL: ${{ inputs.full }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach ../baseline 0e67c42
+          git rev-parse HEAD
+          for dir in ../baseline .; do
+            if [[ "$FULL" == true ]]; then
+              (cd "$dir" && python3 tools/build.py --portable --targets all -j 4)
+            else
+              (cd "$dir" && python3 tools/build.py --portable --no-lto --targets bench -j 4)
+            fi
+          done
+          for dir in ../baseline . . ../baseline ../baseline .; do
+            echo "Measuring $dir"
+            (cd "$dir" && taskset -c 1 python3 tools/test.py bench --no-build --suite sha2,crc16,crc32,image,cookie-query,route-match,h2-parse)
+          done
+          if [[ "$FULL" == true ]]; then
+            for dir in ../baseline . . ../baseline ../baseline .; do
+              echo "Measuring $dir"
+              (cd "$dir" && python3 tools/test.py bench --no-build --suite micro,aead,http1,transport,pg-explain,http-protocols,mixed-arrivals)
+            done
+          fi
+
+      - name: Exercise portable floor under QEMU Westmere
+        if: inputs.full
+        run: |
+          for test in crypto.low_level_primitives crypto.phase4_fast_paths_parity aeds.crc16_fold_boundaries engines.zip_image_js pqc.post_and_acvp_kats; do
+            qemu-x86_64 -cpu Westmere build/bin/fsusblog-test-native --filter "$test"
+          done
+      - name: Run full native tier
+        if: inputs.full && !cancelled()
+        run: python3 tools/test.py native --tier full --no-build

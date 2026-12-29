@@ -195,6 +195,14 @@ void test_markdown_author_budget() {
 }
 
 void test_markdown_inline_run_boundaries() {
+    for (std::size_t i = 1; i <= 65; ++i) {
+        std::string url = "/" + std::string(96, 'a');
+        check(markdown::render_safe_html("[ok](" + url + ")").contains("href=\"" + url + "\""),
+              "Long relative URL remains a link");
+        url[i] = '\x7f';
+        check(!markdown::render_safe_html("[unsafe](" + url + ")").contains("href="),
+              "Long URL refuses DEL at every vector position");
+    }
     using Pair = std::pair<std::string_view, std::string_view>;
     constexpr std::array cases{
         Pair{"&<>\"'", "&amp;&lt;&gt;&quot;&#39;"},

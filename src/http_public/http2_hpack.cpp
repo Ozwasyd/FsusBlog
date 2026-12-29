@@ -7,6 +7,7 @@ module;
 module fsus.http2.hpack;
 
 import std;
+import fsus.types;
 
 namespace fsus::http2::hpack {
 namespace {
@@ -494,6 +495,10 @@ bool valid_response_value(std::string_view value) noexcept {
     const auto ows = [](char c) { return c == ' ' || c == '\t'; };
     if (ows(value.front()) || ows(value.back())) return false;
 
+#if defined(__x86_64__)
+    if (value.size() >= 32 && fsus::detail::has_avx2())
+        return fsus::detail::valid_text_avx2(value, fsus::detail::ByteRule::FieldValue);
+#endif
     while (value.size() >= 16) {
 #if defined(__aarch64__) && defined(__clang__)
         using Bytes = std::uint8_t __attribute__((ext_vector_type(16)));

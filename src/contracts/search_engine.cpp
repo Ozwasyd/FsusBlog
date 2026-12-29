@@ -700,6 +700,27 @@ consteval std::array<std::uint8_t, 256> build_ascii_word_fold_lut() noexcept {
 
 alignas(64) constexpr auto AsciiWordFoldLut = build_ascii_word_fold_lut();
 
+#if defined(__x86_64__)
+// Only consume ASCII alphanumerics. The caller still rewinds a mixed word
+// to its original byte offset before switching to the UTF-8 tokenizer.
+__attribute__((target("avx2")))
+std::size_t fold_word_avx2(const std::uint8_t* src, std::size_t len, char* dst) noexcept {
+    std::size_t pos = 0;
+    for (; pos + 32 <= len; pos += 32) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + pos));
+        const auto lo = v | _mm256_set1_epi8(32);
+        const auto alpha = _mm256_cmpgt_epi8(lo, _mm256_set1_epi8('a' - 1))
+                         & _mm256_cmpgt_epi8(_mm256_set1_epi8('z' + 1), lo);
+        const auto digit = _mm256_cmpgt_epi8(v, _mm256_set1_epi8('0' - 1))
+                         & _mm256_cmpgt_epi8(_mm256_set1_epi8('9' + 1), v);
+        const auto stop = ~static_cast<unsigned>(_mm256_movemask_epi8(alpha | digit));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), lo);
+        if (stop) return pos + std::countr_zero(stop);
+    }
+    return pos;
+}
+#endif
+
 void tokenize_text_into(std::string_view text, bool is_query, int& io_pos, std::vector<TokenSpan>& tokens) {
     tokens.clear();
     const auto& tables = AnalyzerTables::instance();
@@ -719,6 +740,12 @@ void tokenize_text_into(std::string_view text, bool is_query, int& io_pos, std::
         const std::size_t start = i;
         std::size_t wlen = 0;
         bool hit_non_ascii = false;
+#if defined(__x86_64__)
+        if (n - i >= 32 && fsus::detail::has_avx2()) {
+            wlen = fold_word_avx2(p + i, std::min(n - i, sizeof word_buf), word_buf);
+            i += wlen;
+        }
+#endif
         while (i < n && wlen < 128) {
             const std::uint8_t lc = AsciiWordFoldLut[p[i]];
             if (lc == 0) break;
@@ -2304,6 +2331,16 @@ inline bool try_extract_field_into(
             vst1q_u8(reinterpret_cast<std::uint8_t*>(dptr + ci), vbslq_u8(m, v_sp, v));
         }
 #elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+        if (len >= 32 && fsus::detail::has_avx2()) {
+            [&]() __attribute__((target("avx2"))) {
+                for (; ci + 32 <= len; ci += 32) {
+                    const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sptr + ci));
+                    const auto m = _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\r')) | _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\n'))
+                                 | _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\t')) | _mm256_cmpeq_epi8(v, _mm256_setzero_si256());
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dptr + ci), _mm256_blendv_epi8(v, _mm256_set1_epi8(' '), m));
+                }
+            }();
+        }
         const __m128i v_cr = _mm_set1_epi8('\r');
         const __m128i v_lf = _mm_set1_epi8('\n');
         const __m128i v_tb = _mm_set1_epi8('\t');
@@ -4049,6 +4086,22 @@ SearchPageResult PublicSearchEngine::search_page(
                         }
                     }
 #elif defined(__x86_64__) || defined(_M_X64)
+                    if (k + 8 <= e && fsus::detail::has_avx2()) {
+                        [&]() __attribute__((target("avx2"))) {
+                            const auto cut = _mm256_set1_ps(min_tf);
+                            for (; k + 8 <= e; k += 8) {
+                                const auto scores = _mm256_loadu_ps(cur.tf_norms + k);
+                                unsigned mask = _mm256_movemask_ps(_mm256_cmp_ps(scores, cut, _CMP_GE_OQ));
+                                while (mask) {
+                                    const auto idx = k + std::countr_zero(mask);
+                                    mask &= mask - 1;
+                                    const double sc = static_cast<double>(cur.tf_norms[idx]) * idf;
+                                    if (sc >= heap_ptr[0].score - 1e-9)
+                                        push_top_k_meta(seg_docs, seg_meta, cur.doc_ids[idx], sc, tier);
+                                }
+                            }
+                        }();
+                    }
                     const __m128 vmin = _mm_set1_ps(min_tf);
                     for (; k + 4 <= e; k += 4) {
                         std::uint32_t mask = static_cast<std::uint32_t>(_mm_movemask_ps(_mm_cmpge_ps(_mm_loadu_ps(cur.tf_norms + k), vmin)));
@@ -4222,6 +4275,26 @@ SearchPageResult PublicSearchEngine::search_page(
                                     p1 += (b_last <= a_last) ? 4 : 0;
                                 }
 #elif defined(__x86_64__) || defined(_M_X64)
+                                if (p0 + 8 <= lim0 && p1 + 8 <= lim1 && fsus::detail::has_avx2()) {
+                                    [&]() __attribute__((target("avx2"))) {
+                                        while (p0 + 8 <= lim0 && p1 + 8 <= lim1) {
+                                            const auto a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(d0_arr + p0));
+                                            auto hits = _mm256_setzero_si256();
+                                            #pragma clang loop unroll(full)
+                                            for (int lane = 0; lane < 8; ++lane)
+                                                hits |= _mm256_cmpeq_epi32(a, _mm256_set1_epi32(d1_arr[p1 + lane]));
+                                            unsigned mask = _mm256_movemask_ps(_mm256_castsi256_ps(hits));
+                                            if (all_alive) live += std::popcount(mask);
+                                            else while (mask) {
+                                                if (sref.is_alive(d0_arr[p0 + std::countr_zero(mask)])) ++live;
+                                                mask &= mask - 1;
+                                            }
+                                            const auto last0 = d0_arr[p0 + 7], last1 = d1_arr[p1 + 7];
+                                            if (last0 <= last1) p0 += 8;
+                                            if (last1 <= last0) p1 += 8;
+                                        }
+                                    }();
+                                }
                                 while (p0 + 4 <= lim0 && p1 + 4 <= lim1) {
                                     const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(d0_arr + p0));
                                     const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(d1_arr + p1));

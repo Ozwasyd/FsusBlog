@@ -3,7 +3,7 @@ module;
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #elif defined(__x86_64__) || defined(_M_X64)
-#include <emmintrin.h>
+#include <immintrin.h>
 #endif
 
 module fsus.json;
@@ -145,6 +145,35 @@ const Object& Value::as_object() const {
 
 namespace {
 
+#if defined(__x86_64__)
+template<bool AsciiOnly, bool TrackHigh = false, bool Copy = false>
+__attribute__((target("avx2")))
+std::size_t scan_json_avx2(const char* data, std::size_t pos, std::size_t n,
+                           bool* high = nullptr, char* dst = nullptr) noexcept {
+    for (; pos + 32 <= n; pos += 32) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + pos));
+        if constexpr (Copy) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), v);
+        const auto ctrl = AsciiOnly ? _mm256_cmpgt_epi8(_mm256_set1_epi8(32), v)
+                                    : _mm256_cmpeq_epi8(_mm256_subs_epu8(v, _mm256_set1_epi8(31)), _mm256_setzero_si256());
+        const auto hit = ctrl | _mm256_cmpeq_epi8(v, _mm256_set1_epi8('"')) | _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\\'));
+        const auto mask = static_cast<unsigned>(_mm256_movemask_epi8(hit));
+        if constexpr (TrackHigh) {
+            // Ignore high bytes at or beyond the first delimiter.
+            const unsigned prefix = mask ? (mask & -mask) - 1u : ~0u;
+            *high |= (static_cast<unsigned>(_mm256_movemask_epi8(v)) & prefix) != 0;
+        }
+        if (mask) return pos + std::countr_zero(mask);
+    }
+    for (; pos < n; ++pos) {
+        const auto c = static_cast<unsigned char>(data[pos]);
+        if (c < 32 || c == '"' || c == '\\' || (AsciiOnly && c >= 128)) break;
+        if constexpr (TrackHigh) *high |= c >= 128;
+        if constexpr (Copy) dst[pos] = data[pos];
+    }
+    return pos;
+}
+#endif
+
 // Ultra-fast ASCII-string end scanner: stops at any byte < 0x20, >= 0x80, '"', or '\\'.
 // Because signed int8_t(b) < 0x20 iff (b < 0x20 || b >= 0x80), ONE signed compare checks BOTH control & non-ASCII!
 [[nodiscard]] inline std::size_t find_json_ascii_stop(const char* data, std::size_t pos, std::size_t n) noexcept {
@@ -161,6 +190,7 @@ namespace {
         pos += 16;
     }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    if (pos + 32 <= n && fsus::detail::has_avx2()) return scan_json_avx2<true>(data, pos, n);
     const __m128i v_ctrl = _mm_set1_epi8(0x20);
     const __m128i v_quot = _mm_set1_epi8('"');
     const __m128i v_bsl  = _mm_set1_epi8('\\');
@@ -211,6 +241,7 @@ namespace {
     }
     if (!saw_non_ascii && vmaxvq_u8(high_or) >= 0x80u) saw_non_ascii = true;
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    if (pos + 32 <= n && fsus::detail::has_avx2()) return scan_json_avx2<false, true>(data, pos, n, &saw_non_ascii);
     const __m128i v_quot = _mm_set1_epi8('"');
     const __m128i v_bsl  = _mm_set1_epi8('\\');
     const __m128i v_ctrl = _mm_set1_epi8(0x1F);
@@ -264,6 +295,7 @@ namespace {
         }
     }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    if (pos + 32 <= n && fsus::detail::has_avx2()) return scan_json_avx2<false>(data, pos, n);
     if (n - pos >= 16) {
         const __m128i v_quot = _mm_set1_epi8('"');
         const __m128i v_bsl  = _mm_set1_epi8('\\');
@@ -1247,30 +1279,39 @@ public:
                 return;
             }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
-            const __m128i v_quot = _mm_set1_epi8('"');
-            const __m128i v_bsl  = _mm_set1_epi8('\\');
-            const __m128i v_ctrl = _mm_set1_epi8(0x1F);
-            const __m128i zero = _mm_setzero_si128();
-            char* dst = p_ + 1;
-            __m128i acc = zero;
-            std::size_t off = 0;
-            for (; off + 16 <= n; off += 16) {
-                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + off));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), v);
-                const __m128i is_ctrl = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctrl), zero);
-                acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(is_ctrl, _mm_cmpeq_epi8(v, v_quot)), _mm_cmpeq_epi8(v, v_bsl)));
-            }
-            if (off < n) {
-                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + n - 16));
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + n - 16), v);
-                const __m128i is_ctrl = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctrl), zero);
-                acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(is_ctrl, _mm_cmpeq_epi8(v, v_quot)), _mm_cmpeq_epi8(v, v_bsl)));
-            }
-            if (_mm_movemask_epi8(acc) == 0) [[likely]] {
-                p_[0] = '"';
-                p_[n + 1] = '"';
-                p_ += n + 2;
-                return;
+            if (n >= 32 && fsus::detail::has_avx2()) {
+                if (scan_json_avx2<false, false, true>(data, 0, n, nullptr, p_ + 1) == n) {
+                    p_[0] = '"';
+                    p_[n + 1] = '"';
+                    p_ += n + 2;
+                    return;
+                }
+            } else {
+                const __m128i v_quot = _mm_set1_epi8('"');
+                const __m128i v_bsl  = _mm_set1_epi8('\\');
+                const __m128i v_ctrl = _mm_set1_epi8(0x1F);
+                const __m128i zero = _mm_setzero_si128();
+                char* dst = p_ + 1;
+                __m128i acc = zero;
+                std::size_t off = 0;
+                for (; off + 16 <= n; off += 16) {
+                    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + off));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), v);
+                    const __m128i is_ctrl = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctrl), zero);
+                    acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(is_ctrl, _mm_cmpeq_epi8(v, v_quot)), _mm_cmpeq_epi8(v, v_bsl)));
+                }
+                if (off < n) {
+                    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + n - 16));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + n - 16), v);
+                    const __m128i is_ctrl = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctrl), zero);
+                    acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(is_ctrl, _mm_cmpeq_epi8(v, v_quot)), _mm_cmpeq_epi8(v, v_bsl)));
+                }
+                if (_mm_movemask_epi8(acc) == 0) [[likely]] {
+                    p_[0] = '"';
+                    p_[n + 1] = '"';
+                    p_ += n + 2;
+                    return;
+                }
             }
 #else
             const std::size_t sp = find_json_special(data, 0, n);

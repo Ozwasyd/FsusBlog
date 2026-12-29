@@ -147,6 +147,49 @@ void test_zip_and_image_and_js() {
         check(unzl_lz.has_value() && *unzl_lz == lz_cases, "Zlib wide-copy inflate roundtrip");
     }
 
+    // Two-MCU rows, a final partial strip, and the 16-pixel alpha boundary.
+    struct Strip { int width; std::uint32_t jpeg, pixels, png, opaque, alpha; };
+    constexpr Strip strips[] = {
+        {15, 891906378u, 1140343216u, 2652335880u, 1953310211u, 1030218451u},
+        {16, 467374980u, 2085692097u, 212804671u, 1435040803u, 537698089u},
+        {17, 809840771u, 3360367775u, 178684526u, 3974818561u, 430903826u},
+        {31, 1380106339u, 100877470u, 384291475u, 654897015u, 2007911018u},
+        {32, 1012195442u, 1203044993u, 364972003u, 36391889u, 3727585007u},
+        {33, 1167007657u, 343333026u, 1374370907u, 1157646665u, 3944040230u},
+    };
+    for (const auto& expected : strips) {
+        const int width = expected.width;
+        image::RgbaBitmap fixture{width, 17, std::vector<std::uint8_t>(static_cast<std::size_t>(width) * 17 * 4)};
+        for (std::size_t i = 0; i < fixture.pixels.size(); ++i)
+            fixture.pixels[i] = i % 4 == 3 ? 255 : static_cast<std::uint8_t>(i * 17 + i / 13);
+        const auto jpeg = image::encode_jpeg_q90(fixture);
+        const auto decoded = image::decode_jpeg(jpeg);
+        require(decoded.has_value(), "Decode JPEG 4:4:4 strip fixture");
+        const auto png = image::encode_png(fixture);
+        const auto opaque = image::encode_lossless_webp(fixture);
+        check(image::decode_png(png).value().pixels == fixture.pixels &&
+              image::decode_static_webp(opaque).value().pixels == fixture.pixels,
+              "Opaque PNG and VP8L strip round trips");
+        fixture.pixels[63] = 23;
+        const auto alpha = image::encode_lossless_webp(fixture);
+        check(image::decode_static_webp(alpha).value().pixels == fixture.pixels, "VP8L alpha in the last lane");
+        check(zip::crc32(jpeg) == expected.jpeg && zip::crc32(decoded->pixels) == expected.pixels &&
+              zip::crc32(png) == expected.png && zip::crc32(opaque) == expected.opaque && zip::crc32(alpha) == expected.alpha,
+              "JPEG coefficients, reconstructed pixels, PNG and VP8L bytes match the original strip fixtures");
+    }
+
+    // Place mismatches on either side of the 16/32/64-byte compares after the first eight bytes.
+    std::vector<std::uint8_t> matches;
+    for (unsigned n : {23u, 24u, 25u, 39u, 40u, 41u, 71u, 72u, 73u, 135u, 136u, 137u, 257u, 258u}) {
+        for (unsigned k = 0; k < 2; ++k) {
+            for (unsigned i = 0; i < n; ++i) matches.push_back(static_cast<std::uint8_t>(i * 113 + n));
+            matches.push_back(static_cast<std::uint8_t>(k));
+        }
+    }
+    check(zip::crc32(zip::gzip_compress(matches, 1)) == 2454484831u &&
+          zip::crc32(zip::gzip_compress(matches, 6)) == 1113064137u,
+          "DEFLATE match endings preserve the encoded stream at both levels");
+
     auto webp_bytes = image::encode_lossless_webp(bmp);
     auto dec_webp = image::decode_static_webp(webp_bytes);
     check(dec_webp.has_value() && dec_webp->width == 4 && dec_webp->height == 4 && dec_webp->pixels == bmp.pixels, "Lossless VP8L WebP roundtrip");

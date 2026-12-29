@@ -147,8 +147,13 @@ namespace {
 };
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+[[nodiscard]] inline bool has_sha256_ni() noexcept {
+    return __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+}
+
 __attribute__((target("sha,sse4.1")))
-void sha256_compress_blocks_shani(std::array<std::uint32_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
+void sha256_compress_blocks_shani(std::array<std::uint32_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks,
+                                  const std::uint8_t* tail = nullptr, std::size_t tail_blocks = 0) noexcept {
     const __m128i shuf_mask = _mm_set_epi64x(0x0c0d0e0f08090a0bLL, 0x0405060700010203LL);
 
     __m128i tmp = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(st.data())), 0xB1);     // [C,D,A,B]
@@ -156,7 +161,9 @@ void sha256_compress_blocks_shani(std::array<std::uint32_t, 8>& st, const std::u
     __m128i st0 = _mm_alignr_epi8(tmp, st1, 8);                                                              // [A,B,E,F]
     st1 = _mm_blend_epi16(st1, tmp, 0xF0);                                                                   // [C,D,G,H]
 
-    for (std::size_t b = 0; b < nblocks; ++b, blk += 64) {
+    // One-shot hashes keep ABEF and CDGH live across the transition to
+    // the separately padded tail. Streaming updates only have one span.
+    for (;;) {
         const __m128i abef_save = st0;
         const __m128i cdgh_save = st1;
 
@@ -205,6 +212,15 @@ void sha256_compress_blocks_shani(std::array<std::uint32_t, 8>& st, const std::u
 
         st0 = _mm_add_epi32(st0, abef_save);
         st1 = _mm_add_epi32(st1, cdgh_save);
+        if (--nblocks) {
+            blk += 64;
+        } else if (tail_blocks) {
+            blk = tail;
+            nblocks = tail_blocks;
+            tail_blocks = 0;
+        } else {
+            break;
+        }
     }
 
     tmp = _mm_shuffle_epi32(st0, 0x1B);                                      // [F,E,B,A]
@@ -337,11 +353,7 @@ void sha256_compress_blocks(std::array<std::uint32_t, 8>& st, const std::uint8_t
     return;
 #else
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-    static const bool has_shani = []() noexcept -> bool {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
-    }();
-    if (has_shani) {
+    if (has_sha256_ni()) {
         sha256_compress_blocks_shani(st, blk, nblocks);
         return;
     }
@@ -464,8 +476,10 @@ void sha512_compress_blocks_ni(std::array<std::uint64_t, 8>& st, const std::uint
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(st.data() + 4), _mm256_permute2x128_si256(abef, cdgh, 0x20));
 }
 
-__attribute__((target("avx2,bmi2")))
-void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
+// With AVX-512VL, Clang also folds the schedule's rotates and three-way
+// XORs into VPRORQ and VPTERNLOGQ. Keep the same 16-word ring on AVX2.
+__attribute__((target("avx2,bmi2"), always_inline))
+inline void sha512_schedule_x86(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
     // AVX2 4-way 64-bit message schedule (sigma0 + sigma1 vectorized in ymm) + BMI2 rorx unrolled rounds.
     // Macros are used instead of nested lambdas because Clang target("avx2,bmi2") is not inherited by lambdas.
 #define SHA512_ROTR64_AVX2(v, r) \
@@ -495,9 +509,9 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
 #define SHA512_RND_AVX2(ra, rb, rc, rd, re, rf, rg, rh, wki) do { \
         const std::uint64_t s1_ = std::rotr((re), 14) ^ std::rotr((re), 18) ^ std::rotr((re), 41); \
         const std::uint64_t ch_ = ((re) & (rf)) ^ ((~(re)) & (rg)); \
-        const std::uint64_t t1_ = (rh) + s1_ + ch_ + (wki); \
+        const std::uint64_t t1_ = ((rh) + (wki)) + ch_ + s1_; \
         const std::uint64_t s0_ = std::rotr((ra), 28) ^ std::rotr((ra), 34) ^ std::rotr((ra), 39); \
-        const std::uint64_t maj_ = ((ra) & (rb)) ^ ((ra) & (rc)) ^ ((rb) & (rc)); \
+        const std::uint64_t maj_ = ((rb) & (rc)) ^ ((ra) & ((rb) ^ (rc))); \
         (rd) += t1_; \
         (rh) = t1_ + s0_ + maj_; \
     } while (0)
@@ -506,65 +520,7 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
         8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
         8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7);
 
-    // Each 128-bit half of a YMM register holds two words of a different
-    // block. Schedule both blocks during the first compression, then consume
-    // the second block's saved sums with the updated chaining state.
     alignas(32) std::uint64_t wk[16];
-    alignas(32) std::uint64_t next[80];
-    for (; nblocks >= 2; nblocks -= 2, blk += 256) {
-        __m256i words[8];
-        #pragma clang loop unroll(full)
-        for (unsigned i = 0; i < 8; ++i) {
-            const auto first = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + i * 16));
-            const auto second = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 128 + i * 16));
-            words[i] = _mm256_shuffle_epi8(_mm256_set_m128i(second, first), bswap64);
-            const auto sums = _mm256_add_epi64(words[i], _mm256_broadcastsi128_si256(
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(K512.data() + 2 * i))));
-            _mm_store_si128(reinterpret_cast<__m128i*>(wk + 2 * i), _mm256_castsi256_si128(sums));
-            _mm_store_si128(reinterpret_cast<__m128i*>(next + 2 * i), _mm256_extracti128_si256(sums, 1));
-        }
-        auto [a, b, c, d, e, f, g, h] = st;
-        #define SHA512_PAIR(I, A, B, C, D, E, F, G, H) do {                              \
-            SHA512_RND_AVX2(A, B, C, D, E, F, G, H, wk[2 * I]);                            \
-            SHA512_RND_AVX2(H, A, B, C, D, E, F, G, wk[2 * I + 1]);                        \
-            const auto x = _mm256_alignr_epi8(words[(I+1)&7], words[I], 8);                 \
-            const auto y = words[(I+7)&7];                                                 \
-            const auto z = _mm256_alignr_epi8(words[(I+5)&7], words[(I+4)&7], 8);           \
-            const auto s0 = SHA512_ROTR64_AVX2(x, 1) ^ SHA512_ROTR64_AVX2(x, 8) ^ _mm256_srli_epi64(x, 7); \
-            const auto s1 = SHA512_ROTR64_AVX2(y, 19) ^ SHA512_ROTR64_AVX2(y, 61) ^ _mm256_srli_epi64(y, 6); \
-            words[I] = _mm256_add_epi64(_mm256_add_epi64(words[I], z), _mm256_add_epi64(s0, s1)); \
-            const auto sums = _mm256_add_epi64(words[I], _mm256_broadcastsi128_si256(      \
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(K512.data() + r + 2 * I)))); \
-            _mm_store_si128(reinterpret_cast<__m128i*>(wk + 2 * I), _mm256_castsi256_si128(sums)); \
-            _mm_store_si128(reinterpret_cast<__m128i*>(next + r + 2 * I), _mm256_extracti128_si256(sums, 1)); \
-        } while (0)
-        for (unsigned r = 16; r < 80; r += 16) {
-            SHA512_PAIR(0, a,b,c,d,e,f,g,h);
-            SHA512_PAIR(1, g,h,a,b,c,d,e,f);
-            SHA512_PAIR(2, e,f,g,h,a,b,c,d);
-            SHA512_PAIR(3, c,d,e,f,g,h,a,b);
-            SHA512_PAIR(4, a,b,c,d,e,f,g,h);
-            SHA512_PAIR(5, g,h,a,b,c,d,e,f);
-            SHA512_PAIR(6, e,f,g,h,a,b,c,d);
-            SHA512_PAIR(7, c,d,e,f,g,h,a,b);
-        }
-        #undef SHA512_PAIR
-        for (unsigned pass = 0; pass < 2; ++pass) {
-            const auto* sums = pass ? next : wk;
-            for (unsigned r = 0; r < (pass ? 80u : 16u); r += 8) {
-                SHA512_RND_AVX2(a, b, c, d, e, f, g, h, sums[r + 0]);
-                SHA512_RND_AVX2(h, a, b, c, d, e, f, g, sums[r + 1]);
-                SHA512_RND_AVX2(g, h, a, b, c, d, e, f, sums[r + 2]);
-                SHA512_RND_AVX2(f, g, h, a, b, c, d, e, sums[r + 3]);
-                SHA512_RND_AVX2(e, f, g, h, a, b, c, d, sums[r + 4]);
-                SHA512_RND_AVX2(d, e, f, g, h, a, b, c, sums[r + 5]);
-                SHA512_RND_AVX2(c, d, e, f, g, h, a, b, sums[r + 6]);
-                SHA512_RND_AVX2(b, c, d, e, f, g, h, a, sums[r + 7]);
-            }
-            a = st[0] += a; b = st[1] += b; c = st[2] += c; d = st[3] += d;
-            e = st[4] += e; f = st[5] += f; g = st[6] += g; h = st[7] += h;
-        }
-    }
     for (std::size_t bi = 0; bi < nblocks; ++bi, blk += 128) {
         __m256i w0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 0)), bswap64);
         __m256i w1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(blk + 32)), bswap64);
@@ -619,6 +575,16 @@ void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::ui
 #undef SHA512_SIGMA1_128
 #undef SHA512_ROTR64_AVX2
 }
+
+__attribute__((target("avx2,bmi2")))
+void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
+    sha512_schedule_x86(st, blk, nblocks);
+}
+
+__attribute__((target("avx2,bmi,bmi2,avx512f,avx512vl")))
+void sha512_compress_blocks_vl(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
+    sha512_schedule_x86(st, blk, nblocks);
+}
 #endif
 
 void sha512_compress_blocks(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
@@ -634,13 +600,10 @@ void sha512_compress_blocks(std::array<std::uint64_t, 8>& st, const std::uint8_t
 #elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
     static const bool has_ni = has_sha512_ni();
     if (has_ni) return sha512_compress_blocks_ni(st, blk, nblocks);
-    static const bool has_avx2_bmi2 = []() noexcept -> bool {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2");
-    }();
-    if (has_avx2_bmi2) {
-        sha512_compress_blocks_avx2(st, blk, nblocks);
-        return;
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("bmi"))
+            return sha512_compress_blocks_vl(st, blk, nblocks);
+        return sha512_compress_blocks_avx2(st, blk, nblocks);
     }
 #endif
     for (std::size_t bi = 0; bi < nblocks; ++bi, blk += 128) {
@@ -906,18 +869,19 @@ std::array<std::uint8_t, 32> Sha256::hash(std::span<const std::uint8_t> data) no
     const std::size_t len = data.size();
     const std::uint8_t* ptr = data.data();
     const std::uint64_t bit_len = static_cast<std::uint64_t>(len) * 8ULL;
-    const std::uint8_t* tail_ptr = ptr;
-    std::size_t tail_len = len;
-    if (len > 119) {
-        const std::size_t full_blocks = len >> 6;
-        sha256_compress_blocks(st, ptr, full_blocks);
-        const std::size_t off = full_blocks << 6;
-        tail_ptr = ptr + off;
-        tail_len = len - off;
-    }
+    const std::size_t full_blocks = len > 119 ? len >> 6 : 0;
+    const auto off = full_blocks << 6;
     alignas(16) std::uint8_t blk[128];
-    const std::size_t nblocks = pack_sha256_blocks(blk, tail_ptr, tail_len, bit_len);
-    sha256_compress_blocks(st, blk, nblocks);
+    const auto nblocks = pack_sha256_blocks(blk, off ? ptr + off : ptr, len - off, bit_len);
+#if defined(__x86_64__)
+    if (full_blocks && has_sha256_ni()) {
+        sha256_compress_blocks_shani(st, ptr, full_blocks, blk, nblocks);
+    } else
+#endif
+    {
+        if (full_blocks) sha256_compress_blocks(st, ptr, full_blocks);
+        sha256_compress_blocks(st, blk, nblocks);
+    }
     std::array<std::uint8_t, 32> out{};
     for (int i = 0; i < 8; ++i) write_u32_be(out.data() + i * 4, st[static_cast<std::size_t>(i)]);
     return out;
@@ -1419,11 +1383,7 @@ std::array<std::uint8_t, 32> pbkdf2_hmac_sha256(
 #else
         bool handled_hw = false;
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-        static const bool has_shani = []() noexcept -> bool {
-            __builtin_cpu_init();
-            return __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
-        }();
-        if (has_shani) {
+        if (has_sha256_ni()) {
             pbkdf2_hmac_sha256_iter_shani(acc_u, ipad_st, opad_st, extra);
             handled_hw = true;
         }

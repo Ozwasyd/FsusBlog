@@ -7,6 +7,7 @@ module;
 module fsus.http3.qpack;
 
 import std;
+import fsus.types;
 import fsus.http.types;
 import fsus.http2.hpack;
 
@@ -239,6 +240,10 @@ bool valid_header_name(std::string_view name) noexcept {
 }
 
 bool valid_header_value(std::string_view value) noexcept {
+#if defined(__x86_64__)
+    if (value.size() >= 32 && fsus::detail::has_avx2())
+        return fsus::detail::valid_text_avx2(value, fsus::detail::ByteRule::FieldValue);
+#endif
     while (value.size() >= 16) {
 #if defined(__aarch64__) && defined(__clang__)
         using Bytes = std::uint8_t __attribute__((ext_vector_type(16)));
