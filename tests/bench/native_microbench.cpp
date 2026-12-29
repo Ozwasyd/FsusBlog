@@ -1040,6 +1040,45 @@ void run_http3_benchmarks() {
 
 // Time complete one-shot hashes, including padding and finalization.
 // Check complete digests during warmup. Rotate the input offset across 64 bytes.
+void run_crc32_benchmarks() {
+    std::vector<std::uint8_t> data(1048576 + 64);
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i * 43 + i / 79);
+    for (std::size_t size : {7, 15, 16, 31, 48, 63, 64, 79, 128, 192, 255, 256, 1024, 16384, 1048576}) {
+        const auto n = 64 * 1048576 / (size + 32);
+        std::uint32_t sum = 0;
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < n; ++i)
+            sum += zip::crc32(std::span(data).subspan(i & 63, size), static_cast<std::uint32_t>(i));
+        const auto ns = static_cast<double>(monotonic_ns() - start) / n;
+        std::cout << std::format("CRC-32 bytes={} n={} {:.2f} ns/op {:.1f} MiB/s sum={}\n",
+            size, n, ns, 1e9 * size / (ns * 1048576.0), sum);
+    }
+}
+
+void run_image_benchmarks() {
+    image::RgbaBitmap bmp{513, 257, std::vector<std::uint8_t>(513 * 257 * 4)};
+    for (std::size_t i = 0; i < bmp.pixels.size(); ++i)
+        bmp.pixels[i] = i % 4 == 3 ? 255 : static_cast<std::uint8_t>(i * 17 + i / 513);
+    auto measure = [&](std::string_view name, auto encode, auto decode, bool lossless) {
+        const auto sample = encode(bmp);
+        const auto pixels = decode(sample);
+        if (!pixels || (lossless && pixels->pixels != bmp.pixels)) throw std::runtime_error("image round trip");
+        constexpr int n = 48;
+        std::uint32_t sum = 0;
+        auto start = monotonic_ns();
+        for (int i = 0; i < n; ++i) sum += encode(bmp)[i];
+        const auto enc = monotonic_ns() - start;
+        start = monotonic_ns();
+        for (int i = 0; i < n; ++i) sum += decode(sample).value().pixels[i];
+        const auto dec = monotonic_ns() - start;
+        std::cout << std::format("{} encode={:.2f} decode={:.2f} us/op encoded_crc={} pixel_crc={} sum={}\n",
+            name, enc / (1000.0 * n), dec / (1000.0 * n), zip::crc32(sample), zip::crc32(pixels->pixels), sum);
+    };
+    measure("JPEG", image::encode_jpeg_q90, image::decode_jpeg, false);
+    measure("PNG", image::encode_png, image::decode_png, true);
+    measure("VP8L", image::encode_lossless_webp, image::decode_static_webp, true);
+}
+
 void run_sha2_benchmarks() {
     std::vector<std::uint8_t> storage(1048576 + 64);
     for (std::size_t i = 0; i < storage.size(); ++i)
@@ -1066,6 +1105,7 @@ void run_sha2_benchmarks() {
                 algorithm, size, count, ns, 1e9 * size / (ns * 1048576.0), checksum);
         }
     };
+    measure.operator()<crypto::Sha256>("SHA-256");
     measure.operator()<crypto::Sha384>("SHA-384");
     measure.operator()<crypto::Sha512>("SHA-512");
 }
@@ -3243,6 +3283,14 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[i]) == "--handoff-idle") {
             run_handoff_benchmarks<true>();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--crc32") {
+            run_crc32_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--image") {
+            run_image_benchmarks();
             return 0;
         }
         if (std::string_view(argv[i]) == "--sha2") {
