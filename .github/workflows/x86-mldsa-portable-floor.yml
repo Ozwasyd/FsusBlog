@@ -1,0 +1,46 @@
+name: Temporary ML-DSA portable ISA floor
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [.github/workflows/x86-mldsa-portable-floor.yml]
+permissions:
+  contents: read
+jobs:
+  portable-full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+      PG_BIN: /usr/lib/postgresql/18/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fa26948688a08228f415ea7fb02eb3e3b0c4b8cd
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install toolchain and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18 qemu-user
+          sudo systemctl stop postgresql || true
+      - name: Full portable verification
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          python3 tools/test.py full --clean --portable
+      - name: Confirm pre-AVX2 and AVX2 paths under emulation
+        run: |
+          set -euo pipefail
+          for cpu in Westmere Haswell; do
+            echo "CPU $cpu"
+            for test in pqc.post_and_acvp_kats pqc.mlkem768_mldsa65_slhdsa_lifecycle; do
+              qemu-x86_64 -cpu "$cpu" build/bin/fsusblog-test-native --filter "$test"
+            done
+          done
