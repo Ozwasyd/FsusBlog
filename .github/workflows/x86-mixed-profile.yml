@@ -1,4 +1,4 @@
-name: Temporary fixed-arrival driver control
+name: Temporary publication and export stage profile
 on:
   push:
     branches: [perf/x86-comparison]
@@ -33,108 +33,71 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
           sudo systemctl stop postgresql || true
-      - name: Build exact baseline and prepare profiling fixture
+      - name: Build diagnostic-only stage instrumentation
         run: |
           set -euo pipefail
           lscpu
-          git worktree add --detach "$RUNNER_TEMP/profile" f4f16f9305d6bd30f20d4bc883d5d39099139d1e
+          git worktree add --detach "$RUNNER_TEMP/profile" b9cb1bc744dc308f7f13de2e80c8734d8d424094
           cd "$RUNNER_TEMP/profile"
-          python3 tools/build.py --native --targets prod -j 4
-          if ! perf --version; then
-            sudo apt-get install -y --no-install-recommends linux-tools-common linux-tools-generic || true
-          fi
-          PERF="$(command -v perf || true)"
-          if [ -z "$PERF" ] || ! "$PERF" --version; then
-            PERF="$(find /usr/lib/linux-tools -type f -name perf 2>/dev/null | head -n 1 || true)"
-          fi
-          echo "PERF_BIN=$PERF" >> "$GITHUB_ENV"
           python3 - <<'PY'
           from pathlib import Path
-          p = Path('tests/bench/run_http_bench.py')
-          s = p.read_text()
-          s = s.replace('import sys\n', 'import sys\nimport os\nimport time\n',1)
-          marker = '    with isolated_stack(prefix="fsusv3_bench_arr_") as s:'
-          assert s.count(marker)==1
-          s = s.replace(marker, '    rows = subprocess.check_output(["lscpu","-p=CPU,CORE,SOCKET"],text=True).splitlines()\n    groups = {}\n    for row in rows:\n        if not row.startswith("#"):\n            cpu,core,socket=row.split(",")\n            groups.setdefault((core,socket),[]).append(int(cpu))\n    g=list(groups.values())\n    service=set(g[0]); client=set(sum(g[1:],[]))\n    assert client and not service & client\n    os.sched_setaffinity(0,service)\n'+marker,1)
-          # Prepare fixtures below the actual authenticated write admission rate.
-          marker = '        for index in range(args.drafts):\n'
-          assert s.count(marker)==1
-          s=s.replace(marker,marker+'            time.sleep(0.075)\n',1)
-          marker = '        result = run_arrivals(\n'
-          assert s.count(marker)==1
-          pre = r'''
-                  pid = s.server.proc.pid
-                  os.sched_setaffinity(0, client)
-                  print("Profile service",pid,os.sched_getaffinity(pid),"client", os.sched_getaffinity(0),flush=True)
-                  def snap():
-                      root = pathlib.Path(f"/proc/{pid}")
-                      data = {}
-                      for name in ("stat","status","io"):
-                          try: data[name] = (root/name).read_text()
-                          except OSError as exc: data[name] = str(exc)
-                      return data
-                  before = snap()
-                  client_cpu_start = time.process_time()
-                  duration = len(workload)/args.rps + 2
-                  perf = os.environ.get("PERF_BIN","")
-                  work = pathlib.Path(os.environ["RUNNER_TEMP"])
-                  tag = str(args.rps)
-                  procs = []
-                  if perf:
-                      for name, cmd in (
-                          ("sample", [perf,"record","-e","cpu-clock","-F","499","-p",str(pid),"-o",str(work/("perf-"+tag+".data")),"--","sleep",str(duration)]),
-                          ("stat", [perf,"stat","-e","cycles,instructions,branches,branch-misses,cache-misses,context-switches,page-faults","-p",str(pid),"--","sleep",str(duration)])):
-                          out = (work/(name+"-"+tag+".log")).open("wb")
-                          try: procs.append((name,subprocess.Popen(cmd,stdout=out,stderr=subprocess.STDOUT),out))
-                          except OSError as exc:
-                              out.close()
-                              print("Profiler unavailable:",exc,flush=True)
-              '''
-          import textwrap
-          pre = textwrap.indent(textwrap.dedent(pre).strip(), '        ')+'\n'
-          s=s.replace(marker,pre+marker,1)
-          marker='        print("Mixed fixed arrivals: "'
-          assert marker in s
-          after = r'''
-                  after = snap()
-                  print("Client CPU seconds:",time.process_time()-client_cpu_start,flush=True)
-                  print("Profile process baseline:",json.dumps(before),flush=True)
-                  print("Profile process final:",json.dumps(after),flush=True)
-                  for name,proc,out in procs:
-                      try: rc = proc.wait(timeout=20)
-                      except subprocess.TimeoutExpired:
-                          proc.terminate(); rc=proc.wait(timeout=10)
-                      out.close()
-                      print("Profiler",name,"exit",rc,flush=True)
-                      print((work/(name+"-"+tag+".log")).read_text(errors="replace"),flush=True)
-                      if name=="sample" and rc==0:
-                          report=subprocess.run([perf,"report","--stdio","-n","--sort","dso,symbol","-i",str(work/("perf-"+tag+".data"))],
-                                                text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
-                          print("CPU samples report code",report.returncode,flush=True)
-                          print("\n".join(report.stdout.splitlines()[:100]),flush=True)
-              '''
-          after=textwrap.indent(textwrap.dedent(after).strip(),'        ')+'\n'
-          s=s.replace(marker,after+marker,1)
+          def once(s, old, new):
+              assert s.count(old)==1, old
+              return s.replace(old,new,1)
+          def instrument(path, start, end, changes):
+              p=Path(path)
+              s=p.read_text()
+              a=s.index(start)
+              b=s.index(end,a+len(start))
+              part=s[a:b]
+              for old,new in changes:
+                  part=once(part,old,new)
+              p.write_text(s[:a]+part+s[b:])
+          clock = "\n        auto bench_prev = std::chrono::steady_clock::now();\n        auto bench_lap = [&]() {\n            auto now = std::chrono::steady_clock::now();\n            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - bench_prev).count();\n            bench_prev = now;\n            return us;\n        };\n"
+          # Instrument only disposable build, with a response diagnostic header.
+          pub_start='router.add(Method::Post, wire::routes::Publish, [&runtime](const http::Request& req) {'
+          instrument("src/server_domains/authoring_community_admin_endpoints.cpp",pub_start,'router.add(Method::Post, wire::routes::Retract',[
+              (pub_start,pub_start+clock+"        std::int64_t bp_auth=0,bp_prelude=0,bp_prepare=0,bp_pipeline=0,bp_proof=0,bp_refresh=0;\n"),
+              ('auto admin = runtime.require_admin(conn->get(), req, false);','auto admin = runtime.require_admin(conn->get(), req, false);\n        bp_auth=bench_lap();'),
+              ('[&](pg::PgConnection& db, pg::PgTransaction& tx) {','[&](pg::PgConnection& db, pg::PgTransaction& tx) {\n                    bp_prelude+=bench_lap();'),
+              ('const auto affected = db.execute_pipeline(batch);','bp_prepare+=bench_lap();\n                    const auto affected = db.execute_pipeline(batch);\n                    bp_pipeline+=bench_lap();'),
+              ('hist_kind, rights_snapshot_id, outbox_id, nullptr, &locked_source, &tx);','hist_kind, rights_snapshot_id, outbox_id, nullptr, &locked_source, &tx);\n                    bp_proof+=bench_lap();'),
+              ('runtime.pool, Publications::RefreshHint::MonotonicPublish);','runtime.pool, Publications::RefreshHint::MonotonicPublish);\n            bp_refresh+=bench_lap();'),
+              ('return aeds_no_store(result);','auto bench_response=aeds_no_store(result);\n        bench_response.set_header("X-Fsus-Bench-Stages", std::format("pub_auth={},pub_prelude={},pub_prepare={},pub_pipeline={},pub_proof_commit={},pub_refresh={}",bp_auth,bp_prelude,bp_prepare,bp_pipeline,bp_proof,bp_refresh));\n        return bench_response;')
+          ])
+          ex_start='router.add(Method::Get, "/api/binary/author/content/export", [&runtime](const http::Request& req) {'
+          instrument("src/server_domains/v1_plugins_themes_vault_ssr_endpoints.cpp",ex_start,'router.add(Method::Get, "/api/binary/author/articles/{articleId:int}/export"',[
+              ('struct ExportRow {',clock+'        struct ExportRow {'),
+              ('        if (req.bulk_export_stop.stop_requested()) return http::Response::text("Export cancelled.", 503);\n        std::vector<std::string> paths;', '        const auto be_read=bench_lap();\n        if (req.bulk_export_stop.stop_requested()) return http::Response::text("Export cancelled.", 503);\n        std::vector<std::string> paths;'),
+              ('auto zbytes = zip::build_zip_archive_generated','const auto be_manifest=bench_lap();\n        auto zbytes = zip::build_zip_archive_generated'),
+              ('resp.set_no_store();','resp.set_no_store();\n        const auto be_zip=bench_lap();\n        resp.set_header("X-Fsus-Bench-Stages", std::format("export_read={},export_manifest={},export_zip={}",be_read,be_manifest,be_zip));')
+          ])
+          p=Path("tests/bench/bench_http_arrivals.py")
+          s=p.read_text()
+          s=once(s,'                delay = due - time.perf_counter()\n                if delay > 0.011:\n                    time.sleep(delay - 0.010)\n                while time.perf_counter() < due:\n                    pass','                while (delay := due - time.perf_counter()) > 0:\n                    time.sleep(delay)')
+          s=once(s,"    size: int\n","    size: int\n    stages: dict[str,int] | None = None\n")
+          s=once(s,'        outcome, size, status = "ok", 0, None','        outcome, size, status = "ok", 0, None\n        stages = None')
+          s=once(s,'            status = response.status','            status = response.status\n            stamp = response.getheader("X-Fsus-Bench-Stages")\n            if stamp:\n                stages = {key:int(value) for key,value in (part.split("=") for part in stamp.split(","))}')
+          s=once(s,'(end - begin) * 1000, status, size)','(end - begin) * 1000, status, size, stages)')
+          s=once(s,'        return fields','        stages = defaultdict(list)\n        for row in successful:\n            for key,value in (row.stages or {}).items():\n                stages[key].append(value)\n        fields["stages_us"] = {key: {"n":len(values), **{f"p{p}":percentile(sorted(values),p/100) for p in (50,95,99)}} for key,values in stages.items()}\n        return fields')
+          p.write_text(s)
+          p=Path("tests/bench/run_http_bench.py")
+          s=p.read_text()
+          s=once(s,'import sys\n','import sys\nimport os\nimport time\n')
+          marker='    with isolated_stack(prefix="fsusv3_bench_arr_") as s:'
+          s=once(s,marker,'    groups = {}\n    for row in subprocess.check_output(["lscpu","-p=CPU,CORE,SOCKET"],text=True).splitlines():\n        if not row.startswith("#"):\n            cpu,core,socket=row.split(",")\n            groups.setdefault((core,socket),[]).append(int(cpu))\n    g=list(groups.values())\n    service=set(g[0]); client=set(sum(g[1:],[]))\n    assert client and not service & client\n    os.sched_setaffinity(0,service)\n'+marker)
+          s=once(s,'        for index in range(args.drafts):\n','        for index in range(args.drafts):\n            time.sleep(0.075)\n')
+          s=once(s,'        result = run_arrivals(\n','        os.sched_setaffinity(0,client)\n        result = run_arrivals(\n')
           p.write_text(s)
           PY
-          python3 -m py_compile tests/bench/run_http_bench.py
-      - name: Compare fixed-arrival scheduler on the same server binary
+          python3 -m py_compile tests/bench/bench_http_arrivals.py tests/bench/run_http_bench.py
+          git diff --stat
+          python3 tools/build.py --native --targets prod -j 4
+      - name: Profile publication and export stage latency
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/profile"
-          cp tests/bench/bench_http_arrivals.py "$RUNNER_TEMP/driver-original.py"
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path('tests/bench/bench_http_arrivals.py')
-          s=p.read_text()
-          # Indentation is exact, and all arrivals retain the original due time.
-          old="                if delay > 0.011:\\n                    time.sleep(delay - 0.010)\\n                while time.perf_counter() < due:\\n                    pass".replace("\\n","\n")
-          assert s.count(old)==1
-          p.write_text(s.replace(old,"                if delay > 0:\\n                    time.sleep(delay)".replace("\\n","\n")))
-          PY
-          cp tests/bench/bench_http_arrivals.py "$RUNNER_TEMP/driver-sleep.py"
-          for mode in original sleep sleep original; do
-            cp "$RUNNER_TEMP/driver-$mode.py" tests/bench/bench_http_arrivals.py
-            echo "DRIVER CONTROL $mode"
-            python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts 300 --rps 150 --workers 32 --backlog 256
+          for drafts in 300 600; do
+            echo "STAGE PROFILE drafts=$drafts rps=150"
+            python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts "$drafts" --rps 150 --workers 32 --backlog 256
           done
