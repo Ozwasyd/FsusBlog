@@ -196,10 +196,9 @@ inline __m128i fold_crc16(__m128i state, __m128i input) noexcept {
     return _mm_xor_si128(input, _mm_xor_si128(low, high));
 }
 
-#if defined(__AVX2__) && defined(__VPCLMULQDQ__) && defined(__AVX512F__)
-using CrcBlock = __m512i;
 
 template<std::size_t Shift>
+__attribute__((target("avx2,vpclmulqdq,avx512f")))
 inline __m512i fold_crc16(__m512i state, __m512i input) noexcept {
     const auto coeff = _mm512_broadcast_i32x4(crc16_coeff<Shift>());
     const auto low = _mm512_clmulepi64_epi128(state, coeff, 0x00);
@@ -209,6 +208,7 @@ inline __m512i fold_crc16(__m512i state, __m512i input) noexcept {
 
 // The four 128-bit lanes represent consecutive 16-byte chunks. Advance
 // them by 48, 32, 16 and 0 bytes respectively, then XOR the remainders.
+__attribute__((target("avx2,vpclmulqdq,avx512f")))
 inline __m128i collapse_crc16(__m512i state) noexcept {
     auto coeff = _mm512_zextsi128_si512(crc16_coeff<384>());
     coeff = _mm512_inserti32x4(coeff, crc16_coeff<256>(), 1);
@@ -220,10 +220,9 @@ inline __m128i collapse_crc16(__m512i state) noexcept {
     return _mm_xor_si128(_mm256_castsi256_si128(half), _mm256_extracti128_si256(half, 1));
 }
 
-#elif defined(__AVX2__) && defined(__VPCLMULQDQ__)
-using CrcBlock = __m256i;
 
 template<std::size_t Shift>
+__attribute__((target("avx2,vpclmulqdq")))
 inline __m256i fold_crc16(__m256i state, __m256i input) noexcept {
     const auto coeff = _mm256_broadcastsi128_si256(crc16_coeff<Shift>());
     const auto low = _mm256_clmulepi64_epi128(state, coeff, 0x00);
@@ -231,56 +230,81 @@ inline __m256i fold_crc16(__m256i state, __m256i input) noexcept {
     return _mm256_xor_si256(input, _mm256_xor_si256(low, high));
 }
 
+__attribute__((target("avx2,vpclmulqdq")))
 inline __m128i collapse_crc16(__m256i state) noexcept {
     return fold_crc16<128>(_mm256_castsi256_si128(state), _mm256_extracti128_si256(state, 1));
 }
 
-#else
-using CrcBlock = __m128i;
-#endif
-
-inline __m128i collapse_crc16(__m128i state) noexcept {
-    return state;
-}
-
-template<typename Block>
-inline Block load_crc16_wide(const std::uint8_t* ptr) noexcept {
-    Block block;
-    std::memcpy(&block, ptr, sizeof(block));
-    return block;
-}
-
-template<typename Block>
 inline __m128i fold_crc16_blocks(const std::uint8_t*& ptr, std::size_t& len) noexcept {
-    constexpr std::size_t bytes = sizeof(Block);
-    constexpr std::size_t bits = bytes * 8;
-    static_assert(bytes <= 64);
-    // The caller has at least one whole vector. Interleave four independent
-    // chains when possible and align their remainders once at the end.
-    auto a = load_crc16_wide<Block>(ptr) ^ Block{header::CrcInitial};
-    if (len >= 4 * bytes) {
-        auto b = load_crc16_wide<Block>(ptr + bytes);
-        auto c = load_crc16_wide<Block>(ptr + 2 * bytes);
-        auto d = load_crc16_wide<Block>(ptr + 3 * bytes);
-        ptr += 4 * bytes;
-        len -= 4 * bytes;
-        while (len >= 4 * bytes) {
-            a = fold_crc16<4 * bits>(a, load_crc16_wide<Block>(ptr));
-            b = fold_crc16<4 * bits>(b, load_crc16_wide<Block>(ptr + bytes));
-            c = fold_crc16<4 * bits>(c, load_crc16_wide<Block>(ptr + 2 * bytes));
-            d = fold_crc16<4 * bits>(d, load_crc16_wide<Block>(ptr + 3 * bytes));
-            ptr += 4 * bytes;
-            len -= 4 * bytes;
-        }
-        a = fold_crc16<3 * bits>(a, d) ^ fold_crc16<2 * bits>(b, {}) ^ fold_crc16<bits>(c, {});
-    } else {
-        ptr += bytes;
-        len -= bytes;
+    auto a = _mm_xor_si128(load_crc16_block(ptr), _mm_cvtsi32_si128(header::CrcInitial));
+    auto b = load_crc16_block(ptr + 16);
+    auto c = load_crc16_block(ptr + 32);
+    auto d = load_crc16_block(ptr + 48);
+    ptr += 64;
+    len -= 64;
+    while (len >= 64) {
+        a = fold_crc16<512>(a, load_crc16_block(ptr));
+        b = fold_crc16<512>(b, load_crc16_block(ptr + 16));
+        c = fold_crc16<512>(c, load_crc16_block(ptr + 32));
+        d = fold_crc16<512>(d, load_crc16_block(ptr + 48));
+        ptr += 64;
+        len -= 64;
     }
-    while (len >= bytes) {
-        a = fold_crc16<bits>(a, load_crc16_wide<Block>(ptr));
-        ptr += bytes;
-        len -= bytes;
+    return fold_crc16<384>(a, d) ^ fold_crc16<256>(b, {}) ^ fold_crc16<128>(c, {});
+}
+
+__attribute__((target("avx2,vpclmulqdq,avx512f")))
+__m128i fold_crc16_blocks512(const std::uint8_t*& ptr, std::size_t& len) noexcept {
+    auto a = _mm512_xor_si512(_mm512_loadu_si512(ptr), _mm512_zextsi128_si512(_mm_cvtsi32_si128(header::CrcInitial)));
+    if (len >= 256) {
+        auto b = _mm512_loadu_si512(ptr + 64);
+        auto c = _mm512_loadu_si512(ptr + 128);
+        auto d = _mm512_loadu_si512(ptr + 192);
+        ptr += 256;
+        len -= 256;
+        while (len >= 256) {
+            a = fold_crc16<2048>(a, _mm512_loadu_si512(ptr));
+            b = fold_crc16<2048>(b, _mm512_loadu_si512(ptr + 64));
+            c = fold_crc16<2048>(c, _mm512_loadu_si512(ptr + 128));
+            d = fold_crc16<2048>(d, _mm512_loadu_si512(ptr + 192));
+            ptr += 256;
+            len -= 256;
+        }
+        a = fold_crc16<1536>(a, d) ^ fold_crc16<1024>(b, {}) ^ fold_crc16<512>(c, {});
+    } else {
+        ptr += 64;
+        len -= 64;
+    }
+    while (len >= 64) {
+        a = fold_crc16<512>(a, _mm512_loadu_si512(ptr));
+        ptr += 64;
+        len -= 64;
+    }
+    return collapse_crc16(a);
+}
+
+__attribute__((target("avx2,vpclmulqdq")))
+__m128i fold_crc16_blocks256(const std::uint8_t*& ptr, std::size_t& len) noexcept {
+    auto a = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)),
+                              _mm256_zextsi128_si256(_mm_cvtsi32_si128(header::CrcInitial)));
+    auto b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32));
+    auto c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 64));
+    auto d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 96));
+    ptr += 128;
+    len -= 128;
+    while (len >= 128) {
+        a = fold_crc16<1024>(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)));
+        b = fold_crc16<1024>(b, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32)));
+        c = fold_crc16<1024>(c, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 64)));
+        d = fold_crc16<1024>(d, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 96)));
+        ptr += 128;
+        len -= 128;
+    }
+    a = fold_crc16<768>(a, d) ^ fold_crc16<512>(b, {}) ^ fold_crc16<256>(c, {});
+    while (len >= 32) {
+        a = fold_crc16<256>(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)));
+        ptr += 32;
+        len -= 32;
     }
     return collapse_crc16(a);
 }
@@ -316,67 +340,6 @@ inline std::uint16_t reduce_crc16_x86_64(__m128i state) noexcept {
     return static_cast<std::uint16_t>(rem_hi ^ w_lo);
 }
 
-#if !(defined(__AVX2__) && defined(__VPCLMULQDQ__))
-// Runtime-dispatched 256-bit VPCLMULQDQ path for portable x86_64 binaries (-mpclmul -msse4.2).
-[[gnu::noinline]] __attribute__((target("avx2,vpclmulqdq")))
-__m128i fold_crc16_blocks_vpclmul256(const std::uint8_t*& ptr, std::size_t& len) noexcept {
-    constexpr std::int64_t k1024_hi = static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(1024 - 1)));
-    constexpr std::int64_t k1024_lo = static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(1024 + 63)));
-    constexpr std::int64_t k768_hi  = static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(768 - 1)));
-    constexpr std::int64_t k768_lo  = static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(768 + 63)));
-    constexpr std::int64_t k512_hi  = static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(512 - 1)));
-    constexpr std::int64_t k512_lo  = static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(512 + 63)));
-    constexpr std::int64_t k256_hi  = static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(256 - 1)));
-    constexpr std::int64_t k256_lo  = static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(256 + 63)));
-    constexpr std::int64_t k128_hi  = static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(128 - 1)));
-    constexpr std::int64_t k128_lo  = static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(128 + 63)));
-
-    const __m256i c1024 = _mm256_broadcastsi128_si256(_mm_set_epi64x(k1024_hi, k1024_lo));
-    const __m256i c768  = _mm256_broadcastsi128_si256(_mm_set_epi64x(k768_hi, k768_lo));
-    const __m256i c512  = _mm256_broadcastsi128_si256(_mm_set_epi64x(k512_hi, k512_lo));
-    const __m256i c256  = _mm256_broadcastsi128_si256(_mm_set_epi64x(k256_hi, k256_lo));
-
-    #define FOLD256_VPCLMUL(st_, in_, coeff_) \
-        _mm256_xor_si256((in_), _mm256_xor_si256( \
-            _mm256_clmulepi64_epi128((st_), (coeff_), 0x00), \
-            _mm256_clmulepi64_epi128((st_), (coeff_), 0x11)))
-
-    __m256i a = _mm256_xor_si256(
-        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)),
-        _mm256_zextsi128_si256(_mm_cvtsi32_si128(header::CrcInitial)));
-    __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32));
-    __m256i c = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 64));
-    __m256i d = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 96));
-    ptr += 128;
-    len -= 128;
-    while (len >= 128) {
-        a = FOLD256_VPCLMUL(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)), c1024);
-        b = FOLD256_VPCLMUL(b, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32)), c1024);
-        c = FOLD256_VPCLMUL(c, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 64)), c1024);
-        d = FOLD256_VPCLMUL(d, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 96)), c1024);
-        ptr += 128;
-        len -= 128;
-    }
-    const __m256i zero = _mm256_setzero_si256();
-    a = _mm256_xor_si256(
-        FOLD256_VPCLMUL(a, d, c768),
-        _mm256_xor_si256(FOLD256_VPCLMUL(b, zero, c512), FOLD256_VPCLMUL(c, zero, c256)));
-    while (len >= 32) {
-        a = FOLD256_VPCLMUL(a, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr)), c256);
-        ptr += 32;
-        len -= 32;
-    }
-    #undef FOLD256_VPCLMUL
-
-    const __m128i lo128 = _mm256_castsi256_si128(a);
-    const __m128i hi128 = _mm256_extracti128_si256(a, 1);
-    const __m128i c128 = _mm_set_epi64x(k128_hi, k128_lo);
-    return _mm_xor_si128(hi128, _mm_xor_si128(
-        _mm_clmulepi64_si128(lo128, c128, 0x00),
-        _mm_clmulepi64_si128(lo128, c128, 0x11)));
-}
-#endif
-
 } // namespace
 
 std::uint16_t crc16_fold_x86_64(std::span<const std::uint8_t> payload) noexcept {
@@ -390,22 +353,11 @@ std::uint16_t crc16_fold_x86_64(std::span<const std::uint8_t> payload) noexcept 
     if (len >= 64) {
         // A newly encoded frame can span several narrow stores. Prefer
         // 128-bit loads for short inputs to reduce store forwarding stalls.
-        if (len < 192) {
-            state = fold_crc16_blocks<__m128i>(ptr, len);
+        if (len >= 192 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq")) {
+            state = __builtin_cpu_supports("avx512f") ? fold_crc16_blocks512(ptr, len)
+                                                     : fold_crc16_blocks256(ptr, len);
         } else {
-#if !(defined(__AVX2__) && defined(__VPCLMULQDQ__))
-            static const bool has_vpclmul = []() noexcept -> bool {
-                __builtin_cpu_init();
-                return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq");
-            }();
-            if (has_vpclmul) {
-                state = fold_crc16_blocks_vpclmul256(ptr, len);
-            } else {
-                state = fold_crc16_blocks<CrcBlock>(ptr, len);
-            }
-#else
-            state = fold_crc16_blocks<CrcBlock>(ptr, len);
-#endif
+            state = fold_crc16_blocks(ptr, len);
         }
     } else {
         state = _mm_xor_si128(load_crc16_block(ptr), _mm_cvtsi32_si128(header::CrcInitial));
