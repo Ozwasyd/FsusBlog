@@ -1,4 +1,4 @@
-name: Temporary publication and export stage profile
+name: Temporary snapshot internal-stage profile
 on:
   push:
     branches: [perf/x86-comparison]
@@ -72,6 +72,39 @@ jobs:
               ('auto zbytes = zip::build_zip_archive_generated','const auto be_manifest=bench_lap();\n        auto zbytes = zip::build_zip_archive_generated'),
               ('resp.set_no_store();','resp.set_no_store();\n        const auto be_zip=bench_lap();\n        resp.set_header("X-Fsus-Bench-Stages", std::format("export_read={},export_manifest={},export_zip={}",be_read,be_manifest,be_zip));')
           ])
+          snap=Path("src/http_public/capabilities_and_snapshot.cpp")
+          ss=snap.read_text()
+          a=ss.index("std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(")
+          b=ss.index("namespace {",a)
+          chunk=ss[a:b]
+          chunk=once(chunk,"    std::lock_guard rebuild_lk(rebuild_mu_);","    const auto bench_db_start=monotonic_ns();\n    std::lock_guard rebuild_lk(rebuild_mu_);")
+          chunk=once(chunk,"    return assemble_snapshot(std::move(input), std::move(previous));","    const auto bench_loaded=monotonic_ns();\n    auto result=assemble_snapshot(std::move(input), std::move(previous));\n    if (hint==RefreshHint::MonotonicPublish) std::cerr << std::format(\"SNAP_DB {},{},{}\\n\",result->articles.size(), (bench_loaded-bench_db_start)/1000,(monotonic_ns()-bench_loaded)/1000);\n    return result;")
+          ss=ss[:a]+chunk+ss[b:]
+          a=ss.index("std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(")
+          b=ss.index("void InboxStreamHub::register_reader_socket",a)
+          chunk=ss[a:b]
+          chunk=once(chunk,"    auto& snap = input.snapshot;","    const auto bench_assembly_start=monotonic_ns();\n    std::int64_t bench_prewarm=0,bench_lists=0,bench_feeds=0,bench_search=0;\n    auto& snap = input.snapshot;")
+          for start,stop,var in (
+              ("    auto run_stage_prewarm = [&](std::size_t prewarm_workers) {","    auto run_stage_lists_and_hot = [&]() {","bench_prewarm"),
+              ("    auto run_stage_lists_and_hot = [&]() {","    auto run_stage_feeds_sitemap_shells = [&]() {","bench_lists"),
+              ("    auto run_stage_feeds_sitemap_shells = [&]() {","    auto run_stage_search = [&]() {","bench_feeds"),
+              ("    auto run_stage_search = [&]() {","    const bool heavy_prewarm","bench_search")):
+              x=chunk.index(start); y=chunk.index(stop,x+len(start))
+              section=chunk[x:y]
+              pos=section.rfind("    };")
+              assert pos>=0
+              section=section[:pos]+"        "+var+"=(monotonic_ns()-bench_start)/1000;\n"+section[pos:]
+              section=section.replace(start,start+"\n        const auto bench_start=monotonic_ns();",1)
+              chunk=chunk[:x]+section+chunk[y:]
+          chunk=once(chunk,"    const bool heavy_prewarm =","    const auto bench_group_start=monotonic_ns();\n    const bool heavy_prewarm =")
+          chunk=once(chunk,"    {\n        constexpr std::size_t kPageSize = wire::limits::SearchIndexPageSize;","    const auto bench_group_end=monotonic_ns();\n    {\n        constexpr std::size_t kPageSize = wire::limits::SearchIndexPageSize;")
+          chunk=once(chunk,"    store_snapshot(snap, std::move(hot_proj));","    store_snapshot(snap, std::move(hot_proj));\n    std::cerr << std::format(\"SNAP_ASSEMBLY {},{},{},{},{},{},{},{}\\n\",snap->articles.size(), (bench_group_start-bench_assembly_start)/1000,bench_prewarm,bench_lists,bench_feeds,bench_search,(bench_group_end-bench_group_start)/1000,(monotonic_ns()-bench_group_end)/1000);")
+          snap.write_text(ss[:a]+chunk+ss[b:])
+          fixture=Path("tests/support/server_fixture.py")
+          fs=fixture.read_text()
+          fs=once(fs,"import pathlib\n","import pathlib\nimport os\n")
+          fs=once(fs,"            stderr=subprocess.PIPE,","            stderr=open(os.path.join(os.environ['RUNNER_TEMP'],'snapshot-stage.stderr'),'wb'),")
+          fixture.write_text(fs)
           p=Path("tests/bench/bench_http_arrivals.py")
           s=p.read_text()
           s=once(s,'                delay = due - time.perf_counter()\n                if delay > 0.011:\n                    time.sleep(delay - 0.010)\n                while time.perf_counter() < due:\n                    pass','                while (delay := due - time.perf_counter()) > 0:\n                    time.sleep(delay)')
@@ -100,4 +133,29 @@ jobs:
           for drafts in 300 600; do
             echo "STAGE PROFILE drafts=$drafts rps=150"
             python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts "$drafts" --rps 150 --workers 32 --backlog 256
+            python3 - <<'PY'
+          import os, math, json
+          from pathlib import Path
+          data={}
+          for line in (Path(os.environ["RUNNER_TEMP"])/"snapshot-stage.stderr").read_text(errors="replace").splitlines():
+              if line.startswith(("SNAP_DB ","SNAP_ASSEMBLY ")):
+                  label, values=line.split(" ",1)
+                  try:
+                      values=[int(v) for v in values.split(",")]
+                  except ValueError:
+                      continue
+                  data.setdefault(label,[]).append(values)
+          for label,rows in data.items():
+              print(label,"samples",len(rows))
+              for offset in range(0,max(r[0] for r in rows)+1,100):
+                  block=[r for r in rows if offset<=r[0]<offset+100]
+                  if not block: continue
+                  result=[]
+                  for col in range(1,len(block[0])):
+                      s=sorted(r[col] for r in block)
+                      result.append([s[math.ceil(len(s)*p)-1] for p in (.5,.95,.99)])
+                  print(label,"articles",offset,offset+99,"n",len(block),"p50/p95/p99 per stage",json.dumps(result))
+          assert len(data.get("SNAP_DB",[]))>0 and len(data.get("SNAP_ASSEMBLY",[]))>0
+          PY
           done
+
