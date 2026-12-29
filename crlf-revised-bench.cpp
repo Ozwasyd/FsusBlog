@@ -96,10 +96,10 @@ std::size_t revised_double(const char* data, std::size_t len) noexcept {
             mask &= (mask - 1u);
         }
         i += 16;
-    }
-    if (i == 16 && len - i >= 128 && __builtin_cpu_supports("avx2")) {
-        const auto hit=scan_crlf_revised<true>(p,len,i);
-        if(hit!=std::string_view::npos)return hit;
+        if (len >= 256 && __builtin_cpu_supports("avx2")) {
+            const auto hit=scan_crlf_revised<true>(p,len,i);
+            if(hit!=std::string_view::npos)return hit;
+        }
     }
     while (i + 19 <= len) {
         const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
@@ -134,10 +134,10 @@ std::size_t revised_single(const char* data, std::size_t len) noexcept {
             mask &= (mask - 1u);
         }
         i += 16;
-    }
-    if (i == 16 && len - i >= 128 && __builtin_cpu_supports("avx2")) {
-        const auto hit=scan_crlf_revised<false>(p,len,i);
-        if(hit!=std::string_view::npos)return hit;
+        if (len >= 256 && __builtin_cpu_supports("avx2")) {
+            const auto hit=scan_crlf_revised<false>(p,len,i);
+            if(hit!=std::string_view::npos)return hit;
+        }
     }
     while (i + 17 <= len) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
