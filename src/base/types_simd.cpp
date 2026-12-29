@@ -966,7 +966,7 @@ bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
         src += q * 4;
         dst += q * 3;
     }
-    for (; q + 6 <= quads; q += 4) {
+    for (; q + 4 <= quads; q += 4) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
         const __m128i is_up = _mm_cmpgt_epi8(kLim26, _mm_sub_epi8(v, kOffA));
         const __m128i is_lo = _mm_cmpgt_epi8(kLim26, _mm_sub_epi8(v, kOffa));
@@ -982,7 +982,11 @@ bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
                          _mm_or_si128(_mm_and_si128(is_62, kV62), _mm_and_si128(is_63, kV63))));
         const __m128i merged = _mm_maddubs_epi16(vals, kMul1);
         const __m128i packed = _mm_madd_epi16(merged, kMul2);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_shuffle_epi8(packed, kPack));
+        // Store exactly twelve bytes so the final four quads can use SIMD.
+        const __m128i bytes = _mm_shuffle_epi8(packed, kPack);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), bytes);
+        const auto tail = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(bytes, 8)));
+        std::memcpy(dst + 8, &tail, sizeof(tail));
         src += 16;
         dst += 12;
     }
