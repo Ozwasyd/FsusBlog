@@ -485,8 +485,11 @@ void sha512_compress_blocks_ni(std::array<std::uint64_t, 8>& st, const std::uint
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(st.data() + 4), _mm256_permute2x128_si256(abef, cdgh, 0x20));
 }
 
-// With AVX-512VL, Clang also folds the schedule's rotates and three-way
-// XORs into VPROLQ and VPTERNLOGQ. Keep the same 16-word ring on AVX2.
+// With AVX-512VL, Clang can fold the schedule rotates and three-way
+// XORs into VPROLQ and VPTERNLOGQ. Retain the established AVX2 round
+// expressions on processors without VL; the paired measurements did not
+// establish a gain for the revised integer schedule on those processors.
+template<bool Optimized>
 __attribute__((target("avx2,bmi2"), always_inline))
 inline void sha512_schedule_x86(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
     // AVX2 4-way 64-bit message schedule (sigma0 + sigma1 vectorized in ymm) + BMI2 rorx unrolled rounds.
@@ -518,9 +521,9 @@ inline void sha512_schedule_x86(std::array<std::uint64_t, 8>& st, const std::uin
 #define SHA512_RND_AVX2(ra, rb, rc, rd, re, rf, rg, rh, wki) do { \
         const std::uint64_t s1_ = std::rotr((re), 14) ^ std::rotr((re), 18) ^ std::rotr((re), 41); \
         const std::uint64_t ch_ = ((re) & (rf)) ^ ((~(re)) & (rg)); \
-        const std::uint64_t t1_ = ((rh) + (wki)) + ch_ + s1_; \
+        const std::uint64_t t1_ = Optimized ? ((rh) + (wki)) + ch_ + s1_ : (rh) + s1_ + ch_ + (wki); \
         const std::uint64_t s0_ = std::rotr((ra), 28) ^ std::rotr((ra), 34) ^ std::rotr((ra), 39); \
-        const std::uint64_t maj_ = ((rb) & (rc)) ^ ((ra) & ((rb) ^ (rc))); \
+        const std::uint64_t maj_ = Optimized ? (((rb) & (rc)) ^ ((ra) & ((rb) ^ (rc)))) : (((ra) & (rb)) ^ ((ra) & (rc)) ^ ((rb) & (rc))); \
         (rd) += t1_; \
         (rh) = t1_ + s0_ + maj_; \
     } while (0)
@@ -587,12 +590,12 @@ inline void sha512_schedule_x86(std::array<std::uint64_t, 8>& st, const std::uin
 
 __attribute__((target("avx2,bmi2")))
 void sha512_compress_blocks_avx2(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
-    sha512_schedule_x86(st, blk, nblocks);
+    sha512_schedule_x86<false>(st, blk, nblocks);
 }
 
 __attribute__((target("avx2,bmi,bmi2,avx512f,avx512vl")))
 void sha512_compress_blocks_vl(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
-    sha512_schedule_x86(st, blk, nblocks);
+    sha512_schedule_x86<true>(st, blk, nblocks);
 }
 #endif
 
@@ -607,13 +610,17 @@ void sha512_compress_blocks(std::array<std::uint64_t, 8>& st, const std::uint8_t
         return;
     }
 #elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-    static const bool has_ni = has_sha512_ni();
-    if (has_ni) return sha512_compress_blocks_ni(st, blk, nblocks);
-    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
-        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("bmi"))
-            return sha512_compress_blocks_vl(st, blk, nblocks);
-        return sha512_compress_blocks_avx2(st, blk, nblocks);
-    }
+    using CompressBlocks = void (*)(std::array<std::uint64_t, 8>&, const std::uint8_t*, std::size_t) noexcept;
+    static const CompressBlocks selected = []() noexcept -> CompressBlocks {
+        if (has_sha512_ni()) return sha512_compress_blocks_ni;
+        if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")) {
+            if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("bmi"))
+                return sha512_compress_blocks_vl;
+            return sha512_compress_blocks_avx2;
+        }
+        return nullptr;
+    }();
+    if (selected) return selected(st, blk, nblocks);
 #endif
     for (std::size_t bi = 0; bi < nblocks; ++bi, blk += 128) {
         std::uint64_t w[80];
