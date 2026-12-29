@@ -26,7 +26,6 @@ jobs:
       - name: Build baseline and instrumented candidate
         run: |
           set -euo pipefail
-          git worktree add --detach "$RUNNER_TEMP/a" 20fda3cb1dfdea330da410ec4a3932ab48da97c7
           git worktree add --detach "$RUNNER_TEMP/b" 8d217c15593eed4b6bf5214e7fb96b1f25a5940c
           (cd "$RUNNER_TEMP/b" && python3 - <<'PY'
           from pathlib import Path
@@ -44,22 +43,28 @@ jobs:
           p.write_text(s)
           PY
           )
-          for d in a b; do
+          for d in b; do
             (cd "$RUNNER_TEMP/$d" && python3 tools/build.py --portable --targets native-tests -j 4)
           done
-      - name: Run paired CPU floor tests and record failure location
+      - name: Inspect exact emitted encode instructions
         run: |
+          set -euo pipefail
+          nm -S "$RUNNER_TEMP/b/build/bin/fsusblog-test-native" | grep -E 'base64_encode.*avx2|base64_encode_simd' || true
+          objdump -d -C "$RUNNER_TEMP/b/build/bin/fsusblog-test-native" | grep -A100 -E '^[0-9a-f]+ <.*base64_encode_blocks_avx2.*>:' || true
+      - name: Run CPU floor tests and record failure location
+        run: |
+          set +e
           set -uo pipefail
           ulimit -c 0
           failed=0
           for cpu in Westmere Haswell; do
-            for d in a b; do
+            for d in b; do
               for test in crypto.low_level_primitives crypto.phase4_fast_paths_parity; do
                 log="$RUNNER_TEMP/$cpu-$d-$test.log"
                 qemu-x86_64 -cpu "$cpu" "$RUNNER_TEMP/$d/build/bin/fsusblog-test-native" --filter "$test" > "$log" 2>&1
                 rc=$?
                 echo "RESULT $cpu $d $test exit=$rc"
-                tail -n 14 "$log"
+                tail -n 22 "$log"
                 if [ "$rc" -ne 0 ]; then failed=1; fi
               done
             done
