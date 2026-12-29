@@ -2,7 +2,7 @@ module;
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #elif defined(__SSSE3__)
-#include <tmmintrin.h>
+#include <immintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -2003,6 +2003,30 @@ alignas(16) constexpr std::array<std::uint8_t, 16> kH1TokenHiBit = {
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
+#if defined(__x86_64__)
+__attribute__((target("avx2")))
+bool valid_token_blocks(const std::uint8_t* p, std::size_t n) noexcept {
+    const auto low = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kH1TokenLoMask.data())));
+    const auto high = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kH1TokenHiBit.data())));
+    const auto mask = _mm256_set1_epi8(15);
+    for (std::size_t i = 0; i < n; i += 32) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const auto bits = _mm256_shuffle_epi8(low, v & mask) & _mm256_shuffle_epi8(high, _mm256_srli_epi16(v, 4) & mask);
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(bits, _mm256_setzero_si256()))) return false;
+    }
+    return true;
+}
+
+__attribute__((target("avx2")))
+void unmask_blocks(std::uint8_t* p, std::size_t n, std::uint32_t key) noexcept {
+    const auto mask = _mm256_set1_epi32(key);
+    for (std::size_t i = 0; i < n; i += 32) {
+        auto* block = reinterpret_cast<__m256i*>(p + i);
+        _mm256_storeu_si256(block, _mm256_loadu_si256(block) ^ mask);
+    }
+}
+#endif
+
 [[nodiscard]] inline bool is_valid_h1_token(std::string_view s) noexcept {
     const std::size_t n = s.size();
     if (n == 0) return false;
@@ -2027,6 +2051,10 @@ alignas(16) constexpr std::array<std::uint8_t, 16> kH1TokenHiBit = {
         i += 8;
     }
 #elif defined(__SSSE3__)
+    if (n >= 32 && fsus::detail::has_avx2()) {
+        i = n & ~std::size_t{31};
+        if (!valid_token_blocks(p, i)) return false;
+    }
     const __m128i lo_tbl = _mm_load_si128(reinterpret_cast<const __m128i*>(kH1TokenLoMask.data()));
     const __m128i hi_tbl = _mm_load_si128(reinterpret_cast<const __m128i*>(kH1TokenHiBit.data()));
     const __m128i mask0f = _mm_set1_epi8(0x0f);
@@ -2061,6 +2089,8 @@ alignas(16) constexpr std::array<std::uint8_t, 16> kH1TokenHiBit = {
         if (vmaxvq_u8(bad) != 0) [[unlikely]] return false;
     }
 #elif defined(__SSE2__)
+    if (n >= 32 && fsus::detail::has_avx2())
+        return fsus::detail::valid_text_avx2(s, fsus::detail::ByteRule::FieldValue);
     const __m128i v80 = _mm_set1_epi8(static_cast<char>(0x80u));
     const __m128i v20_bias = _mm_set1_epi8(static_cast<char>(0x20u ^ 0x80u));
     const __m128i vtab = _mm_set1_epi8('\t');
@@ -2217,12 +2247,11 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
         const std::string_view line = (nl == std::string_view::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, nl - pos);
         pos = (nl == std::string_view::npos) ? hdr_block.size() : nl + 2;
         if (line.empty()) continue;
-        const auto* colon = static_cast<const char*>(std::memchr(line.data(), ':', line.size()));
-        if (colon == nullptr || colon == line.data()) [[unlikely]] {
+        const auto col = fsus::detail::find_byte(line, ':');
+        if (col == std::string_view::npos || col == 0) [[unlikely]] {
             out_req.headers.resize(hdr_idx);
             return ParseStep::BadRequest;
         }
-        const auto col = static_cast<std::size_t>(colon - line.data());
         const std::string_view hname = line.substr(0, col);
         const std::string_view hval = trim_ows(line.substr(col + 1));
         // RFC 9112 §5.1 / §5.5 anti-smuggling fail-closed validation:
@@ -6311,6 +6340,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     std::memcpy(&mask4, p + hdr_sz, 4);
                                     const std::uint64_t mask8 = static_cast<std::uint64_t>(mask4) | (static_cast<std::uint64_t>(mask4) << 32);
                                     std::size_t bi = 0;
+#if defined(__x86_64__)
+                                    if (nbytes >= 32 && fsus::detail::has_avx2()) {
+                                        bi = nbytes & ~std::size_t{31};
+                                        unmask_blocks(payload_ptr, bi, mask4);
+                                    }
+#endif
                                     for (; bi + 8 <= nbytes; bi += 8) {
                                         std::uint64_t w;
                                         std::memcpy(&w, payload_ptr + bi, 8);

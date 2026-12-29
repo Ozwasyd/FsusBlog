@@ -6,7 +6,7 @@ module;
 #include <arm_neon.h>
 #endif
 #if defined(__SSE4_2__)
-#include <nmmintrin.h>
+#include <immintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -40,6 +40,10 @@ alignas(64) constexpr auto AsciiLowerLut = build_ascii_lower_lut();
 }
 
 [[nodiscard]] inline bool query_token_needs_decode(std::string_view token) noexcept {
+#if defined(__x86_64__)
+    if (token.size() >= 32 && fsus::detail::has_avx2())
+        return fsus::detail::find_any_avx2(token.data(), 0, token.size(), '%', '+') != token.size();
+#endif
     return token.find('%') != std::string_view::npos || token.find('+') != std::string_view::npos;
 }
 
@@ -47,10 +51,10 @@ void parse_query_string(std::string_view raw, QueryParams& out) {
     out.clear();
     std::size_t pos = 0;
     while (pos < raw.size() && out.size() < 64) {
-        std::size_t amp = raw.find('&', pos);
+        std::size_t amp = fsus::detail::find_byte(raw, '&', pos);
         std::string_view pair = (amp == std::string_view::npos) ? raw.substr(pos) : raw.substr(pos, amp - pos);
         if (!pair.empty()) {
-            std::size_t eq = pair.find('=');
+            std::size_t eq = fsus::detail::find_byte(pair, '=');
             std::string_view k = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
             std::string_view v = (eq == std::string_view::npos) ? std::string_view{} : pair.substr(eq + 1);
             out.push(raw, k, v);
@@ -213,9 +217,9 @@ void CookieParams::append_header(std::string_view raw) {
     const std::string_view block(source_.data() + base, raw.size());
     std::size_t pos = 0;
     while (pos < block.size() && entries_.size() < 64) {
-        std::size_t semi = block.find(';', pos);
+        std::size_t semi = fsus::detail::find_byte(block, ';', pos);
         std::string_view pair = trim_ows((semi == std::string_view::npos) ? block.substr(pos) : block.substr(pos, semi - pos));
-        if (auto eq = pair.find('='); eq != std::string_view::npos && eq > 0) {
+        if (auto eq = fsus::detail::find_byte(pair, '='); eq != std::string_view::npos && eq > 0) {
             std::string_view k = trim_ows(pair.substr(0, eq));
             std::string_view v = trim_ows(pair.substr(eq + 1));
             if (v.size() >= 2 && v.front() == '"' && v.back() == '"') v = v.substr(1, v.size() - 2);
@@ -317,6 +321,16 @@ std::optional<std::string> url_decode(std::string_view encoded, bool plus_as_spa
     std::string out;
     out.reserve(encoded.size());
     for (std::size_t i = 0; i < encoded.size(); ++i) {
+#if defined(__x86_64__)
+        if (encoded.size() - i >= 32 && fsus::detail::has_avx2()) {
+            const auto end = plus_as_space
+                ? fsus::detail::find_any_avx2(encoded.data(), i, encoded.size(), '%', '\0', '+')
+                : fsus::detail::find_any_avx2(encoded.data(), i, encoded.size(), '%', '\0');
+            out.append(encoded.data() + i, end - i);
+            if (end == encoded.size()) break;
+            i = end;
+        }
+#endif
         char c = encoded[i];
         if (c == '%') {
             if (i + 2 >= encoded.size()) return std::nullopt;
@@ -341,7 +355,16 @@ std::optional<std::string> url_decode(std::string_view encoded, bool plus_as_spa
 std::string html_escape(std::string_view raw) {
     std::string out;
     out.reserve(raw.size() + 16);
-    for (char c : raw) {
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+#if defined(__x86_64__)
+        if (raw.size() - i >= 32 && fsus::detail::has_avx2()) {
+            const auto end = fsus::detail::find_any_avx2(raw.data(), i, raw.size(), '&', '<', '>', '"', '\'');
+            out.append(raw.data() + i, end - i);
+            if (end == raw.size()) break;
+            i = end;
+        }
+#endif
+        const char c = raw[i];
         switch (c) {
             case '&': out += "&amp;"; break;
             case '<': out += "&lt;"; break;
@@ -1332,6 +1355,15 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     std::size_t utf8_need = 0;
 
     for (std::size_t i = 0; i < encoded.size(); ++i) {
+#if defined(__x86_64__)
+        if (fit && encoded.size() - i >= 32 && fsus::detail::has_avx2()) {
+            const auto end = fsus::detail::find_any_avx2(encoded.data(), i, encoded.size(), '%', '\0');
+            std::memcpy(dst.data() + out_len, encoded.data() + i, end - i);
+            out_len += end - i;
+            if (end == encoded.size()) break;
+            i = end;
+        }
+#endif
         char c = encoded[i];
         char decoded = c;
         if (c == '%') {
@@ -1469,9 +1501,27 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     out_params.assign_path_slice(n0, path, v0);
 }
 
+#if defined(__x86_64__)
+__attribute__((target("avx2")))
+const char* backscan_slash(const char* begin, const char* end) noexcept {
+    const auto slash = _mm256_set1_epi8('/');
+    while (end - begin >= 32) {
+        end -= 32;
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(end));
+        const auto m = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, slash)));
+        if (m) return end + 31 - std::countl_zero(m);
+    }
+    while (end != begin && *--end != '/') {}
+    return end;
+}
+#endif
+
 [[nodiscard]] [[gnu::always_inline]] inline const char* find_last_slash_fast(const char* p0, std::size_t len) noexcept {
     // Caller guarantees len >= 2, p0[0] == '/', p0[len - 1] != '/'.
     const char* cur = p0 + len - 1;
+#if defined(__x86_64__)
+    if (len >= 33 && fsus::detail::has_avx2()) return backscan_slash(p0, cur);
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
     if (len >= 17) [[likely]] {
         const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(cur - 16));
@@ -2783,6 +2833,10 @@ alignas(64) constexpr auto kAnyTokenLut = build_token_lut(true);
 alignas(64) constexpr auto kAuthorityLut = build_authority_lut();
 
 [[nodiscard]] inline bool is_valid_framed_header_value(std::string_view value) noexcept {
+#if defined(__x86_64__)
+    if (value.size() >= 32 && fsus::detail::has_avx2())
+        return fsus::detail::valid_text_avx2(value, fsus::detail::ByteRule::FieldValue);
+#endif
     const auto* p = reinterpret_cast<const std::uint8_t*>(value.data());
     const std::size_t n = value.size();
     std::size_t i = 0;
@@ -2819,6 +2873,10 @@ alignas(64) constexpr auto kAuthorityLut = build_authority_lut();
 }
 
 [[nodiscard]] inline bool is_valid_framed_path(std::string_view value) noexcept {
+#if defined(__x86_64__)
+    if (value.size() >= 32 && fsus::detail::has_avx2())
+        return fsus::detail::valid_text_avx2(value, fsus::detail::ByteRule::Path);
+#endif
     const auto* p = reinterpret_cast<const std::uint8_t*>(value.data());
     const std::size_t n = value.size();
     std::size_t i = 0;

@@ -445,6 +445,27 @@ void test_http2_request_and_response_fields() {
         check(http::prepare_h2c_request(f, true, req, length) == expected &&
               req.headers.empty() && !length, "HTTP/2 rejected request has no dispatchable fields");
     };
+    for (std::size_t i = 1; i <= 65; ++i) {
+        const std::string pad(i, 'v'), tail(65, 'w');
+        fields = ordinary();
+        fields[3].value = "/" + pad + "%41?ignored=" + tail + "&name=" + pad + "+%42";
+        fields[5].value = "a=" + tail + "; id=" + pad;
+        fields.push_back({"x-test", pad + "\t" + tail});
+        check(http::prepare_h2c_request(fields, true, req, length) == Status::Ok &&
+              req.path == "/" + pad + "A" && req.query_bounded("name", 128) == pad + " B" &&
+              req.cookie("id") == pad && req.header("x-test") == pad + "\t" + tail,
+              "Framed fields and bounded query/cookie splits preserve escapes and HTAB");
+        fields.back().value[i] = '\x7f';
+        bad(fields);
+        fields = ordinary();
+        fields[3].value = "/" + pad + "#" + tail;
+        bad(fields);
+        check(!http::url_decode(pad + '\0' + tail, true) && !http::url_decode(pad + "%00" + tail, false) &&
+              !http::url_decode(pad + "%", true) && http::url_decode(pad + "+%2B" + tail, false) == pad + "++" + tail,
+              "URL scans reject embedded NUL and incomplete escapes while preserving literal plus");
+        check(http::html_escape(pad + "&<>\"'" + tail) == pad + "&amp;&lt;&gt;&quot;&#39;" + tail,
+              "HTML escaping keeps plain runs on both sides of special bytes");
+    }
     fields = ordinary(); fields[1].value = "https"; bad(fields, Status::Unsupported);
     fields = ordinary(); fields[4].value = "other.local"; bad(fields);
     fields = ordinary(); fields[3].value = "/x/%2e%2e/private"; bad(fields);
@@ -516,6 +537,19 @@ void test_http2_data_windows() {
     check(dense.accept({frame_credit,0,8,0}, sink, dispatch) &&
           dense.pump(sink) == 16'384 && sent.back().id == 9,
           "Window refill resumes at the next stream, not the start of the array");
+
+    Connection interrupted;
+    check(interrupted.begin(sink) && interrupted.accept({{},0,4,0}, sink, dispatch),
+          "Begin interrupted HTTP/2 sweep");
+    for (std::uint32_t id = 1; id <= 9; id += 2)
+        check(interrupted.accept({request,id,1,5}, sink, dispatch), "Queue interrupted sweep");
+    unsigned attempted = 0;
+    const Connection::Sink fail_second = [&](auto hdr, auto payload, const Connection::Owner& owner) {
+        return ++attempted != 2 && sink(hdr, payload, owner);
+    };
+    check(!interrupted.pump(fail_second) && attempted == 2 && sent.back().id == 1 &&
+          interrupted.pump(sink) == 65'535 - 16'384 && sent.back().id == 9 && interrupted.pump(sink) == 0,
+          "Sink failure charges only completed DATA and resumes after the failed stream");
 
     Connection reuse;
     sent.clear();
