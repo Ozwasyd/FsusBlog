@@ -1,0 +1,127 @@
+name: Temporary production mixed-load hotspot profile
+on:
+  push:
+    branches: [perf/x86-comparison]
+    paths: [.github/workflows/x86-mixed-profile.yml]
+permissions:
+  contents: read
+jobs:
+  paired:
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [native]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+      PG_BIN: /usr/lib/postgresql/18/bin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install toolchain and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
+          sudo systemctl stop postgresql || true
+      - name: Build exact baseline and prepare profiling fixture
+        run: |
+          set -euo pipefail
+          lscpu
+          git worktree add --detach "$RUNNER_TEMP/profile" 20fda3cb1dfdea330da410ec4a3932ab48da97c7
+          cd "$RUNNER_TEMP/profile"
+          python3 tools/build.py --native --targets prod -j 4
+          if ! perf --version; then
+            sudo apt-get install -y --no-install-recommends linux-tools-common linux-tools-generic || true
+          fi
+          PERF="$(command -v perf || true)"
+          if [ -z "$PERF" ] || ! "$PERF" --version; then
+            PERF="$(find /usr/lib/linux-tools -type f -name perf 2>/dev/null | head -n 1 || true)"
+          fi
+          echo "PERF_BIN=$PERF" >> "$GITHUB_ENV"
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('tests/bench/run_http_bench.py')
+          s = p.read_text()
+          s = s.replace('import sys\n', 'import sys\nimport os\nimport time\n',1)
+          marker = '    with isolated_stack(prefix="fsusv3_bench_arr_") as s:'
+          assert s.count(marker)==1
+          s = s.replace(marker, '    rows = subprocess.check_output(["lscpu","-p=CPU,CORE,SOCKET"],text=True).splitlines()\n    groups = {}\n    for row in rows:\n        if not row.startswith("#"):\n            cpu,core,socket=row.split(",")\n            groups.setdefault((core,socket),[]).append(int(cpu))\n    g=list(groups.values())\n    service=set(g[0]); client=set(sum(g[1:],[]))\n    assert client and not service & client\n    os.sched_setaffinity(0,service)\n'+marker,1)
+          marker = '        result = run_arrivals(\n'
+          assert s.count(marker)==1
+          pre = r'''
+                  pid = s.server.proc.pid
+                  os.sched_setaffinity(0, client)
+                  print("Profile service",pid,os.sched_getaffinity(pid),"client", os.sched_getaffinity(0),flush=True)
+                  def snap():
+                      root = pathlib.Path(f"/proc/{pid}")
+                      data = {}
+                      for name in ("stat","status","io"):
+                          try: data[name] = (root/name).read_text()
+                          except OSError as exc: data[name] = str(exc)
+                      return data
+                  before = snap()
+                  duration = len(workload)/args.rps + 2
+                  perf = os.environ.get("PERF_BIN","")
+                  work = pathlib.Path(os.environ["RUNNER_TEMP"])
+                  tag = str(args.rps)
+                  procs = []
+                  if perf:
+                      for name, cmd in (
+                          ("sample", [perf,"record","-e","cpu-clock","-F","499","-p",str(pid),"-o",str(work/("perf-"+tag+".data")),"--","sleep",str(duration)]),
+                          ("stat", [perf,"stat","-e","cycles,instructions,branches,branch-misses,cache-misses,context-switches,page-faults","-p",str(pid),"--","sleep",str(duration)])):
+                          out = (work/(name+"-"+tag+".log")).open("wb")
+                          try: procs.append((name,subprocess.Popen(cmd,stdout=out,stderr=subprocess.STDOUT),out))
+                          except OSError as exc:
+                              out.close()
+                              print("Profiler unavailable:",exc,flush=True)
+              '''
+          import textwrap
+          pre = textwrap.indent(textwrap.dedent(pre).strip(), '        ')+'\n'
+          s=s.replace(marker,pre+marker,1)
+          marker='        print("Mixed fixed arrivals: "'
+          assert marker in s
+          after = r'''
+                  after = snap()
+                  print("Profile process baseline:",json.dumps(before),flush=True)
+                  print("Profile process final:",json.dumps(after),flush=True)
+                  for name,proc,out in procs:
+                      try: rc = proc.wait(timeout=20)
+                      except subprocess.TimeoutExpired:
+                          proc.terminate(); rc=proc.wait(timeout=10)
+                      out.close()
+                      print("Profiler",name,"exit",rc,flush=True)
+                      print((work/(name+"-"+tag+".log")).read_text(errors="replace"),flush=True)
+                      if name=="sample" and rc==0:
+                          report=subprocess.run([perf,"report","--stdio","-n","--sort","dso,symbol","-i",str(work/("perf-"+tag+".data"))],
+                                                text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+                          print("CPU samples report code",report.returncode,flush=True)
+                          print("\n".join(report.stdout.splitlines()[:100]),flush=True)
+              '''
+          after=textwrap.indent(textwrap.dedent(after).strip(),'        ')+'\n'
+          s=s.replace(marker,after+marker,1)
+          p.write_text(s)
+          PY
+          python3 -m py_compile tests/bench/run_http_bench.py
+      - name: Profile 60-second mixed workloads
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/profile"
+          for pair in "300 150" "600 300"; do
+            read -r drafts rps <<< "$pair"
+            echo "PROFILE LOAD drafts=$drafts rps=$rps"
+            if python3 tests/bench/run_http_bench.py --mode mixed-arrivals --no-build --drafts "$drafts" --rps "$rps" --workers 32 --backlog 256; then
+              echo "PROFILE RESULT $rps successful"
+            else
+              echo "PROFILE RESULT $rps nonzero exit; investigate failure and capacity, not acceptance"
+            fi
+          done
