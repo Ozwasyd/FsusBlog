@@ -886,6 +886,26 @@ bool from_hex_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t out_l
     return true;
 }
 
+__attribute__((target("avx2")))
+static void base64_encode_avx2(char* dst, const std::uint8_t* src, std::size_t triplets, __m128i lut) noexcept {
+    // Two overlapping reads cover exactly 24 bytes. Each lane sees 12
+    // input bytes after the shuffle, including the final complete group.
+    const auto shuffle = _mm256_setr_epi8(1,0,2,1,4,3,5,4,7,6,8,7,10,9,11,10,
+                                          5,4,6,5,8,7,9,8,11,10,12,11,14,13,15,14);
+    const auto offsets = _mm256_broadcastsi128_si256(lut);
+    for (; triplets; triplets -= 8, src += 24, dst += 32) {
+        const auto a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+        const auto b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 8));
+        const auto v = _mm256_shuffle_epi8(_mm256_set_m128i(b, a), shuffle);
+        const auto hi = _mm256_mulhi_epu16(v & _mm256_set1_epi32(0x0fc0fc00), _mm256_set1_epi32(0x04000040));
+        const auto lo = _mm256_mullo_epi16(v & _mm256_set1_epi32(0x003f03f0), _mm256_set1_epi32(0x01000010));
+        const auto idx = hi | lo;
+        const auto key = _mm256_subs_epu8(idx, _mm256_set1_epi8(51))
+                       | (_mm256_cmpgt_epi8(_mm256_set1_epi8(26), idx) & _mm256_set1_epi8(13));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm256_add_epi8(idx, _mm256_shuffle_epi8(offsets, key)));
+    }
+}
+
 void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_triplets, bool url_safe) noexcept {
     const __m128i shuf = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
     const __m128i mask0 = _mm_set1_epi32(0x0FC0FC00);
@@ -900,6 +920,12 @@ void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_tri
         : _mm_setr_epi8(71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0);
 
     std::size_t i = 0;
+    if (full_triplets >= 8 && has_avx2()) {
+        i = full_triplets & ~std::size_t{7};
+        base64_encode_avx2(dst, src, i, lut);
+        src += i * 3;
+        dst += i * 4;
+    }
     for (; i + 6 <= full_triplets; i += 4) {
         const __m128i in = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src)), shuf);
         const __m128i t0 = _mm_mulhi_epu16(_mm_and_si128(in, mask0), mul0);
