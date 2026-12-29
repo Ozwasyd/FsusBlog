@@ -2803,6 +2803,10 @@ alignas(64) constexpr auto kAnyTokenLut = build_token_lut(true);
 alignas(64) constexpr auto kAuthorityLut = build_authority_lut();
 
 [[nodiscard]] inline bool is_valid_framed_header_value(std::string_view value) noexcept {
+#if defined(__x86_64__)
+    if (value.size() >= 128 && fsus::detail::has_avx2())
+        return fsus::detail::valid_text_avx2(value, fsus::detail::ByteRule::FieldValue);
+#endif
     const auto* p = reinterpret_cast<const std::uint8_t*>(value.data());
     const std::size_t n = value.size();
     std::size_t i = 0;
@@ -2839,6 +2843,10 @@ alignas(64) constexpr auto kAuthorityLut = build_authority_lut();
 }
 
 [[nodiscard]] inline bool is_valid_framed_path(std::string_view value) noexcept {
+#if defined(__x86_64__)
+    if (value.size() >= 128 && fsus::detail::has_avx2())
+        return fsus::detail::valid_text_avx2(value, fsus::detail::ByteRule::Path);
+#endif
     const auto* p = reinterpret_cast<const std::uint8_t*>(value.data());
     const std::size_t n = value.size();
     std::size_t i = 0;
