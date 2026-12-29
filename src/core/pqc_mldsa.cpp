@@ -271,7 +271,7 @@ inline bool dsa_has_ifma() noexcept {
     // unknown microarchitectures to the established AVX2/scalar paths.
     static const bool enabled = []() noexcept {
         __builtin_cpu_init();
-        if (!__builtin_cpu_supports("avx512f") ||
+        if (!__builtin_cpu_supports("avx2") || !__builtin_cpu_supports("avx512f") ||
             !__builtin_cpu_supports("avx512ifma")) return false;
         unsigned a, b, c, d;
         if (!__get_cpuid(0, &a, &b, &c, &d) ||
