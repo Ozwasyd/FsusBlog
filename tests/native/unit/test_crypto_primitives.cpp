@@ -553,6 +553,37 @@ void test_low_level_primitives_and_crypto() {
                 }
             }
         }
+        // Exact-size guarded input and independent scalar alphabet reference
+        // across each encoder threshold, with both padding policies.
+        for (std::size_t len = 1; len <= 144; ++len) {
+            for (bool at_end : {false, true}) {
+                auto* p = middle + (at_end ? page - len : 0);
+                for (std::size_t k = 0; k < len; ++k)
+                    p[k] = static_cast<std::uint8_t>(k * 37 + len);
+                for (bool url_safe : {false, true}) {
+                    const std::string_view alphabet = url_safe
+                        ? "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+                        : "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    for (bool pad : {false, true}) {
+                        std::string expected;
+                        std::uint32_t acc = 0;
+                        unsigned bits = 0;
+                        for (std::size_t k = 0; k < len; ++k) {
+                            acc = (acc << 8) | p[k];
+                            bits += 8;
+                            while (bits >= 6) {
+                                bits -= 6;
+                                expected.push_back(alphabet[(acc >> bits) & 63u]);
+                            }
+                        }
+                        if (bits) expected.push_back(alphabet[(acc << (6 - bits)) & 63u]);
+                        if (pad) while (expected.size() % 4) expected.push_back('=');
+                        check(base64_encode(std::span<const std::uint8_t>(p, len), url_safe, pad) == expected,
+                              "Base64 guarded encoder scalar parity");
+                    }
+                }
+            }
+        }
         // Exercise exact input and output bounds across SIMD block transitions.
         require(page > 128, "Base64 guard page size");
         for (std::size_t quads = 1; quads <= 32; ++quads) {
