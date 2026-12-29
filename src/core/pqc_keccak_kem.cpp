@@ -955,13 +955,19 @@ inline __m128i kem_outer_mul(__m128i input) noexcept {
 template<int Len, bool Inverse>
 __attribute__((target("avx512f,avx512bw,avx512ifma"), always_inline))
 inline void kem_stage(__m512i (&rows)[8]) noexcept {
-    // Deinterleave groups of Len coefficients. The same index permutation
-    // restores the output order when applied in reverse.
+    // A short layer consumes the preceding packed butterflies directly.
+    // Restore natural order only on the last short layer.
     static constexpr auto indices = [] {
         std::array<std::array<std::uint16_t, 32>, 4> idx{};
         for (int j = 0; j < 32; ++j) {
-            idx[0][j] = j / Len * 2 * Len + j % Len;
-            idx[1][j] = idx[0][j] + Len;
+            constexpr int prev = Inverse ? Len / 2 : Len * 2;
+            const auto packed = [](int x) {
+                if constexpr (prev < 2 || prev >= 32) return x;
+                else return (x / prev % 2) * 32 + x / (2 * prev) * prev + x % prev;
+            };
+            const int x = j / Len * 2 * Len + j % Len;
+            idx[0][j] = packed(x);
+            idx[1][j] = packed(x + Len);
             idx[2][j] = (j / Len % 2) * 32 + j / (2 * Len) * Len + j % Len;
             idx[3][j] = idx[2][j] + 16;
         }
@@ -1005,7 +1011,7 @@ inline void kem_stage(__m512i (&rows)[8]) noexcept {
             if constexpr (!Inverse)
                 b = _mm512_sub_epi16(b, _mm512_mullo_epi16(q, _mm512_srai_epi16(_mm512_mulhi_epi16(b, v), 10)));
         }
-        if constexpr (Len < 32) {
+        if constexpr (Len == (Inverse ? 16 : 2)) {
             lo = _mm512_permutex2var_epi16(a, _mm512_loadu_si512(indices[2].data()), b);
             hi = _mm512_permutex2var_epi16(a, _mm512_loadu_si512(indices[3].data()), b);
         } else {

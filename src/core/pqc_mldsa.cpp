@@ -282,7 +282,7 @@ inline __m512i dsa_mul_ifma(__m512i x, __m512i z, __m512i zinv) noexcept {
 
 template<int Len, bool Inverse>
 __attribute__((target("avx512f,avx512ifma"), always_inline))
-inline void dsa_stage(std::int32_t* dst, const std::int32_t* src) noexcept {
+inline void dsa_stage(__m512i (&rows)[16], int half) noexcept {
     constexpr auto& zetas = Inverse ? kDsaTbl.inv_zetas : kDsaTbl.zetas;
     constexpr auto& inverses = Inverse ? kDsaTbl.inv_zetas_qinv : kDsaTbl.zetas_qinv;
     constexpr int base = Inverse ? 256 - 256 / Len : 128 / Len;
@@ -292,18 +292,25 @@ inline void dsa_stage(std::int32_t* dst, const std::int32_t* src) noexcept {
     static constexpr auto idx = [] {
         std::array<std::array<std::int64_t, 8>, 4> v{};
         for (int i = 0; i < 8; ++i) {
-            v[0][i] = i / Len * 2 * Len + i % Len;
-            v[1][i] = v[0][i] + Len;
+            // A short layer consumes its predecessor's packed pairs directly.
+            constexpr int prev = Inverse ? Len / 2 : Len * 2;
+            const auto packed = [](int j) {
+                if constexpr (prev == 0 || prev >= 8) return j;
+                else return (j / prev % 2) * 8 + j / (2 * prev) * prev + j % prev;
+            };
+            const int j = i / Len * 2 * Len + i % Len;
+            v[0][i] = packed(j);
+            v[1][i] = packed(j + Len);
             v[2][i] = (i / Len % 2) * 8 + i / (2 * Len) * Len + i % Len;
             v[3][i] = v[2][i] + 4;
         }
         return v;
     }();
-    #pragma clang loop unroll_count(4)
-    for (int i = 0; i < 128; i += 8) {
-        const int j = i / step * 2 * step + i % step;
-        const auto lo = _mm512_cvtepi32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + j)));
-        const auto hi = _mm512_cvtepi32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + j + step)));
+    #pragma clang loop unroll(full)
+    for (int n = 0; n < 64; n += 8) {
+        const int i = half * 64 + n;
+        const int j = (n / step * 2 * step + n % step) / 8;
+        const auto lo = rows[j], hi = rows[j + step / 8];
         __m512i z, zi, a = lo, b = hi;
         if constexpr (Len < 8) {
             a = _mm512_permutex2var_epi64(lo, _mm512_loadu_si512(idx[0].data()), hi);
@@ -327,34 +334,63 @@ inline void dsa_stage(std::int32_t* dst, const std::int32_t* src) noexcept {
             const auto diff = _mm512_sub_epi64(a, b);
             a = _mm512_add_epi64(a, b);
             b = dsa_mul_ifma(diff, z, zi);
-            if constexpr (Len == 128)
-                a = dsa_mul_ifma(a, _mm512_set1_epi64(zetas[255]), _mm512_set1_epi64(inverses[255]));
         } else {
             const auto m = dsa_mul_ifma(b, z, zi);
             b = _mm512_sub_epi64(a, m);
             a = _mm512_add_epi64(a, m);
         }
         auto u = a, v = b;
-        if constexpr (Len < 8) {
+        if constexpr (Len == (Inverse ? 4 : 1)) {
             u = _mm512_permutex2var_epi64(a, _mm512_loadu_si512(idx[2].data()), b);
             v = _mm512_permutex2var_epi64(a, _mm512_loadu_si512(idx[3].data()), b);
         }
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + j), _mm512_cvtepi64_epi32(u));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + j + step), _mm512_cvtepi64_epi32(v));
+        rows[j] = u;
+        rows[j + step / 8] = v;
     }
 }
 
 template<bool Inverse>
 __attribute__((target("avx512f,avx512ifma")))
 void dsa_ntt_ifma(std::int32_t* dst, const std::int32_t* src) noexcept {
-    dsa_stage<Inverse ? 1 : 128, Inverse>(dst, src);
-    dsa_stage<Inverse ? 2 : 64, Inverse>(dst, dst);
-    dsa_stage<Inverse ? 4 : 32, Inverse>(dst, dst);
-    dsa_stage<Inverse ? 8 : 16, Inverse>(dst, dst);
-    dsa_stage<Inverse ? 16 : 8, Inverse>(dst, dst);
-    dsa_stage<Inverse ? 32 : 4, Inverse>(dst, dst);
-    dsa_stage<Inverse ? 64 : 2, Inverse>(dst, dst);
-    dsa_stage<Inverse ? 128 : 1, Inverse>(dst, dst);
+    // The outermost butterflies span both halves. Keep each independent
+    // 128-coefficient half in widened lanes for the remaining seven layers.
+    auto outer = [](std::int32_t* out, const std::int32_t* in) __attribute__((target("avx512f,avx512ifma"), always_inline)) {
+        for (int i = 0; i < 128; i += 8) {
+            auto a = _mm512_cvtepi32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i)));
+            auto b = _mm512_cvtepi32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(in + i + 128)));
+            if constexpr (Inverse) {
+                const auto d = _mm512_sub_epi64(a, b);
+                a = dsa_mul_ifma(_mm512_add_epi64(a, b), _mm512_set1_epi64(kDsaTbl.inv_zetas[255]),
+                                 _mm512_set1_epi64(kDsaTbl.inv_zetas_qinv[255]));
+                b = dsa_mul_ifma(d, _mm512_set1_epi64(kDsaTbl.inv_zetas[254]),
+                                 _mm512_set1_epi64(kDsaTbl.inv_zetas_qinv[254]));
+            } else {
+                const auto m = dsa_mul_ifma(b, _mm512_set1_epi64(kDsaTbl.zetas[1]), _mm512_set1_epi64(kDsaTbl.zetas_qinv[1]));
+                b = _mm512_sub_epi64(a, m);
+                a = _mm512_add_epi64(a, m);
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), _mm512_cvtepi64_epi32(a));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i + 128), _mm512_cvtepi64_epi32(b));
+        }
+    };
+    if constexpr (!Inverse) outer(dst, src);
+    #pragma clang loop unroll(disable)
+    for (int h = 0; h < 2; ++h) {
+        __m512i rows[16];
+        for (int j = 0; j < 16; ++j)
+            rows[j] = _mm512_cvtepi32_epi64(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                (Inverse ? src : dst) + h * 128 + j * 8)));
+        dsa_stage<Inverse ? 1 : 64, Inverse>(rows, h);
+        dsa_stage<Inverse ? 2 : 32, Inverse>(rows, h);
+        dsa_stage<Inverse ? 4 : 16, Inverse>(rows, h);
+        dsa_stage<8, Inverse>(rows, h);
+        dsa_stage<Inverse ? 16 : 4, Inverse>(rows, h);
+        dsa_stage<Inverse ? 32 : 2, Inverse>(rows, h);
+        dsa_stage<Inverse ? 64 : 1, Inverse>(rows, h);
+        for (int j = 0; j < 16; ++j)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + h * 128 + j * 8), _mm512_cvtepi64_epi32(rows[j]));
+    }
+    if constexpr (Inverse) outer(dst, dst);
 }
 #endif
 
