@@ -553,6 +553,31 @@ void test_low_level_primitives_and_crypto() {
                 }
             }
         }
+        // Exercise exact input and output bounds across SIMD block transitions.
+        require(page > 128, "Base64 guard page size");
+        for (std::size_t quads = 1; quads <= 32; ++quads) {
+            const std::size_t in_size = quads * 4;
+            const std::size_t out_size = quads * 3;
+            const std::string input(in_size, 'A');
+            for (bool url_safe : {false, true}) {
+                for (bool at_end : {false, true}) {
+                    auto* p = middle + (at_end ? page - in_size : 0);
+                    std::memcpy(p, input.data(), in_size);
+                    std::vector<std::uint8_t> out(out_size, 0xff);
+                    std::size_t out_len = 0;
+                    const std::string_view guarded_input(reinterpret_cast<const char*>(p), in_size);
+                    check(base64_decode_into(guarded_input, out, out_len, url_safe, false) &&
+                        out_len == out_size && std::all_of(out.begin(), out.end(), [](auto b) { return b == 0; }),
+                        "Base64 guarded input decode");
+                    p = middle + (at_end ? page - out_size : 0);
+                    std::fill_n(p, out_size, 0xff);
+                    out_len = 0;
+                    check(base64_decode_into(input, std::span<std::uint8_t>(p, out_size), out_len, url_safe, false) &&
+                        out_len == out_size && std::all_of(p, p + out_size, [](auto b) { return b == 0; }),
+                        "Base64 guarded output decode");
+                }
+            }
+        }
     }
     #endif
 
