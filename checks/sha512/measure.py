@@ -7,7 +7,7 @@ def sub(s,start,end):
     i=s.index(start)
     return s[i:s.index(end,i)]
 old=read("20fda3cb1dfdea330da410ec4a3932ab48da97c7")
-new=read("917e5b32c3d68b100fae33d1b8893d59c3497f18")
+new=read("658ebe839bec9c61215904e53e57d12dbe386827")
 code="""#include <immintrin.h>
 #include <cpuid.h>
 #include <array>
