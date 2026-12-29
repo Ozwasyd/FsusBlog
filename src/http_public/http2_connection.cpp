@@ -1111,11 +1111,9 @@ std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, s
                                             FileReaderRef read_file) {
     if (!begun_ || stopped_) return std::nullopt;
     if (max_frames == 0 || send_ready_ == 0 || send_credit_ <= 0) return 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
+// The reactor owns the connection for this complete sweep. Retain the
+    // established ARM64 local-credit path on x86 as well.
     constexpr bool local_credit = true;
-#else
-    constexpr bool local_credit = false;
-#endif
     auto remaining_credit = send_credit_;
     auto& credit = local_credit ? remaining_credit : send_credit_;
     const auto start = cursor_;
