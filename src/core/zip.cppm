@@ -17,6 +17,13 @@ export namespace fsus::zip {
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> zlib_decompress(
     std::span<const std::uint8_t> compressed,
     std::size_t max_output_bytes = 64 * 1024 * 1024);
+// Returns exclusive ownership of exactly the requested validated output bytes,
+// or null on malformed input, checksum, size mismatch or output-limit violation.
+// Large results retain the inflater's allocation; TLS storage never escapes.
+[[nodiscard]] std::unique_ptr<const std::uint8_t[]> zlib_decompress_exact(
+    std::span<const std::uint8_t> compressed,
+    std::size_t expected_output_bytes,
+    std::size_t max_output_bytes);
 
 [[nodiscard]] std::vector<std::uint8_t> gzip_compress(std::span<const std::uint8_t> input, int level = 6);
 // Uses the same LZ77 search and chooses the cheaper Huffman encoding for each bounded block.

@@ -214,8 +214,8 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
     const std::size_t stride = (static_cast<std::size_t>(width) * bits_per_pixel + 7) / 8;
     const std::size_t raw_expected = static_cast<std::size_t>(height) * (1 + stride);
 
-    auto raw = zip::zlib_decompress(idat_span, raw_expected + 16);
-    if (!raw || raw->size() != raw_expected) return std::nullopt;
+    auto raw = zip::zlib_decompress_exact(idat_span, raw_expected, raw_expected + 16);
+    if (!raw) return std::nullopt;
 
     const bool direct_rgba8 = (bit_depth == 8 && color_type == 6);
     std::vector<std::uint8_t> cur_row(direct_rgba8 ? 0 : stride, 0);
@@ -223,7 +223,7 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
     RgbaBitmap bmp{width, height, std::vector<std::uint8_t>(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4)};
 
     for (int y = 0; y < height; ++y) {
-        const std::uint8_t* src = raw->data() + static_cast<std::size_t>(y) * (1 + stride);
+        const std::uint8_t* src = raw.get() + static_cast<std::size_t>(y) * (1 + stride);
         std::uint8_t filter = src[0];
         const std::uint8_t* fdata = src + 1;
         std::uint8_t* dst = bmp.pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4;

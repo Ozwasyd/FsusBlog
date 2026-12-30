@@ -2438,22 +2438,51 @@ std::vector<std::uint8_t> zlib_compress(std::span<const std::uint8_t> input, int
     return out;
 }
 
+namespace {
+
+[[gnu::always_inline]] inline bool checked_zlib_inflate(
+    std::span<const std::uint8_t> compressed,
+    std::size_t max_output_bytes,
+    RawInflateBuf& out) {
+    if (compressed.size() < 6) return false;
+    std::uint8_t cmf = compressed[0];
+    std::uint8_t flg = compressed[1];
+    if ((cmf & 0x0Fu) != 8u || ((cmf >> 4) > 7u)) return false;
+    if ((((static_cast<std::uint16_t>(cmf) << 8) | flg) % 31u) != 0u) return false;
+    if ((flg & 0x20u) != 0u) return false; // preset dictionary not allowed
+    if (!inflate_raw_into_buf(compressed.subspan(2, compressed.size() - 6), max_output_bytes, out)) {
+        return false;
+    }
+    const std::uint32_t expected_adler = read_u32_be(compressed.data() + compressed.size() - 4);
+    return adler32(std::span<const std::uint8_t>(out.data, out.len)) == expected_adler;
+}
+
+} // namespace
+
 std::optional<std::vector<std::uint8_t>> zlib_decompress(
     std::span<const std::uint8_t> compressed,
     std::size_t max_output_bytes) {
-    if (compressed.size() < 6) return std::nullopt;
-    std::uint8_t cmf = compressed[0];
-    std::uint8_t flg = compressed[1];
-    if ((cmf & 0x0Fu) != 8u || ((cmf >> 4) > 7u)) return std::nullopt;
-    if ((((static_cast<std::uint16_t>(cmf) << 8) | flg) % 31u) != 0u) return std::nullopt;
-    if ((flg & 0x20u) != 0u) return std::nullopt; // preset dictionary not allowed
     RawInflateBuf out;
-    if (!inflate_raw_into_buf(compressed.subspan(2, compressed.size() - 6), max_output_bytes, out)) {
-        return std::nullopt;
-    }
-    const std::uint32_t expected_adler = read_u32_be(compressed.data() + compressed.size() - 4);
-    if (adler32(std::span<const std::uint8_t>(out.data, out.len)) != expected_adler) return std::nullopt;
+    if (!checked_zlib_inflate(compressed, max_output_bytes, out)) return std::nullopt;
     return std::vector<std::uint8_t>(out.data, out.data + out.len);
+}
+
+std::unique_ptr<const std::uint8_t[]> zlib_decompress_exact(
+    std::span<const std::uint8_t> compressed,
+    std::size_t expected_output_bytes,
+    std::size_t max_output_bytes) {
+    if (expected_output_bytes > max_output_bytes) return {};
+    RawInflateBuf out;
+    // Retain the ordinary input-derived allocation hint and bounded growth;
+    // do not allocate the full untrusted declared size before inflating.
+    if (!checked_zlib_inflate(compressed, max_output_bytes, out) ||
+        out.len != expected_output_bytes) return {};
+    // Heap storage is already owned by this invocation. Only TLS-backed
+    // output must be copied to survive future decompression on this thread.
+    if (out.heap) return std::move(out.heap);
+    auto exact = std::make_unique_for_overwrite<std::uint8_t[]>(std::max(expected_output_bytes, 1uz));
+    if (expected_output_bytes != 0) std::memcpy(exact.get(), out.data, expected_output_bytes);
+    return exact;
 }
 
 namespace {
