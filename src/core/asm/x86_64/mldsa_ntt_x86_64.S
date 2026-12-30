@@ -299,6 +299,85 @@ L_avx2_dsa_ntt_out_p1:
     jmp     L_avx2_dsa_ntt_p2_entry
 
 // -----------------------------------------------------------------------------
+// void fsus_mldsa_pointwise_invntt_avx2(
+//     int32_t out[256], const int32_t a[256], const int32_t c[256], const int32_t* inv_zetas)
+//   rdi = out, rsi = a, rdx = c, rcx = inv_zetas
+//   Fuses 8-wide Montgomery pointwise products into the InvNTT len=1/2/4 head.
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_pointwise_invntt_avx2)
+SYM(fsus_mldsa_pointwise_invntt_avx2):
+    vpbroadcastd L_dsa_q(%rip), %ymm15
+    vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    movq    %rdi, %r11
+    movq    %rcx, %r8
+    xorq    %r10, %r10
+L_avx2_dsa_pw_intt_head:
+    movq    %r10, %rax
+    shlq    $6, %rax
+    vmovdqu (%rsi, %rax), %ymm0
+    vmovdqu 32(%rsi, %rax), %ymm1
+    vmovdqu (%rdx, %rax), %ymm2
+    vmovdqu 32(%rdx, %rax), %ymm3
+    AVX2_DSA_MONTMUL %ymm0, %ymm0, %ymm2
+    AVX2_DSA_MONTMUL %ymm1, %ymm1, %ymm3
+
+    vpshufd $0xD8, %ymm0, %ymm6
+    vpshufd $0xD8, %ymm1, %ymm7
+    vpunpcklqdq %ymm7, %ymm6, %ymm4
+    vpunpckhqdq %ymm7, %ymm6, %ymm5
+    movq    %r10, %rcx
+    shlq    $5, %rcx
+    vmovdqu (%r8, %rcx), %xmm6
+    vmovdqu 16(%r8, %rcx), %xmm7
+    vpunpcklqdq %xmm7, %xmm6, %xmm9
+    vpunpckhqdq %xmm7, %xmm6, %xmm8
+    vinserti128 $1, %xmm8, %ymm9, %ymm9
+    vpsubd  %ymm5, %ymm4, %ymm2
+    vpaddd  %ymm5, %ymm4, %ymm4
+    AVX2_DSA_MONTMUL %ymm5, %ymm2, %ymm9
+    vpunpcklqdq %ymm5, %ymm4, %ymm6
+    vpunpckhqdq %ymm5, %ymm4, %ymm7
+    vpshufd $0xD8, %ymm6, %ymm0
+    vpshufd $0xD8, %ymm7, %ymm1
+
+    vpunpcklqdq %ymm1, %ymm0, %ymm4
+    vpunpckhqdq %ymm1, %ymm0, %ymm5
+    movq    %r10, %rcx
+    shlq    $4, %rcx
+    vmovdqu 512(%r8, %rcx), %xmm6
+    vpshufd $0xA0, %xmm6, %xmm7
+    vpshufd $0xF5, %xmm6, %xmm8
+    vinserti128 $1, %xmm8, %ymm7, %ymm9
+    vpsubd  %ymm5, %ymm4, %ymm2
+    vpaddd  %ymm5, %ymm4, %ymm4
+    AVX2_DSA_MONTMUL %ymm5, %ymm2, %ymm9
+    vpunpcklqdq %ymm5, %ymm4, %ymm0
+    vpunpckhqdq %ymm5, %ymm4, %ymm1
+
+    vperm2i128 $0x20, %ymm1, %ymm0, %ymm4
+    vperm2i128 $0x31, %ymm1, %ymm0, %ymm5
+    vpbroadcastd 768(%r8, %r10, 8), %xmm9
+    vpbroadcastd 772(%r8, %r10, 8), %xmm6
+    vinserti128  $1, %xmm6, %ymm9, %ymm9
+    vpsubd  %ymm5, %ymm4, %ymm2
+    vpaddd  %ymm5, %ymm4, %ymm4
+    AVX2_DSA_MONTMUL %ymm5, %ymm2, %ymm9
+    vperm2i128 $0x20, %ymm5, %ymm4, %ymm0
+    vperm2i128 $0x31, %ymm5, %ymm4, %ymm1
+
+    vmovdqu %ymm0, (%r11, %rax)
+    vmovdqu %ymm1, 32(%r11, %rax)
+    incq    %r10
+    cmpq    $16, %r10
+    jne     L_avx2_dsa_pw_intt_head
+
+    movq    %r11, %rdi
+    movq    %r8, %rsi
+    xorq    %r8, %r8
+    jmp     L_avx2_dsa_intt_p2
+
+// -----------------------------------------------------------------------------
 // void fsus_mldsa_invntt_avx2(int32_t a[256], const int32_t* inv_zetas)
 //   inv_zetas[0..254] = -zetas[255..1], inv_zetas[255] = 41978
 // -----------------------------------------------------------------------------

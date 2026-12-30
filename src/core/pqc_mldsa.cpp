@@ -110,6 +110,9 @@ extern "C" void fsus_keccak_f1600_x8_avx512(std::uint64_t state_x8[200]) noexcep
 extern "C" void fsus_mldsa_ntt_avx2(std::int32_t a[256], const std::int32_t* zetas) noexcept;
 extern "C" void fsus_mldsa_ntt_out_avx2(std::int32_t dst[256], const std::int32_t src[256], const std::int32_t* zetas) noexcept;
 extern "C" void fsus_mldsa_invntt_avx2(std::int32_t a[256], const std::int32_t* inv_zetas) noexcept;
+extern "C" void fsus_mldsa_pointwise_invntt_avx2(
+    std::int32_t out[256], const std::int32_t a[256], const std::int32_t c[256],
+    const std::int32_t* inv_zetas) noexcept;
 extern "C" void fsus_mldsa_pointwise_acc_avx2(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], int acc) noexcept;
 extern "C" void fsus_mldsa_polyvec_dot5_avx2(std::int32_t r[256], const std::int32_t a[5][256], const std::int32_t b[5][256]) noexcept;
 extern "C" void fsus_mldsa_polyvec_dot5_x2_avx2(
@@ -561,6 +564,12 @@ inline void dsa_poly_ntt_with_qinv(std::int32_t a[256], std::int32_t a_qinv[256]
 #if defined(__aarch64__)
     fsus_mldsa_pointwise_c_invntt_arm64(out, a, c, c_qinv, kDsaTbl.inv_zetas.data(), kDsaTbl.inv_zetas_qinv.data());
 #else
+#if defined(__x86_64__)
+    if (dsa_x86_has_avx2() && !dsa_has_ifma()) [[likely]] {
+        fsus_mldsa_pointwise_invntt_avx2(out, a, c, kDsaTbl.inv_zetas.data());
+        return;
+    }
+#endif
     dsa_poly_pointwise_c(out, a, c, c_qinv);
     dsa_poly_invntt(out);
 #endif
