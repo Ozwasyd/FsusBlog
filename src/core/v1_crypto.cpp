@@ -219,23 +219,24 @@ inline void sse_undiagonalize(__m128i& r1l, __m128i& r1h,
 #endif
 }
 
+alignas(32) constexpr std::uint8_t kBlake2bRotr24Avx2[32] = {
+    3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10,
+    3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10};
+alignas(32) constexpr std::uint8_t kBlake2bRotr16Avx2[32] = {
+    2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9,
+    2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9};
+
 [[nodiscard]] __attribute__((always_inline, target("avx2")))
 inline __m256i blake2b_rotr32_avx2(__m256i x) noexcept {
     return _mm256_shuffle_epi32(x, _MM_SHUFFLE(2, 3, 0, 1));
 }
 [[nodiscard]] __attribute__((always_inline, target("avx2")))
 inline __m256i blake2b_rotr24_avx2(__m256i x) noexcept {
-    const __m256i m = _mm256_setr_epi8(
-        3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10,
-        3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10);
-    return _mm256_shuffle_epi8(x, m);
+    return _mm256_shuffle_epi8(x, _mm256_load_si256(reinterpret_cast<const __m256i*>(kBlake2bRotr24Avx2)));
 }
 [[nodiscard]] __attribute__((always_inline, target("avx2")))
 inline __m256i blake2b_rotr16_avx2(__m256i x) noexcept {
-    const __m256i m = _mm256_setr_epi8(
-        2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9,
-        2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9);
-    return _mm256_shuffle_epi8(x, m);
+    return _mm256_shuffle_epi8(x, _mm256_load_si256(reinterpret_cast<const __m256i*>(kBlake2bRotr16Avx2)));
 }
 [[nodiscard]] __attribute__((always_inline, target("avx2")))
 inline __m256i blake2b_rotr63_avx2(__m256i x) noexcept {
@@ -312,9 +313,9 @@ inline void blake2b_avx2_zeroupper() noexcept {
     _mm256_zeroupper();
 }
 
-__attribute__((target("avx2")))
-void blake2b_compress_avx2(std::array<std::uint64_t, 8>& h, const std::uint8_t block[128],
-                           u128 t, bool last) noexcept {
+__attribute__((always_inline, target("avx2")))
+inline void blake2b_compress_avx2_inline(std::array<std::uint64_t, 8>& h, const std::uint8_t block[128],
+                                         u128 t, bool last) noexcept {
     const __m128i mv[8] = {
         _mm_loadu_si128(reinterpret_cast<const __m128i*>(block)),
         _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16)),
@@ -350,6 +351,12 @@ void blake2b_compress_avx2(std::array<std::uint64_t, 8>& h, const std::uint8_t b
     const __m256i h1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&h[4]));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(&h[0]), _mm256_xor_si256(h0, _mm256_xor_si256(r0, r2)));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(&h[4]), _mm256_xor_si256(h1, _mm256_xor_si256(r1, r3)));
+}
+
+__attribute__((target("avx2")))
+void blake2b_compress_avx2(std::array<std::uint64_t, 8>& h, const std::uint8_t block[128],
+                           u128 t, bool last) noexcept {
+    blake2b_compress_avx2_inline(h, block, t, last);
 }
 #endif
 #endif
@@ -1196,10 +1203,92 @@ inline void argon2_g_into(
 #endif
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+__attribute__((target("avx2")))
+void blake2b_into_avx2(std::uint8_t* out, std::size_t out_len,
+                       std::span<const std::uint8_t> data,
+                       std::span<const std::uint8_t> key) noexcept {
+    std::array<std::uint64_t, 8> h = kBlake2bIv;
+    h[0] ^= 0x01010000ULL ^ (static_cast<std::uint64_t>(key.size()) << 8) ^ static_cast<std::uint64_t>(out_len);
+    std::uint8_t buf[128] = {};
+    std::size_t buf_len = 0;
+    u128 t = 0;
+    struct Feed {
+        std::array<std::uint64_t, 8>& h;
+        std::uint8_t* buf;
+        std::size_t& buf_len;
+        u128& t;
+        __attribute__((target("avx2")))
+        void operator()(std::span<const std::uint8_t> chunk) noexcept {
+            std::size_t off = 0;
+            if (buf_len > 0 && buf_len < 128) {
+                const std::size_t take = std::min<std::size_t>(128 - buf_len, chunk.size());
+                std::memcpy(buf + buf_len, chunk.data(), take);
+                buf_len += take;
+                off += take;
+            }
+            while (off < chunk.size()) {
+                if (buf_len == 128) {
+                    t += 128;
+                    blake2b_compress_avx2_inline(h, buf, t, false);
+                    buf_len = 0;
+                }
+                if (chunk.size() - off > 128) {
+                    t += 128;
+                    blake2b_compress_avx2_inline(h, chunk.data() + off, t, false);
+                    off += 128;
+                } else {
+                    const std::size_t take = chunk.size() - off;
+                    std::memcpy(buf, chunk.data() + off, take);
+                    buf_len = take;
+                    off += take;
+                }
+            }
+        }
+    } feed{h, buf, buf_len, t};
+    if (!key.empty()) {
+        std::uint8_t kb[128] = {};
+        std::memcpy(kb, key.data(), key.size());
+        feed(kb);
+    }
+    feed(data);
+    t += buf_len;
+    if (buf_len < 128) std::memset(buf + buf_len, 0, 128 - buf_len);
+    blake2b_compress_avx2_inline(h, buf, t, true);
+    blake2b_avx2_zeroupper();
+    std::uint8_t raw[64];
+    for (int i = 0; i < 8; ++i) write_le64(raw + i * 8, h[i]);
+    std::memcpy(out, raw, out_len);
+}
+
+__attribute__((target("avx2")))
+inline void blake2b_64_into_avx2(std::uint8_t* out, std::size_t out_len, const std::uint8_t in[64]) noexcept {
+    std::array<std::uint64_t, 8> h = kBlake2bIv;
+    h[0] ^= 0x01010000ULL ^ static_cast<std::uint64_t>(out_len);
+    alignas(16) std::uint8_t blk[128] = {};
+    std::memcpy(blk, in, 64);
+    blake2b_compress_avx2_inline(h, blk, 64, true);
+    blake2b_avx2_zeroupper();
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(out, h.data(), out_len);
+    } else {
+        std::uint8_t raw[64];
+        for (int i = 0; i < 8; ++i) write_le64(raw + i * 8, h[i]);
+        std::memcpy(out, raw, out_len);
+    }
+}
+#endif
+
 // Stack-only internal BLAKE2b digest into caller buffer (zero heap allocations for Argon2id H')
 void blake2b_into(std::uint8_t* out, std::size_t out_len,
                   std::span<const std::uint8_t> data,
                   std::span<const std::uint8_t> key = {}) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+    if (blake2b_x86_has_avx2()) {
+        blake2b_into_avx2(out, out_len, data, key);
+        return;
+    }
+#endif
     std::array<std::uint64_t, 8> h = kBlake2bIv;
     h[0] ^= 0x01010000ULL ^ (static_cast<std::uint64_t>(key.size()) << 8) ^ static_cast<std::uint64_t>(out_len);
     std::uint8_t buf[128] = {};
@@ -1240,23 +1329,23 @@ void blake2b_into(std::uint8_t* out, std::size_t out_len,
     t += buf_len;
     if (buf_len < 128) std::memset(buf + buf_len, 0, 128 - buf_len);
     blake2b_compress(h, buf, t, true);
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-    if (blake2b_x86_has_avx2()) blake2b_avx2_zeroupper();
-#endif
     std::uint8_t raw[64];
     for (int i = 0; i < 8; ++i) write_le64(raw + i * 8, h[i]);
     std::memcpy(out, raw, out_len);
 }
 
 inline void blake2b_64_into(std::uint8_t* out, std::size_t out_len, const std::uint8_t in[64]) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+    if (blake2b_x86_has_avx2()) {
+        blake2b_64_into_avx2(out, out_len, in);
+        return;
+    }
+#endif
     std::array<std::uint64_t, 8> h = kBlake2bIv;
     h[0] ^= 0x01010000ULL ^ static_cast<std::uint64_t>(out_len);
     alignas(16) std::uint8_t blk[128] = {};
     std::memcpy(blk, in, 64);
     blake2b_compress(h, blk, 64, true);
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-    if (blake2b_x86_has_avx2()) blake2b_avx2_zeroupper();
-#endif
     if constexpr (std::endian::native == std::endian::little) {
         std::memcpy(out, h.data(), out_len);
     } else {
