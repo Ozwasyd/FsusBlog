@@ -4667,6 +4667,43 @@ std::vector<std::uint8_t> encode_lossless_webp(const RgbaBitmap& bmp) {
                 const auto order = _mm256_broadcastsi128_si256(Alpha
                     ? _mm_setr_epi8(1,0,2,3,5,4,6,7,9,8,10,11,13,12,14,15)
                     : _mm_setr_epi8(1,0,2,5,4,6,9,8,10,13,12,14,-1,-1,-1,-1));
+                if constexpr (!Alpha) {
+                    if (shift == 4) [[likely]] {
+                        // Each transformed group of eight pixels holds 24 useful bytes.
+                        // Join two groups in registers, and propagate the pending nibble
+                        // from the preceding byte without staging a 48-byte stack buffer.
+                        auto transform = [&](const std::uint8_t* p) __attribute__((target("avx2"), always_inline)) {
+                            const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+                            const auto grb = _mm256_shuffle_epi8(_mm256_sub_epi8(v, _mm256_shuffle_epi8(v, green)), order);
+                            const auto bits = _mm256_shuffle_epi8(high, grb & mask) |
+                                              _mm256_shuffle_epi8(low, _mm256_srli_epi16(grb, 4) & mask);
+                            return _mm256_permutevar8x32_epi32(bits, _mm256_setr_epi32(0,1,2,4,5,6,3,7));
+                        };
+                        auto shift_nibbles = [](__m128i prev, __m128i bits) noexcept {
+                            const auto pred = _mm_alignr_epi8(bits, prev, 15);
+                            return _mm_or_si128(_mm_and_si128(_mm_slli_epi16(bits, 4), _mm_set1_epi8(static_cast<char>(0xF0))),
+                                               _mm_and_si128(_mm_srli_epi16(pred, 4), _mm_set1_epi8(0x0F)));
+                        };
+                        auto prev = _mm_set1_epi8(static_cast<char>(acc << 4));
+                        for (; i + 16 <= num_px; i += 16) {
+                            const auto a = transform(src + i * 4);
+                            const auto b = transform(src + i * 4 + 32);
+                            const auto a0 = _mm256_castsi256_si128(a);
+                            const auto a1 = _mm256_extracti128_si256(a, 1);
+                            const auto b0 = _mm256_castsi256_si128(b);
+                            const auto b1 = _mm256_extracti128_si256(b, 1);
+                            const auto mid = _mm_unpacklo_epi64(a1, b0);
+                            const auto last = _mm_alignr_epi8(b1, b0, 8);
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), shift_nibbles(prev, a0));
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16), shift_nibbles(a0, mid));
+                            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32), shift_nibbles(mid, last));
+                            dst += 48;
+                            prev = last;
+                        }
+                        acc = static_cast<std::uint64_t>(_mm_extract_epi8(prev, 15)) >> 4;
+                        return;
+                    }
+                }
                 for (; i + 16 <= num_px; i += 16) {
                     alignas(32) std::uint8_t block[64];
                     for (int j = 0; j < 2; ++j) {

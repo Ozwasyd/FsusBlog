@@ -21,6 +21,41 @@ using fsus::test::require;
 
 namespace {
 
+void test_vp8l_stream_parity() {
+    // Frozen against the pre-SIMD-carry encoder: every tail length across
+    // multiple 16-pixel groups, both alpha modes and two pixel distributions.
+    crypto::Sha384 stream_hash;
+    for (bool alpha : {false, true}) {
+        for (bool random : {false, true}) {
+            for (int width = 1; width <= 96; ++width) {
+                image::RgbaBitmap bmp{width, 1, std::vector<std::uint8_t>(static_cast<std::size_t>(width) * 4)};
+                std::uint32_t state = 0x12345678u;
+                for (std::size_t i = 0; i < bmp.pixels.size(); ++i) {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    bmp.pixels[i] = (i % 4 == 3 && !alpha) ? 255 :
+                        static_cast<std::uint8_t>(random ? state : (i * 17 + i / 13));
+                }
+                if (alpha) bmp.pixels[3] = 23;
+                const auto encoded = image::encode_lossless_webp(bmp);
+                const auto decoded = image::decode_static_webp(encoded);
+                require(decoded && decoded->pixels == bmp.pixels, "VP8L exact pixel round trip");
+                const auto norm = image::normalize_media_image("candidate.webp", image::MediaFormat::Webp, encoded);
+                check(norm.bytes == encoded && norm.content_hash == crypto::Sha384::hash(encoded),
+                      "VP8L media normalization preserves the complete byte stream and content digest");
+                stream_hash.update(encoded);
+                stream_hash.update(norm.request_hash);
+                stream_hash.update(norm.content_hash);
+            }
+        }
+    }
+    std::string digest;
+    for (auto b : stream_hash.finalize()) digest += std::format("{:02x}", b);
+    check(digest == "6134b47f329ffb282921f9170092d7585d5e7da3fb0bec83bbbc01056cef5089df373a4e8d3439f68e12b16a2998fe38",
+          "VP8L opaque and alpha byte streams, normalization and SHA-384 digests match the original encoder");
+}
+
 void test_zip_and_image_and_js() {
     std::string sample;
     for (int i = 0; i < 200; ++i) sample += "FsusBlogV3-FastDEFLATE-Level1-And-Level6-Test! ";
@@ -2365,6 +2400,7 @@ void test_phase50_crypto_vm_zip_image() {
 
 // Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
 
+const fsus::test::Registrar reg_vp8l_stream{"engines", "vp8l_stream_parity", fsus::test::Tier::Fast, test_vp8l_stream_parity};
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
 const fsus::test::Registrar reg_huffman{"engines", "fixed_huffman_parity", fsus::test::Tier::Fast, test_fixed_huffman_packing_parity};
 const fsus::test::Registrar reg_adaptive_huffman{"engines", "adaptive_huffman_roundtrip", fsus::test::Tier::Fast, test_adaptive_huffman_roundtrip};
