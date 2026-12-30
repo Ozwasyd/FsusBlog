@@ -115,8 +115,12 @@ export function startReaderComments({ coordinate, section, locale, session, init
     return script.href
   }
 
-  function warmEditor(reason: 'hover' | 'focus' | 'idle') {
-    if (!editorSpeculationAllowed || opening || mounted || editorAssets || !deferredScript || !canWarm() ||
+  async function warmEditor(reason: 'hover' | 'focus' | 'idle') {
+    // Guests cannot activate the editor until signing in. Do not download it
+    // speculatively for them, or delay reader readiness while authority resolves.
+    const current = await session.catch(() => null)
+    if (!current || current.expiresAt <= Date.now() ||
+        !editorSpeculationAllowed || opening || mounted || editorAssets || !deferredScript || !canWarm() ||
         !document.createElement('link').relList.supports('modulepreload')) return
     const script = nextEditorScript()
     const links = [resourceLink(script, 'modulepreload'), ...deferredStyles.map(href => resourceLink(href, 'preload'))]

@@ -123,6 +123,8 @@ def main() -> None:
     mode.add_argument("--editor-only", action="store_true", help="Measure the editor on the cover-free article")
     parser.add_argument("--optimized-only", action="store_true", help="Compare the pilot and optimized builds after legacy calibration")
     parser.add_argument("--idle-profile", action="store_true", help="Measure editor readiness, idle warming and click feedback")
+    parser.add_argument("--guest-editor-cold", action="store_true",
+                        help="Compare an already-prewarming pilot with a candidate that skips guest prewarming.")
     parser.add_argument("--proof", action="store_true", help="Also verify the counted dwell receipt through Chromium")
     parser.add_argument("--output", type=pathlib.Path, required=True)
     args = parser.parse_args()
@@ -132,6 +134,8 @@ def main() -> None:
         parser.error("--optimized-only requires an optimized build.")
     if args.idle_profile and not args.optimized_only:
         parser.error("--idle-profile measures two pilot builds and requires --optimized-only.")
+    if args.guest_editor_cold and not args.idle_profile:
+        parser.error("--guest-editor-cold requires --idle-profile.")
     if not args.output.is_absolute():
         args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -159,6 +163,7 @@ def main() -> None:
             })
             job = dict(**variant, pilot=is_pilot, optimized=variant is args.optimized, pair=pair, trial=trial, limb=limb,
                        origin=stack.origin, article=article, title=title, cover=image, cookies=list(jar.items()),
+                       guestEditorComparison=args.guest_editor_cold,
                        throttled=args.throttled, readOnly=args.read_only, editorOnly=args.editor_only, proof=args.proof and pair != "calibration" and trial == 0 and not image,
                        output=str(args.output))
             total_query = f"SELECT COALESCE((SELECT views FROM public.article_read_total WHERE article_id = {article}), 0)"
