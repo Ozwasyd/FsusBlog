@@ -1,0 +1,64 @@
+name: HTTP1 Cookie reuse diagnostics
+on:
+  push:
+    branches: ['diag/h1-cookie-scan-ab']
+permissions:
+  contents: read
+jobs:
+  x86-paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install production CI native toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev
+          clang++-19 --version
+          lscpu
+          uname -a
+      - name: Build baseline and candidate in the same runner
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+          LIBCXX_DIR: /usr/lib/llvm-19/lib
+        run: |
+          set -euo pipefail
+          cp tests/bench/h1_cookie_probe.cpp "$RUNNER_TEMP/h1_cookie_probe.cpp"
+          git checkout --detach e4bc46e7b76ccec59d011ceb34d22be1aa5b7618
+          git rev-parse HEAD
+          cp "$RUNNER_TEMP/h1_cookie_probe.cpp" tests/bench/native_microbench.cpp
+          python3 tools/build.py --targets bench --native -j 4
+          cp build/bin/fsusblog-bench-native "$RUNNER_TEMP/h1-A"
+          git checkout e46c7d00d4d80e4e4520c6eea8267c61f5412c65 -- src/http_public/http_engine.cpp tests/native/integration/test_http1_http2_live.cpp
+          git diff --cached --stat
+          python3 tools/build.py --targets bench,native-tests --native -j 4
+          cp build/bin/fsusblog-bench-native "$RUNNER_TEMP/h1-B"
+          sha256sum "$RUNNER_TEMP"/h1-{A,B}
+          build/bin/fsusblog-test-native --tier fast --filter http2.integrated_pipeline --filter http1.wave4_smuggling_and_boundaries
+          for mode in 0 1 2 3 4 5; do
+            "$RUNNER_TEMP/h1-A" "$mode" 8 1
+            "$RUNNER_TEMP/h1-B" "$mode" 8 1
+          done
+      - name: Screen actual TCP Cookie paths with A-A and bracketed A-B pairs
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for mode in 0 1 2 3 4; do
+            for label in A A A B B A; do
+              echo "screen build=$label mode=$mode depth=8"
+              "./h1-$label" "$mode" 8 10
+            done
+          done
+      - name: Sustained actual TCP mixed Cookie workload
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for depth in 1 8; do
+            for label in A A A B B A; do
+              echo "mixed build=$label mode=5 depth=$depth"
+              "./h1-$label" 5 "$depth" 60
+            done
+          done
