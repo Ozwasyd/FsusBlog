@@ -26,13 +26,23 @@ bool valid_text_avx2(std::string_view text, ByteRule rule) noexcept {
         auto bad = _mm256_cmpeq_epi8(_mm256_max_epu8(v, limit), limit) | _mm256_cmpeq_epi8(v, del);
         if (rule == ByteRule::FieldValue) bad &= ~_mm256_cmpeq_epi8(v, _mm256_set1_epi8('\t'));
         if (rule == ByteRule::Path) bad |= _mm256_cmpeq_epi8(v, _mm256_set1_epi8('#'));
-        if (_mm256_movemask_epi8(bad)) return false;
+        if (_mm256_movemask_epi8(bad)) {
+            _mm256_zeroupper();
+            return false;
+        }
         text.remove_prefix(32);
     }
     for (unsigned char c : text) {
-        if (c == 0x7f || (c < 0x20 && !(rule == ByteRule::FieldValue && c == '\t'))) return false;
-        if (rule == ByteRule::Path && (c == ' ' || c == '#')) return false;
+        if (c == 0x7f || (c < 0x20 && !(rule == ByteRule::FieldValue && c == '\t'))) {
+            _mm256_zeroupper();
+            return false;
+        }
+        if (rule == ByteRule::Path && (c == ' ' || c == '#')) {
+            _mm256_zeroupper();
+            return false;
+        }
     }
+    _mm256_zeroupper();
     return true;
 }
 #endif

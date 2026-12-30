@@ -2028,9 +2028,14 @@ bool is_valid_h1_token_avx2(std::string_view s) noexcept {
         const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
         const auto lo = _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v, mask));
         const auto hi = _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask));
-        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), _mm256_setzero_si256()))) return false;
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), _mm256_setzero_si256()))) {
+            _mm256_zeroupper();
+            return false;
+        }
     }
-    return i == s.size() ? i != 0 : is_valid_h1_token(s.substr(i));
+    const bool ok = i == s.size() ? i != 0 : is_valid_h1_token(s.substr(i));
+    _mm256_zeroupper();
+    return ok;
 }
 
 #if !defined(__AVX2__)

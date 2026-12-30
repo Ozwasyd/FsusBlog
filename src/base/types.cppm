@@ -243,9 +243,17 @@ std::size_t find_any_avx2(const char* data, std::size_t pos, std::size_t n, Char
         std::memcpy(&v, data + pos, 32);
         const auto hits = ((v == chars) | ...);
         const auto mask = static_cast<unsigned>(__builtin_ia32_pmovmskb256((Bytes)hits));
-        if (mask) return pos + std::countr_zero(mask);
+        if (mask) {
+            const auto hit = pos + std::countr_zero(mask);
+            __builtin_ia32_vzeroupper();
+            return hit;
+        }
     }
-    for (; pos < n; ++pos) if (((data[pos] == chars) || ...)) return pos;
+    for (; pos < n; ++pos) if (((data[pos] == chars) || ...)) {
+        __builtin_ia32_vzeroupper();
+        return pos;
+    }
+    __builtin_ia32_vzeroupper();
     return n;
 }
 
