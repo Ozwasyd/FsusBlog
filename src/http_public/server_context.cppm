@@ -672,8 +672,8 @@ struct PublicSnapshot {
     std::unordered_map<std::int32_t, std::vector<std::uint8_t>> preencoded_article_detail_aeds;
     std::unordered_map<std::int32_t, std::vector<std::uint8_t>> preencoded_article_html;
     mutable std::shared_ptr<ColdArticleCache> cold_article_cache;
-    // Parallel to articles: neighbor-only related-reading frames served without per-request encode.
-    std::vector<std::vector<std::uint8_t>> preencoded_neighbor_aeds;
+    // Parallel to articles: immutable whole neighbor projection shared only across exact input matches.
+    std::shared_ptr<const std::vector<std::vector<std::uint8_t>>> preencoded_neighbor_aeds;
     // FAS4 search-index pages (200 articles each) served without per-request encode.
     std::vector<std::vector<std::uint8_t>> preencoded_search_index_pages;
 

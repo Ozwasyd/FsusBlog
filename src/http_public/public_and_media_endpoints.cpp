@@ -846,8 +846,9 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             if (neigh_sv != "1") return make_fast_aeds_error(req, 400, "Invalid neighbors selector.");
             if (!has_pub) return make_fast_aeds_error(req, 400, "Neighbors require a publication coordinate.");
             http::Response resp;
-            if (idx < snap->preencoded_neighbor_aeds.size() && !snap->preencoded_neighbor_aeds[idx].empty()) {
-                resp = make_aeds_borrowed(req, guard, snap->preencoded_neighbor_aeds[idx]);
+            if (const auto& frames = snap->preencoded_neighbor_aeds;
+                frames && idx < frames->size() && !(*frames)[idx].empty()) {
+                resp = make_aeds_borrowed(req, guard, (*frames)[idx]);
             } else {
                 resp = http::Response::aeds_owned(encode_reading({}, false));
             }
