@@ -582,6 +582,11 @@ inline void dsa_poly_ntt_with_qinv(std::int32_t a[256], std::int32_t a_qinv[256]
         dsa_ntt_ifma<true>(out, out);
         return;
     }
+    if (dsa_x86_has_avx512f()) {
+        dsa_poly_pointwise_c(out, a, c, c_qinv);
+        dsa_poly_invntt(out);
+        return;
+    }
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_pointwise_invntt_avx2(out, a, c, kDsaTbl.inv_zetas.data());
         return;
@@ -592,12 +597,126 @@ inline void dsa_poly_ntt_with_qinv(std::int32_t a[256], std::int32_t a_qinv[256]
 #endif
 }
 
+#if defined(__x86_64__)
+[[gnu::target("avx512f")]] inline __m512i dsa_mont_reduce_avx512(__m512i even, __m512i odd) noexcept {
+    const __m512i q = _mm512_set1_epi32(kDsaQ);
+    const __m512i qinv = _mm512_set1_epi32(static_cast<int>(kDsaQInv));
+    const __m512i even_t = _mm512_mul_epi32(even, qinv);
+    const __m512i odd_t = _mm512_mul_epi32(odd, qinv);
+    const __m512i even_r = _mm512_srli_epi64(_mm512_sub_epi64(even, _mm512_mul_epi32(even_t, q)), 32);
+    const __m512i odd_r = _mm512_srli_epi64(_mm512_sub_epi64(odd, _mm512_mul_epi32(odd_t, q)), 32);
+    return _mm512_or_si512(even_r, _mm512_slli_epi64(odd_r, 32));
+}
+
+[[gnu::target("avx512f")]] inline void dsa_dot5_acc_avx512(
+    __m512i& even, __m512i& odd, const std::int32_t* a, const std::int32_t* b) noexcept {
+    const __m512i va = _mm512_loadu_si512(a);
+    const __m512i vb = _mm512_loadu_si512(b);
+    even = _mm512_add_epi64(even, _mm512_mul_epi32(va, vb));
+    odd = _mm512_add_epi64(odd, _mm512_mul_epi32(_mm512_srli_epi64(va, 32), _mm512_srli_epi64(vb, 32)));
+}
+
+[[gnu::target("avx512f"), gnu::noinline]]
+void dsa_polyvec_dot5_avx512(
+    std::int32_t r[256], const std::int32_t a_row[5][256], const std::int32_t b_vec[5][256]) noexcept {
+    for (int i = 0; i < 256; i += 16) {
+        __m512i even = _mm512_setzero_si512();
+        __m512i odd = _mm512_setzero_si512();
+        for (int j = 0; j < 5; ++j) dsa_dot5_acc_avx512(even, odd, a_row[j] + i, b_vec[j] + i);
+        _mm512_storeu_si512(r + i, dsa_mont_reduce_avx512(even, odd));
+    }
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx512f"), gnu::noinline]]
+void dsa_polyvec_dot5_x2_avx512(
+    std::int32_t r0[256], std::int32_t r1[256],
+    const std::int32_t a0[5][256], const std::int32_t a1[5][256],
+    const std::int32_t b_vec[5][256]) noexcept {
+    for (int i = 0; i < 256; i += 16) {
+        __m512i even0 = _mm512_setzero_si512();
+        __m512i odd0 = _mm512_setzero_si512();
+        __m512i even1 = _mm512_setzero_si512();
+        __m512i odd1 = _mm512_setzero_si512();
+        for (int j = 0; j < 5; ++j) {
+            const __m512i vb = _mm512_loadu_si512(b_vec[j] + i);
+            const __m512i vb_odd = _mm512_srli_epi64(vb, 32);
+            const __m512i va0 = _mm512_loadu_si512(a0[j] + i);
+            const __m512i va1 = _mm512_loadu_si512(a1[j] + i);
+            even0 = _mm512_add_epi64(even0, _mm512_mul_epi32(va0, vb));
+            odd0 = _mm512_add_epi64(odd0, _mm512_mul_epi32(_mm512_srli_epi64(va0, 32), vb_odd));
+            even1 = _mm512_add_epi64(even1, _mm512_mul_epi32(va1, vb));
+            odd1 = _mm512_add_epi64(odd1, _mm512_mul_epi32(_mm512_srli_epi64(va1, 32), vb_odd));
+        }
+        _mm512_storeu_si512(r0 + i, dsa_mont_reduce_avx512(even0, odd0));
+        _mm512_storeu_si512(r1 + i, dsa_mont_reduce_avx512(even1, odd1));
+    }
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx512f"), gnu::noinline]]
+void dsa_polyvec_dot5_sub_avx512(
+    std::int32_t r[256], const std::int32_t a_row[5][256], const std::int32_t b_vec[5][256],
+    const std::int32_t c[256], const std::int32_t t1[256]) noexcept {
+    for (int i = 0; i < 256; i += 16) {
+        __m512i even = _mm512_setzero_si512();
+        __m512i odd = _mm512_setzero_si512();
+        for (int j = 0; j < 5; ++j) dsa_dot5_acc_avx512(even, odd, a_row[j] + i, b_vec[j] + i);
+        const __m512i vc = _mm512_loadu_si512(c + i);
+        const __m512i vt = _mm512_loadu_si512(t1 + i);
+        even = _mm512_sub_epi64(even, _mm512_mul_epi32(vc, vt));
+        odd = _mm512_sub_epi64(odd, _mm512_mul_epi32(_mm512_srli_epi64(vc, 32), _mm512_srli_epi64(vt, 32)));
+        _mm512_storeu_si512(r + i, dsa_mont_reduce_avx512(even, odd));
+    }
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx512f"), gnu::noinline]]
+void dsa_polyvec_dot5_sub_x2_avx512(
+    std::int32_t r0[256], std::int32_t r1[256],
+    const std::int32_t a0[5][256], const std::int32_t a1[5][256],
+    const std::int32_t b_vec[5][256], const std::int32_t c[256],
+    const std::int32_t t1_0[256], const std::int32_t t1_1[256]) noexcept {
+    for (int i = 0; i < 256; i += 16) {
+        __m512i even0 = _mm512_setzero_si512();
+        __m512i odd0 = _mm512_setzero_si512();
+        __m512i even1 = _mm512_setzero_si512();
+        __m512i odd1 = _mm512_setzero_si512();
+        for (int j = 0; j < 5; ++j) {
+            const __m512i vb = _mm512_loadu_si512(b_vec[j] + i);
+            const __m512i vb_odd = _mm512_srli_epi64(vb, 32);
+            const __m512i va0 = _mm512_loadu_si512(a0[j] + i);
+            const __m512i va1 = _mm512_loadu_si512(a1[j] + i);
+            even0 = _mm512_add_epi64(even0, _mm512_mul_epi32(va0, vb));
+            odd0 = _mm512_add_epi64(odd0, _mm512_mul_epi32(_mm512_srli_epi64(va0, 32), vb_odd));
+            even1 = _mm512_add_epi64(even1, _mm512_mul_epi32(va1, vb));
+            odd1 = _mm512_add_epi64(odd1, _mm512_mul_epi32(_mm512_srli_epi64(va1, 32), vb_odd));
+        }
+        const __m512i vc = _mm512_loadu_si512(c + i);
+        const __m512i vc_odd = _mm512_srli_epi64(vc, 32);
+        const __m512i vt0 = _mm512_loadu_si512(t1_0 + i);
+        const __m512i vt1 = _mm512_loadu_si512(t1_1 + i);
+        even0 = _mm512_sub_epi64(even0, _mm512_mul_epi32(vc, vt0));
+        odd0 = _mm512_sub_epi64(odd0, _mm512_mul_epi32(vc_odd, _mm512_srli_epi64(vt0, 32)));
+        even1 = _mm512_sub_epi64(even1, _mm512_mul_epi32(vc, vt1));
+        odd1 = _mm512_sub_epi64(odd1, _mm512_mul_epi32(vc_odd, _mm512_srli_epi64(vt1, 32)));
+        _mm512_storeu_si512(r0 + i, dsa_mont_reduce_avx512(even0, odd0));
+        _mm512_storeu_si512(r1 + i, dsa_mont_reduce_avx512(even1, odd1));
+    }
+    _mm256_zeroupper();
+}
+#endif
+
 // Fused 5-way lazy 64-bit dot product: r = mont_reduce(sum_{j=0..4} a_row[j] * b_vec[j]), output in (-q, q)!
 void dsa_polyvec_dot5(std::int32_t r[256], const std::int32_t a_row[5][256], const std::int32_t b_vec[5][256]) noexcept {
 #if defined(__aarch64__)
     fsus_mldsa_polyvec_dot5_arm64(r, a_row, b_vec);
 #else
 #if defined(__x86_64__)
+    if (dsa_x86_has_avx512f()) {
+        dsa_polyvec_dot5_avx512(r, a_row, b_vec);
+        return;
+    }
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_polyvec_dot5_avx2(r, a_row, b_vec);
         return;
@@ -622,6 +741,10 @@ inline void dsa_polyvec_dot5_x2(
     fsus_mldsa_polyvec_dot5_x2_arm64(r0, r1, a0, a1, b_vec);
 #else
 #if defined(__x86_64__)
+    if (dsa_x86_has_avx512f()) {
+        dsa_polyvec_dot5_x2_avx512(r0, r1, a0, a1, b_vec);
+        return;
+    }
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_polyvec_dot5_x2_avx2(r0, r1, a0, a1, b_vec);
         return;
@@ -640,6 +763,10 @@ inline void dsa_polyvec_dot5_x2(
     fsus_mldsa_polyvec_dot5_sub_arm64(r, a_row, b_vec, c, t1);
 #else
 #if defined(__x86_64__)
+    if (dsa_x86_has_avx512f()) {
+        dsa_polyvec_dot5_sub_avx512(r, a_row, b_vec, c, t1);
+        return;
+    }
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_polyvec_dot5_sub_avx2(r, a_row, b_vec, c, t1);
         return;
@@ -666,6 +793,10 @@ inline void dsa_polyvec_dot5_sub_x2(
     fsus_mldsa_polyvec_dot5_sub_x2_arm64(r0, r1, a0, a1, b_vec, c, t1_0, t1_1);
 #else
 #if defined(__x86_64__)
+    if (dsa_x86_has_avx512f()) {
+        dsa_polyvec_dot5_sub_x2_avx512(r0, r1, a0, a1, b_vec, c, t1_0, t1_1);
+        return;
+    }
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_polyvec_dot5_sub_x2_avx2(r0, r1, a0, a1, b_vec, c, t1_0, t1_1);
         return;
@@ -2594,11 +2725,6 @@ bool MlDsa65SigningContext::sign_internal(
                 dsa_freeze_decompose_pack_w1(scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128);
                 dsa_ntt_ifma<true>(scr.w_tmp[1], scr.w_tmp[1]);
                 dsa_freeze_decompose_pack_w1(scr.w_tmp[1], scr.w0[i + 1], ch_buf + 64 + (i + 1) * 128);
-            } else if (dsa_x86_has_avx2()) [[likely]] {
-                fsus_mldsa_invntt_decompose_pack_w1_avx2(
-                    scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128, kDsaTbl.inv_zetas.data());
-                fsus_mldsa_invntt_decompose_pack_w1_avx2(
-                    scr.w_tmp[1], scr.w0[i + 1], ch_buf + 64 + (i + 1) * 128, kDsaTbl.inv_zetas.data());
             } else {
                 dsa_poly_invntt(scr.w_tmp[0]);
                 dsa_freeze_decompose_pack_w1(scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128);
@@ -2631,26 +2757,10 @@ bool MlDsa65SigningContext::sign_internal(
                 break;
             }
 #elif defined(__x86_64__)
-            if (dsa_has_ifma()) {
-                dsa_poly_pointwise_c(scr.w_tmp[0], s2_hat_[i], c_poly, c_qinv);
-                dsa_ntt_ifma<true>(scr.w_tmp[0], scr.w_tmp[0]);
-                if (dsa_poly_sub_reduce_chknorm(scr.w0[i], scr.w0[i], scr.w_tmp[0], kDsaGamma2 - kDsaBeta)) {
-                    reject = true;
-                    break;
-                }
-            } else if (dsa_x86_has_avx2()) [[likely]] {
-                if (fsus_mldsa_pointwise_invntt_sub_chknorm_avx2(
-                        scr.w0[i], scr.w_tmp[0], s2_hat_[i], c_poly,
-                        kDsaTbl.inv_zetas.data(), kDsaGamma2 - kDsaBeta) != 0) {
-                    reject = true;
-                    break;
-                }
-            } else {
-                dsa_poly_pointwise_c_invntt(scr.w_tmp[0], s2_hat_[i], c_poly, c_qinv);
-                if (dsa_poly_sub_reduce_chknorm(scr.w0[i], scr.w0[i], scr.w_tmp[0], kDsaGamma2 - kDsaBeta)) {
-                    reject = true;
-                    break;
-                }
+            dsa_poly_pointwise_c_invntt(scr.w_tmp[0], s2_hat_[i], c_poly, c_qinv);
+            if (dsa_poly_sub_reduce_chknorm(scr.w0[i], scr.w0[i], scr.w_tmp[0], kDsaGamma2 - kDsaBeta)) {
+                reject = true;
+                break;
             }
 #else
             dsa_poly_pointwise_c_invntt(scr.w_tmp[0], s2_hat_[i], c_poly, c_qinv);
@@ -2672,26 +2782,10 @@ bool MlDsa65SigningContext::sign_internal(
                 break;
             }
 #elif defined(__x86_64__)
-            if (dsa_has_ifma()) {
-                dsa_poly_pointwise_c(scr.y_hat[j], s1_hat_[j], c_poly, c_qinv);
-                dsa_ntt_ifma<true>(scr.y_hat[j], scr.y_hat[j]);
-                if (dsa_poly_add_reduce_chknorm(scr.y_hat[j], scr.y_hat[j], scr.y[j], kDsaGamma1 - kDsaBeta)) {
-                    reject = true;
-                    break;
-                }
-            } else if (dsa_x86_has_avx2()) [[likely]] {
-                if (fsus_mldsa_pointwise_invntt_add_chknorm_avx2(
-                        scr.y_hat[j], s1_hat_[j], c_poly, scr.y[j],
-                        kDsaTbl.inv_zetas.data(), kDsaGamma1 - kDsaBeta) != 0) {
-                    reject = true;
-                    break;
-                }
-            } else {
-                dsa_poly_pointwise_c_invntt(scr.y_hat[j], s1_hat_[j], c_poly, c_qinv);
-                if (dsa_poly_add_reduce_chknorm(scr.y_hat[j], scr.y_hat[j], scr.y[j], kDsaGamma1 - kDsaBeta)) {
-                    reject = true;
-                    break;
-                }
+            dsa_poly_pointwise_c_invntt(scr.y_hat[j], s1_hat_[j], c_poly, c_qinv);
+            if (dsa_poly_add_reduce_chknorm(scr.y_hat[j], scr.y_hat[j], scr.y[j], kDsaGamma1 - kDsaBeta)) {
+                reject = true;
+                break;
             }
 #else
             dsa_poly_pointwise_c_invntt(scr.y_hat[j], s1_hat_[j], c_poly, c_qinv);
@@ -2714,26 +2808,10 @@ bool MlDsa65SigningContext::sign_internal(
                 break;
             }
 #elif defined(__x86_64__)
-            if (dsa_has_ifma()) {
-                dsa_poly_pointwise_c(scr.w_tmp[0], t0_hat_[i], c_poly, c_qinv);
-                dsa_ntt_ifma<true>(scr.w_tmp[0], scr.w_tmp[0]);
-                if (dsa_poly_reduce_chknorm(scr.w_tmp[0], kDsaGamma2)) {
-                    reject = true;
-                    break;
-                }
-            } else if (dsa_x86_has_avx2()) [[likely]] {
-                if (fsus_mldsa_pointwise_invntt_chknorm_avx2(
-                        scr.w_tmp[0], t0_hat_[i], c_poly,
-                        kDsaTbl.inv_zetas.data(), kDsaGamma2) != 0) {
-                    reject = true;
-                    break;
-                }
-            } else {
-                dsa_poly_pointwise_c_invntt(scr.w_tmp[0], t0_hat_[i], c_poly, c_qinv);
-                if (dsa_poly_reduce_chknorm(scr.w_tmp[0], kDsaGamma2)) {
-                    reject = true;
-                    break;
-                }
+            dsa_poly_pointwise_c_invntt(scr.w_tmp[0], t0_hat_[i], c_poly, c_qinv);
+            if (dsa_poly_reduce_chknorm(scr.w_tmp[0], kDsaGamma2)) {
+                reject = true;
+                break;
             }
 #else
             dsa_poly_pointwise_c_invntt(scr.w_tmp[0], t0_hat_[i], c_poly, c_qinv);
