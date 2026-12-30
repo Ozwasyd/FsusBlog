@@ -577,7 +577,8 @@ void dsa_poly_ntt(std::int32_t a[256]) noexcept {
 #else
 #if defined(__x86_64__)
     if (dsa_has_ifma()) return dsa_ntt_ifma<false>(a, a);
-    if (dsa_x86_has_avx512f()) {
+    // The 16-wide vpmuldq NTT was slower than the fused AVX2 kernel on EPYC 9V74.
+    if (dsa_x86_has_avx512f() && !dsa_x86_is_amd()) {
         dsa_ntt_avx512<false>(a, a);
         return;
     }
@@ -606,7 +607,7 @@ void dsa_poly_invntt(std::int32_t a[256]) noexcept {
 #else
 #if defined(__x86_64__)
     if (dsa_has_ifma()) return dsa_ntt_ifma<true>(a, a);
-    if (dsa_x86_has_avx512f()) {
+    if (dsa_x86_has_avx512f() && !dsa_x86_is_amd()) {
         dsa_ntt_avx512<true>(a, a);
         return;
     }
@@ -681,7 +682,7 @@ void dsa_poly_ntt_out(std::int32_t dst[256], const std::int32_t src[256]) noexce
 #else
 #if defined(__x86_64__)
     if (dsa_has_ifma()) return dsa_ntt_ifma<false>(dst, src);
-    if (dsa_x86_has_avx512f()) {
+    if (dsa_x86_has_avx512f() && !dsa_x86_is_amd()) {
         dsa_ntt_avx512<false>(dst, src);
         return;
     }
