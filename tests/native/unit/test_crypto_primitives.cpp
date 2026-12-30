@@ -1470,6 +1470,59 @@ void test_phase4_fast_paths_parity() {
     std::cout << "  [PASS] Phase 4 Fast-Path Differential Parity (SHA2/HMAC/HKDF/AES-GCM-Light/Base64/UUID/ISO8601)\n";
 }
 
+void test_encoded_character_validation() {
+    static_assert(is_lower_hex("0123456789abcdef0123456789abcdef", 32));
+    static_assert(!is_lower_hex("ABCDEF0123456789abcdef0123456789a", 32));
+    static_assert(!is_lower_hex("ab", 3));
+    static_assert(is_base64url_chars("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"));
+    static_assert(!is_base64url_chars("abcdefghijklmnop="));
+    static_assert(is_base64url_chars(""));
+    static_assert(is_lower_hex("", 0));
+
+    constexpr std::string_view hex_chars = "0123456789abcdef";
+    constexpr std::string_view url_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    for (std::size_t len : {0, 1, 15, 16, 17, 31, 32, 33, 43, 64, 96, 127, 128, 257}) {
+        std::string s(len, 'a');
+        check(is_lower_hex(s, len) && is_base64url_chars(s) && !is_lower_hex(s, len + 1),
+              "Encoded character validation length contract");
+        for (std::size_t pos = 0; pos < len; ++pos) {
+            for (unsigned value = 0; value < 256; ++value) {
+                const auto c = static_cast<char>(value);
+                s[pos] = c;
+                check(is_lower_hex(s, len) == (hex_chars.find(c) != std::string_view::npos) &&
+                      is_base64url_chars(s) == (url_chars.find(c) != std::string_view::npos),
+                      "Encoded character validation all-byte and position differential");
+            }
+            s[pos] = 'a';
+        }
+    }
+#if defined(__unix__) || defined(__APPLE__)
+    const long page_size = ::sysconf(_SC_PAGESIZE);
+    require(page_size > 257, "Encoded validator guard page size");
+    const auto page = static_cast<std::size_t>(page_size);
+    void* mapping = ::mmap(nullptr, 3 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    require(mapping != MAP_FAILED, "Encoded validator guard page allocation");
+    auto unmap = [page](void* p) { ::munmap(p, 3 * page); };
+    std::unique_ptr<void, decltype(unmap)> guard(mapping, unmap);
+    auto* middle = static_cast<char*>(mapping) + page;
+    require(::mprotect(middle, page, PROT_READ | PROT_WRITE) == 0, "Encoded validator guard page protection");
+    for (std::size_t len = 0; len <= 257; ++len) {
+        for (bool at_end : {false, true}) {
+            auto* p = middle + (at_end ? page - len : 0);
+            std::fill_n(p, len, 'f');
+            const std::string_view sv(p, len);
+            check(is_lower_hex(sv, len) && is_base64url_chars(sv), "Encoded validator exact guarded bounds");
+            if (len != 0) {
+                p[len - 1] = '=';
+                check(!is_lower_hex(sv, len) && !is_base64url_chars(sv), "Encoded validator trailing invalid character");
+            }
+        }
+    }
+#endif
+}
+
+const fsus::test::Registrar reg_encoded_chars{"crypto", "encoded_character_validation", fsus::test::Tier::Fast,
+                                             test_encoded_character_validation};
 const fsus::test::Registrar reg_p256_boundary{"crypto", "p256_order_minus_one", fsus::test::Tier::Fast, test_p256_order_minus_one};
 const fsus::test::Registrar reg_p256{"crypto", "p256_rfc6979_vectors", fsus::test::Tier::Fast, test_p256_rfc6979_vectors};
 const fsus::test::Registrar reg_primitives{"crypto", "low_level_primitives", fsus::test::Tier::Fast, test_low_level_primitives_and_crypto};
