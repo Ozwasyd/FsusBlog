@@ -9,6 +9,7 @@ module;
 #include <sys/auxv.h>
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
+#include <cpuid.h>
 #include <immintrin.h>
 #endif
 
@@ -208,15 +209,29 @@ inline void sse_undiagonalize(__m128i& r1l, __m128i& r1h,
 
 #if defined(__clang__) || defined(__GNUC__)
 [[nodiscard]] inline bool blake2b_x86_has_avx2() noexcept {
-#if defined(__AVX2__)
-    return true;
-#else
     static const bool ok = []() noexcept -> bool {
+#if !defined(__AVX2__)
         __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") != 0;
+        if (__builtin_cpu_supports("avx2") == 0) return false;
+#endif
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (!__get_cpuid(0, &a, &b, &c, &d)) return true;
+        const bool amd = b == 0x68747541u && d == 0x69746e65u && c == 0x444d4163u;
+        if (!amd) return true;
+        if (!__get_cpuid(1, &a, &b, &c, &d)) return true;
+        unsigned family = (a >> 8) & 0xfu;
+        if (family == 0xfu) family += (a >> 20) & 0xffu;
+        const unsigned model = ((a >> 4) & 0xfu) | ((a >> 12) & 0xf0u);
+        // The 4-wide AVX2 compressor beat SSSE3 on Intel and AMD Zen 4, but
+        // long BLAKE2b inputs stayed slower on EPYC 7763 (family 0x19 model 1).
+        if (family < 0x19u) return false;
+        if (family == 0x19u && (model <= 0x0fu || (model >= 0x20u && model <= 0x2fu) ||
+                                (model >= 0x50u && model <= 0x5fu))) {
+            return false;
+        }
+        return true;
     }();
     return ok;
-#endif
 }
 
 alignas(32) constexpr std::uint8_t kBlake2bRotr24Avx2[32] = {
