@@ -561,6 +561,57 @@ struct HuffmanWriter {
     }
 };
 
+#if defined(__x86_64__) || defined(_M_X64)
+// Keep up to 63 pending bits and write complete big-endian words instead
+// of branching and storing once per byte. The RFC Huffman code widths
+// are at most 30 bits, so a single append can cross at most one word.
+struct RuntimeHuffmanWriter {
+    std::uint8_t* out;
+    std::uint64_t acc = 0;
+    unsigned pending_bits = 0;
+
+    void append(std::uint32_t code, unsigned width) noexcept {
+        const unsigned next = pending_bits + width;
+        if (next >= 64u) {
+            const unsigned remainder = next - 64u;
+            const auto word = std::byteswap((acc << (64u - pending_bits)) |
+                                            (static_cast<std::uint64_t>(code) >> remainder));
+            std::memcpy(out, &word, sizeof(word));
+            out += sizeof(word);
+            acc = code;
+            pending_bits = remainder;
+        } else {
+            acc = (acc << width) | code;
+            pending_bits = next;
+        }
+    }
+
+    void finish() noexcept {
+        if (pending_bits == 0) return;
+        // Pad only the final byte with ones. The unused bits below the
+        // encoded length must never cause a write past the caller's buffer.
+        const auto word = std::byteswap((acc << (64u - pending_bits)) |
+                                        (std::numeric_limits<std::uint64_t>::max() >> pending_bits));
+        const unsigned bytes = (pending_bits + 7u) / 8u;
+        if (bytes == 8) {
+            std::memcpy(out, &word, 8);
+        } else if (bytes >= 4) {
+            const auto tail = static_cast<std::uint32_t>(word >> ((bytes - 4u) * 8u));
+            std::memcpy(out, &word, 4);
+            std::memcpy(out + bytes - 4u, &tail, 4);
+        } else if (bytes >= 2) {
+            const auto tail = static_cast<std::uint16_t>(word >> ((bytes - 2u) * 8u));
+            std::memcpy(out, &word, 2);
+            std::memcpy(out + bytes - 2u, &tail, 2);
+        } else {
+            *out = static_cast<std::uint8_t>(word);
+        }
+    }
+};
+#else
+using RuntimeHuffmanWriter = HuffmanWriter;
+#endif
+
 constexpr std::size_t huffman_size(std::string_view input) noexcept {
     std::size_t bits = 0;
     for (unsigned char c : input) bits += HuffmanCodes[c].width;
@@ -645,22 +696,12 @@ void emit_lower_name(std::vector<std::uint8_t>& out, std::string_view name, bool
             emit_int(out, 7, 0x80u, hlen);
             const std::size_t pos = out.size();
             out.resize(pos + hlen);
-            std::uint8_t* dst = out.data() + pos;
-            std::uint64_t acc = 0;
-            unsigned nbits = 0;
+            RuntimeHuffmanWriter writer{out.data() + pos};
             for (unsigned char c : name) {
                 const auto [code, width] = HuffmanCodes[lower(c)];
-                acc = (acc << width) | code;
-                nbits += width;
-                while (nbits >= 8u) {
-                    nbits -= 8u;
-                    *dst++ = static_cast<std::uint8_t>(acc >> nbits);
-                }
+                writer.append(code, width);
             }
-            if (nbits > 0u) {
-                const unsigned pad = 8u - nbits;
-                *dst++ = static_cast<std::uint8_t>((acc << pad) | ((1u << pad) - 1u));
-            }
+            writer.finish();
             return;
         }
     }
@@ -675,7 +716,7 @@ std::size_t huffman_encoded_len(std::string_view input) noexcept {
 }
 
 void huffman_encode_into(std::string_view input, std::uint8_t* dst) noexcept {
-    HuffmanWriter writer{dst};
+    RuntimeHuffmanWriter writer{dst};
     for (unsigned char c : input) {
         const auto [code, width] = HuffmanCodes[c];
         writer.append(code, width);
