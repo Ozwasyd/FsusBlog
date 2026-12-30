@@ -1,3 +1,9 @@
+module;
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
+
 module fsus.server.context;
 
 import std;
@@ -149,6 +155,53 @@ consteval auto make_user_agent_dfa() {
 }
 
 constexpr auto kUserAgentDfa = make_user_agent_dfa();
+
+#if defined(__x86_64__) || defined(_M_X64)
+// Intern identical transition rows at compile time. For each input byte the
+// packed cell carries both the next row offset and all matches of the destination;
+// the hot scan needs one dependent table load rather than a row multiply and
+// two dependent loads. Hashes only accelerate exact row equality checks.
+constexpr auto kUserAgentRows = []() consteval {
+    struct Rows {
+        std::array<std::uint16_t, kUserAgentDfa.size()> row{};
+        std::array<std::uint16_t, kUserAgentDfa.size()> representative{};
+        std::size_t size = 0;
+    } rows;
+    std::array<std::uint64_t, kUserAgentDfa.size()> hashes{};
+    for (std::size_t state = 0; state < kUserAgentDfa.size(); ++state) {
+        const auto& edges = kUserAgentDfa[state].next;
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (auto edge : edges) hash = (hash ^ edge) * 1099511628211ULL;
+        std::size_t row = 0;
+        while (row < rows.size &&
+               (hashes[row] != hash || edges != kUserAgentDfa[rows.representative[row]].next)) {
+            ++row;
+        }
+        if (row == rows.size) {
+            rows.representative[row] = static_cast<std::uint16_t>(state);
+            hashes[row] = hash;
+            ++rows.size;
+        }
+        rows.row[state] = static_cast<std::uint16_t>(row);
+    }
+    return rows;
+}();
+constexpr auto kPackedUserAgentDfa = []() consteval {
+    constexpr std::size_t columns = kUserAgentAlphabet.size;
+    static_assert(kUserAgentRows.size * columns <= 65536);
+    std::array<std::uint32_t, kUserAgentRows.size * columns> entries{};
+    for (std::size_t row = 0; row < kUserAgentRows.size; ++row) {
+        const auto& edges = kUserAgentDfa[kUserAgentRows.representative[row]].next;
+        for (std::size_t column = 0; column < columns; ++column) {
+            const auto next = edges[column];
+            entries[row * columns + column] =
+                static_cast<std::uint32_t>(kUserAgentRows.row[next] * columns) |
+                (static_cast<std::uint32_t>(kUserAgentDfa[next].matches) << 16);
+        }
+    }
+    return entries;
+}();
+#endif
 
 [[nodiscard]] bool is_valid_region_code(std::string_view code) noexcept {
     if (code == "unknown") return true;
@@ -460,25 +513,37 @@ TrafficReferrerInfo classify_referrer(std::string_view referer_hdr, std::string_
     return TrafficReferrerInfo{ch, std::string(dom)};
 }
 
-TrafficClientInfo classify_user_agent(std::string_view ua) noexcept {
-    constexpr std::size_t kCacheMax = 256;
-    thread_local bool cached_valid = false;
-    thread_local std::uint16_t cached_len = 0;
-    thread_local char cached_ua[kCacheMax]{};
-    thread_local TrafficClientInfo cached_info{};
-    if (cached_valid && cached_len == ua.size() && ua.size() <= kCacheMax &&
-        std::memcmp(cached_ua, ua.data(), ua.size()) == 0) {
-        return cached_info;
-    }
-
+namespace {
+struct UserAgentCache {
+    static constexpr std::size_t Max = 256;
+    bool valid = false;
+    std::uint16_t len = 0;
+    char ua[Max]{};
+    TrafficClientInfo info{};
+};
+// Keep the scan and cache refill out of the repeated-header hit path.
+#if defined(__x86_64__) || defined(_M_X64)
+[[gnu::noinline]]
+#endif
+static TrafficClientInfo classify_user_agent_miss(std::string_view ua, UserAgentCache& cache) noexcept {
     TrafficClientInfo info{TrafficDevice::Other, TrafficBrowser::Bot, true};
     if (!ua.empty()) {
+#if defined(__x86_64__) || defined(_M_X64)
+        std::uint32_t transition = 0;
+        std::uint32_t match_bits = 0;
+        for (unsigned char c : ua) {
+            transition = kPackedUserAgentDfa[(transition & 0xffffu) + kUserAgentAlphabet.column[c]];
+            match_bits |= transition;
+        }
+        const auto matches = static_cast<std::uint16_t>(match_bits >> 16);
+#else
         std::uint16_t index = 0;
         std::uint16_t matches = 0;
         for (unsigned char c : ua) {
             index = kUserAgentDfa[index].next[kUserAgentAlphabet.column[c]];
             matches |= kUserAgentDfa[index].matches;
         }
+#endif
 
         if ((matches & UaFeed) != 0) {
             info = TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::FeedReader, true};
@@ -509,15 +574,58 @@ TrafficClientInfo classify_user_agent(std::string_view ua) noexcept {
         }
     }
 
-    if (ua.size() <= kCacheMax) {
-        if (!ua.empty()) std::memcpy(cached_ua, ua.data(), ua.size());
-        cached_len = static_cast<std::uint16_t>(ua.size());
-        cached_info = info;
-        cached_valid = true;
+    if (ua.size() <= UserAgentCache::Max) {
+        if (!ua.empty()) std::memcpy(cache.ua, ua.data(), ua.size());
+        cache.len = static_cast<std::uint16_t>(ua.size());
+        cache.info = info;
+        cache.valid = true;
     } else {
-        cached_valid = false;
+        cache.valid = false;
     }
     return info;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+[[nodiscard]] static inline bool equal_cached_user_agent(const char* a, const char* b, std::size_t n) noexcept {
+    // Both views contain n bytes; overlapping the last vector avoids a scalar tail.
+    if (n >= 16) {
+        auto diff_at = [](const char* x, const char* y) noexcept {
+            return _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i_u*>(x)),
+                                 _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(y)));
+        };
+        __m128i diff = _mm_setzero_si128();
+        for (std::size_t i = 0; i + 64 <= n; i += 64) {
+            diff = _mm_or_si128(diff, _mm_or_si128(
+                _mm_or_si128(diff_at(a + i, b + i), diff_at(a + i + 16, b + i + 16)),
+                _mm_or_si128(diff_at(a + i + 32, b + i + 32), diff_at(a + i + 48, b + i + 48))));
+        }
+        for (std::size_t i = n & ~std::size_t{63}; i + 16 <= n; i += 16) {
+            diff = _mm_or_si128(diff, diff_at(a + i, b + i));
+        }
+        if ((n & 15u) != 0) diff = _mm_or_si128(diff, diff_at(a + n - 16, b + n - 16));
+        return _mm_movemask_epi8(_mm_cmpeq_epi8(diff, _mm_setzero_si128())) == 0xffff;
+    }
+    if (n >= 8) return std::memcmp(a, b, 8) == 0 && std::memcmp(a + n - 8, b + n - 8, 8) == 0;
+    if (n >= 4) return std::memcmp(a, b, 4) == 0 && std::memcmp(a + n - 4, b + n - 4, 4) == 0;
+    if (n >= 2) return std::memcmp(a, b, 2) == 0 && std::memcmp(a + n - 2, b + n - 2, 2) == 0;
+    return n == 0 || a[0] == b[0];
+}
+#endif
+
+} // namespace
+
+TrafficClientInfo classify_user_agent(std::string_view ua) noexcept {
+    thread_local UserAgentCache cache{};
+    // A valid cached length was written only for values at most Max bytes.
+    if (cache.valid && cache.len == ua.size() &&
+#if defined(__x86_64__) || defined(_M_X64)
+        equal_cached_user_agent(cache.ua, ua.data(), ua.size())) {
+#else
+        (ua.empty() || std::memcmp(cache.ua, ua.data(), ua.size()) == 0)) {
+#endif
+        return cache.info;
+    }
+    return classify_user_agent_miss(ua, cache);
 }
 
 // =============================================================================
