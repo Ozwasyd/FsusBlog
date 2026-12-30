@@ -1,0 +1,79 @@
+name: Verify wide spool search PR 327
+on:
+  push:
+    branches: [perf/verify-wide-spool-327-20261230]
+permissions:
+  contents: read
+jobs:
+  paired-x86:
+    name: Exact paired Linux x86_64 search spool benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout diagnostic
+        uses: actions/checkout@v4
+        with:
+          path: diagnostic
+          persist-credentials: false
+      - name: Checkout exact baseline
+        uses: actions/checkout@v4
+        with:
+          ref: 8b1f97c1a6a6db6764904f598e66d721407a6557
+          path: baseline
+          persist-credentials: false
+      - name: Checkout exact candidate
+        uses: actions/checkout@v4
+        with:
+          ref: 26eb93d7d6d846e6c6241b7f9a7cbf7266efcbc4
+          path: candidate
+          persist-credentials: false
+      - name: Install existing toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev
+          clang++-19 --version
+          uname -a
+          lscpu
+      - name: Build exact source revisions and native probe
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+          LIBCXX_DIR: /usr/lib/llvm-19/lib
+        run: |
+          set -euo pipefail
+          test "$(git -C baseline rev-parse HEAD)" = 8b1f97c1a6a6db6764904f598e66d721407a6557
+          test "$(git -C candidate rev-parse HEAD)" = 26eb93d7d6d846e6c6241b7f9a7cbf7266efcbc4
+          D="$GITHUB_WORKSPACE/diagnostic/tools/diagnostics"
+          for mode in baseline candidate; do
+            (
+              cd "$GITHUB_WORKSPACE/$mode"
+              python3 tools/build.py --targets native-tests --native -j 3
+              cat build/flags.stamp
+              "$CLANGXX" -std=c++23 -O3 -fomit-frame-pointer -stdlib=libc++ -pthread -fPIC \
+                -fexperimental-library -march=native -fno-plt -flto=thin \
+                -fprebuilt-module-path="$PWD/build/pcm" -c "$D/wide_spool_probe.cpp" -o build/wide_spool_probe.o
+              mapfile -t objs < <(find "$PWD/build/obj" -maxdepth 1 -name '*.o' | sort)
+              "$CLANGXX" -stdlib=libc++ -pthread -fexperimental-library -ldl -flto=thin \
+                -fuse-ld=/usr/bin/ld.lld-19 -L"$LIBCXX_DIR" -Wl,-rpath,"$LIBCXX_DIR" \
+                -Wl,--thinlto-jobs=3 "${objs[@]}" build/wide_spool_probe.o -o build/bin/wide_spool_probe
+            )
+          done
+          cc -O2 -shared -fPIC "$D/wide_spool_read_probe.c" -ldl -o diagnostic/read_probe.so
+      - name: Run candidate search native full-tier fixtures
+        working-directory: candidate
+        run: python3 tools/test.py native --no-build --tier full --filter 'search.*'
+      - name: Run interleaved paired benchmarks and positional-read verification
+        run: |
+          set -euo pipefail
+          python3 diagnostic/tools/diagnostics/wide_spool_probe.py \
+            baseline/build/bin/wide_spool_probe candidate/build/bin/wide_spool_probe \
+            diagnostic/read_probe.so diagnostic/wide-spool-results.json
+      - name: Upload measured samples
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wide-spool-327-paired
+          path: diagnostic/wide-spool-results.json
+          if-no-files-found: ignore
+          retention-days: 7
