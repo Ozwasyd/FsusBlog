@@ -2220,6 +2220,11 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
     }
     if (target.empty() || target[0] != '/') [[unlikely]] return ParseStep::BadRequest;
 
+    // The old index still records the exact Cookie multiplicity. Only a
+    // populated parsed cookie map can be reused; a missing map needs no scan.
+    const auto prev_cookie_headers = out_req.cookies.empty()
+        ? std::size_t{0} : out_req.header_count("Cookie");
+
     // Recycle BOTH out_req.headers vector storage AND inner std::string/route_params capacities in place!
     out_req.reset_http1_parse_for_reuse();
     const std::size_t prev_hdr_cnt = out_req.headers.size();
@@ -2255,14 +2260,8 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
 
     std::size_t pos = (line_end == std::string_view::npos) ? hdr_block.size() : line_end + 2;
     std::size_t hdr_idx = 0;
-    std::size_t prev_cookie_headers = 0;
-    for (std::size_t i = 0; i < prev_hdr_cnt; ++i) {
-        if (out_req.headers[i].name.size() == 6 && ascii_iequals(out_req.headers[i].name, "Cookie")) {
-            ++prev_cookie_headers;
-        }
-    }
     std::size_t cookie_headers = 0;
-    bool cookie_headers_same = !out_req.cookies.empty() && prev_cookie_headers != 0;
+    bool cookie_headers_same = prev_cookie_headers != 0;
     while (pos < hdr_block.size()) {
         const std::size_t nl = find_crlf(hdr_block, pos);
         const std::string_view line = (nl == std::string_view::npos) ? hdr_block.substr(pos) : hdr_block.substr(pos, nl - pos);
@@ -2415,9 +2414,16 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
         out_req.cookies.clear();
     } else if (!cookie_headers_same || cookie_headers != prev_cookie_headers) {
         out_req.cookies.clear();
-        for (const auto& header : out_req.headers) {
-            if (header.name.size() == 6 && ascii_iequals(header.name, "Cookie")) {
-                parse_cookies(header.value, out_req.cookies);
+        // The validated header loop has already recorded the first Cookie
+        // slot. Single-field requests avoid a second pass over unrelated fields.
+        const auto first_cookie = out_req.fast_headers_[2].first;
+        parse_cookies(out_req.headers[first_cookie].value, out_req.cookies);
+        if (cookie_headers > 1) {
+            for (std::size_t i = static_cast<std::size_t>(first_cookie) + 1; i < out_req.headers.size(); ++i) {
+                const auto& header = out_req.headers[i];
+                if (header.name.size() == 6 && ascii_iequals(header.name, "Cookie")) {
+                    parse_cookies(header.value, out_req.cookies);
+                }
             }
         }
     }
