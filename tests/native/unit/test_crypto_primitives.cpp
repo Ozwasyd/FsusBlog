@@ -463,6 +463,29 @@ void test_low_level_primitives_and_crypto() {
                   "Direct JSON quote_string/append_quoted_string matches stringify byte-for-byte");
         }
 
+        // Compare the speculative SIMD copy against the independent quoting
+        // API across every short-key and AVX2 tail length. Include controls,
+        // quotes, backslashes and high bytes at the first/last overlapping lane.
+        for (std::size_t len = 0; len <= 256; ++len) {
+            std::string raw(len, 'x');
+            const auto verify_quote = [&] {
+                const auto quoted = json::quote_string(raw);
+                json::Object object;
+                object.emplace_back(raw, json::Value(raw));
+                return json::stringify(json::Value(raw)) == quoted &&
+                    json::stringify(json::Value(std::move(object))) == "{" + quoted + ":" + quoted + "}";
+            };
+            check(verify_quote(), "JSON bounded vector copy preserves plain bytes");
+            for (const std::size_t lane : {std::size_t{0}, len / 2, len == 0 ? 0 : len - 1}) {
+                if (lane >= len) continue;
+                for (const unsigned int byte : {0u, 7u, 31u, 32u, 34u, 92u, 127u, 128u, 255u}) {
+                    raw[lane] = static_cast<char>(byte);
+                    check(verify_quote(), "JSON bounded vector copy preserves escaped and high bytes");
+                }
+                raw[lane] = 'x';
+            }
+        }
+
         for (std::size_t lane = 0; lane <= 65; ++lane) {
             const std::string pad(lane, 'x'), tail(64, 'y');
             const auto raw = pad + "\xc3\xa9\n\"\\" + tail;
