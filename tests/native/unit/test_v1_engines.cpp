@@ -34,8 +34,8 @@ void test_owned_zlib_png() {
         const auto other_packed = zip::zlib_compress(other);
         const auto second = zip::zlib_decompress_exact(other_packed, other.size(), other.size());
         require(static_cast<bool>(second), "Owned zlib output permits subsequent small inflations");
-        check(std::equal(other.begin(), other.end(), second.get()) &&
-              std::equal(sample.begin(), sample.end(), owned.get()),
+        check(second->size() == other.size() && std::equal(other.begin(), other.end(), second->data()) &&
+              owned->size() == sample.size() && (sample.empty() || std::equal(sample.begin(), sample.end(), owned->data())),
               "Owned output never aliases reusable inflater scratch");
         check(!zip::zlib_decompress_exact(packed, size + 1, size + 16),
               "Exact zlib inflation rejects a declared-size mismatch");
