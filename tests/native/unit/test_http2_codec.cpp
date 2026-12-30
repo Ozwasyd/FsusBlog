@@ -434,6 +434,40 @@ void test_http2_request_and_response_fields() {
               "Multiplexed requests preserve duplicate origin fields and count coalesced cookies once");
     }
 
+    // Exercise every permitted fast index after lowercase validation, including
+    // the fallback for direct callers above the wire decoder's field limit.
+    for (bool secure : {false, true}) {
+        for (std::size_t padding : {0uz, 96uz}) {
+            fields = ordinary();
+            fields[1].value = secure ? "https" : "http";
+            for (std::size_t i = 0; i < padding; ++i) fields.push_back({"x-padding", "p"});
+            const std::array extras{
+                Header{"range", "bytes=0-9"}, Header{"origin", "https://localhost"},
+                Header{"referer", "https://localhost/"}, Header{"user-agent", "browser"},
+                Header{"early-data", "1"}, Header{"content-type", "text/plain"},
+                Header{"if-none-match", "etag"}, Header{"authorization", "Bearer token"},
+                Header{"accept-encoding", "gzip"}, Header{"accept-language", "en"},
+                Header{"x-forwarded-for", "127.0.0.1"}, Header{"x-forwarded-proto", "https"},
+                Header{"x-fsus-client-mutation-id", "id"}, Header{"sec-fetch-site", "same-origin"},
+                Header{"origin", "https://duplicate"}, Header{"cookie", "a=three"}};
+            fields.insert(fields.end(), extras.begin(), extras.end());
+            const auto status = secure ? http::prepare_h3_request(fields, true, req, length)
+                                       : http::prepare_h2c_request(fields, true, req, length);
+            check(status == Status::Ok && req.headers_indexed() &&
+                  req.header_count("Cookie") == 1 && req.header("Cookie") == "a=one; b=two; a=three" &&
+                  req.header_count("Origin") == 2 && req.header("Origin") == "https://localhost" &&
+                  req.headers[0].name == "host" && req.headers[1].name == "cookie" &&
+                  req.headers[2].name == "te" && req.headers[3].name == "content-length",
+                  "Framed fast index preserves first values, cookie coalescing and field order");
+            for (const auto& h : req.headers) {
+                const auto expected = req.match_header_slow(h.name);
+                const auto actual = req.match_header_indexed(h.name);
+                check(expected.count == actual.count && expected.first == actual.first,
+                      "Framed fast index agrees with exhaustive header lookup");
+            }
+        }
+    }
+
     fields = ordinary();
     fields[0].value = "POST";
     fields.back().value = "12";

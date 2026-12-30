@@ -2996,6 +2996,9 @@ H2RequestStatus prepare_framed_request(
     std::optional<std::string_view> method, scheme, target, authority, host;
     std::optional<std::size_t> declared;
     std::size_t regular = 0;
+    // Both wire decoders bound the field count. Keep classification on the
+    // stack, without moving fields before the complete validation succeeds.
+    std::array<std::int8_t, http2::hpack::MaxFields> fast_slots;
 
     for (const auto& f : fields) {
         const std::string_view name = f.name, value = f.value;
@@ -3037,8 +3040,8 @@ H2RequestStatus prepare_framed_request(
         if (trim_ows(value) != value || !is_valid_framed_header_value(value)) [[unlikely]] {
             return reject(H2RequestStatus::Malformed);
         }
-        ++regular;
         if (!is_valid_token_lower(name)) [[unlikely]] { return reject(H2RequestStatus::Malformed); }
+        std::int8_t fast_slot = -1;
         switch (name.size()) {
             case 2:
                 if (name == "te" && !ascii_iequals(value, "trailers")) [[unlikely]] {
@@ -3049,15 +3052,33 @@ H2RequestStatus prepare_framed_request(
                 if (name == "host") {
                     if (host) [[unlikely]] { return reject(H2RequestStatus::Malformed); }
                     host = value;
+                    fast_slot = 0;
                 }
+                break;
+            case 5:
+                if (name == "range") fast_slot = 1;
+                break;
+            case 6:
+                if (name == "cookie") fast_slot = 2;
+                else if (name == "origin") fast_slot = 3;
                 break;
             case 7:
                 if (name == "upgrade") [[unlikely]] { return reject(H2RequestStatus::Malformed); }
+                if (name == "referer") fast_slot = 4;
                 break;
             case 10:
                 if (name == "connection" || name == "keep-alive") [[unlikely]] {
                     return reject(H2RequestStatus::Malformed);
                 }
+                if (name == "user-agent") fast_slot = 5;
+                else if (name == "early-data") fast_slot = 6;
+                break;
+            case 12:
+                if (name == "content-type") fast_slot = 7;
+                break;
+            case 13:
+                if (name == "if-none-match") fast_slot = 8;
+                else if (name == "authorization") fast_slot = 9;
                 break;
             case 14:
                 if (name == "content-length") {
@@ -3071,17 +3092,31 @@ H2RequestStatus prepare_framed_request(
                         return reject(H2RequestStatus::BodyTooLarge);
                     }
                     declared = length;
+                    fast_slot = 10;
+                } else if (name == "sec-fetch-site") {
+                    fast_slot = 17;
                 }
+                break;
+            case 15:
+                if (name == "accept-encoding") fast_slot = 11;
+                else if (name == "accept-language") fast_slot = 12;
+                else if (name == "x-forwarded-for") fast_slot = 13;
                 break;
             case 16:
                 if (name == "proxy-connection") [[unlikely]] { return reject(H2RequestStatus::Malformed); }
                 break;
             case 17:
                 if (name == "transfer-encoding") [[unlikely]] { return reject(H2RequestStatus::Malformed); }
+                if (name == "x-forwarded-proto") fast_slot = 14;
+                break;
+            case 25:
+                if (name == "x-fsus-client-mutation-id") fast_slot = 15;
                 break;
             default:
                 break;
         }
+        if (regular < fast_slots.size()) fast_slots[regular] = fast_slot;
+        ++regular;
     }
     if (!method || !is_valid_token_any(*method)) [[unlikely]] { return reject(H2RequestStatus::Malformed); }
     if (*method == "CONNECT" || (target && *target == "*")) [[unlikely]] { return reject(H2RequestStatus::Unsupported); }
@@ -3112,9 +3147,13 @@ H2RequestStatus prepare_framed_request(
     if (request.headers.capacity() < regular) request.headers.reserve(regular);
     std::size_t hdr_idx = 0;
     std::size_t cookie_idx = std::numeric_limits<std::size_t>::max();
-    for (auto& f : fields) {
-        if (f.name.front() == ':') continue;
-        if (f.name.size() == 6 && f.name == "cookie") {
+    auto ordinary_fields = fields.last(regular);
+    for (std::size_t i = 0; i < regular; ++i) {
+        auto& f = ordinary_fields[i];
+        // The public preparation API itself does not enforce decoder bounds.
+        // Retain its original indexing behavior for direct oversized callers.
+        const int fast_slot = i < fast_slots.size() ? fast_slots[i] : classify_fast_header(f.name);
+        if (fast_slot == 2) {
             if (cookie_idx != std::numeric_limits<std::size_t>::max()) {
                 request.headers[cookie_idx].value += "; ";
                 request.headers[cookie_idx].value += f.value;
@@ -3126,10 +3165,10 @@ H2RequestStatus prepare_framed_request(
             auto& slot = request.headers[hdr_idx];
             slot.name.swap(f.name);
             slot.value.swap(f.value);
-            request.index_header_slot(slot.name, hdr_idx);
         } else {
-            request.add_header(std::move(f.name), std::move(f.value));
+            request.headers.emplace_back(std::move(f.name), std::move(f.value));
         }
+        if (fast_slot >= 0) request.set_fast_header_slot(static_cast<std::size_t>(fast_slot), hdr_idx);
         ++hdr_idx;
     }
     if (hdr_idx < prev_hdr_cnt) request.headers.resize(hdr_idx);
