@@ -146,13 +146,12 @@ const Object& Value::as_object() const {
 namespace {
 
 #if defined(__x86_64__)
-template<bool AsciiOnly, bool TrackHigh = false, bool Copy = false>
+template<bool AsciiOnly, bool TrackHigh = false>
 __attribute__((target("avx2")))
 std::size_t scan_json_avx2(const char* data, std::size_t pos, std::size_t n,
-                           bool* high = nullptr, char* dst = nullptr) noexcept {
+                           bool* high = nullptr) noexcept {
     for (; pos + 32 <= n; pos += 32) {
         const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + pos));
-        if constexpr (Copy) _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + pos), v);
         const auto ctrl = AsciiOnly ? _mm256_cmpgt_epi8(_mm256_set1_epi8(32), v)
                                     : _mm256_cmpeq_epi8(_mm256_subs_epu8(v, _mm256_set1_epi8(31)), _mm256_setzero_si256());
         const auto hit = ctrl | _mm256_cmpeq_epi8(v, _mm256_set1_epi8('"')) | _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\\'));
@@ -168,10 +167,29 @@ std::size_t scan_json_avx2(const char* data, std::size_t pos, std::size_t n,
         const auto c = static_cast<unsigned char>(data[pos]);
         if (c < 32 || c == '"' || c == '\\' || (AsciiOnly && c >= 128)) break;
         if constexpr (TrackHigh) *high |= c >= 128;
-        if constexpr (Copy) dst[pos] = data[pos];
     }
     return pos;
 }
+
+// This path only needs to know whether escaping is required. The caller has
+// reserved the complete output span and discards speculative copies on a hit.
+__attribute__((target("avx2"), always_inline))
+inline __m256i copy_json_plain_block(char* dst, const char* data) noexcept {
+    const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), v);
+    return _mm256_cmpeq_epi8(_mm256_subs_epu8(v, _mm256_set1_epi8(31)), _mm256_setzero_si256()) |
+        _mm256_cmpeq_epi8(v, _mm256_set1_epi8('"')) | _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\\'));
+}
+
+__attribute__((target("avx2")))
+bool copy_json_plain_avx2(char* dst, const char* data, std::size_t n) noexcept {
+    auto acc = copy_json_plain_block(dst, data);
+    std::size_t offset = 32;
+    for (; offset + 32 <= n; offset += 32) acc |= copy_json_plain_block(dst + offset, data + offset);
+    if (offset < n) acc |= copy_json_plain_block(dst + n - 32, data + n - 32);
+    return _mm256_movemask_epi8(acc) == 0;
+}
+
 #endif
 
 // Ultra-fast ASCII-string end scanner: stops at any byte < 0x20, >= 0x80, '"', or '\\'.
@@ -992,7 +1010,7 @@ consteval std::array<std::uint8_t, 256> build_json_escape_lut() noexcept {
 }
 alignas(64) constexpr auto kJsonEscapeLut = build_json_escape_lut();
 
-#if !defined(__aarch64__) && !defined(__ARM_NEON)
+#if !defined(__aarch64__) && !defined(__ARM_NEON) && !((defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__))
 [[nodiscard]] [[gnu::always_inline]] inline bool swar_has_json_special8(std::uint64_t w) noexcept {
     const std::uint64_t lt20 = (w - 0x2020202020202020ULL) & ~w & 0x8080808080808080ULL;
     const std::uint64_t xq = w ^ 0x2222222222222222ULL;
@@ -1189,6 +1207,16 @@ public:
             vst1_u8(reinterpret_cast<std::uint8_t*>(dst), v0);
             vst1_u8(reinterpret_cast<std::uint8_t*>(dst + n - 8), v1);
             return true;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+            const auto v0 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(data));
+            const auto v1 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(data + n - 8));
+            const auto v = _mm_unpacklo_epi64(v0, v1);
+            const auto hit = _mm_cmpeq_epi8(_mm_subs_epu8(v, _mm_set1_epi8(31)), _mm_setzero_si128()) |
+                _mm_cmpeq_epi8(v, _mm_set1_epi8('"')) | _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'));
+            if (_mm_movemask_epi8(hit)) [[unlikely]] return false;
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(dst), v0);
+            _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + n - 8), v1);
+            return true;
 #else
             std::uint64_t w0, w1;
             std::memcpy(&w0, data, 8);
@@ -1209,6 +1237,11 @@ public:
                 vorr_u8(vclt_u8(v, vdup_n_u8(0x20u)), vceq_u8(v, vdup_n_u8('"'))),
                 vceq_u8(v, vdup_n_u8('\\')));
             if (vmaxv_u8(hit) != 0u) [[unlikely]] return false;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+            const auto v = _mm_set_epi32(0, 0, static_cast<int>(w1), static_cast<int>(w0));
+            const auto hit = _mm_cmpeq_epi8(_mm_subs_epu8(v, _mm_set1_epi8(31)), _mm_setzero_si128()) |
+                _mm_cmpeq_epi8(v, _mm_set1_epi8('"')) | _mm_cmpeq_epi8(v, _mm_set1_epi8('\\'));
+            if (_mm_movemask_epi8(hit) & 0xff) [[unlikely]] return false;
 #else
             if (swar_has_json_special4(w0) || swar_has_json_special4(w1)) [[unlikely]] return false;
 #endif
@@ -1280,7 +1313,7 @@ public:
             }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
             if (n >= 32 && fsus::detail::has_avx2()) {
-                if (scan_json_avx2<false, false, true>(data, 0, n, nullptr, p_ + 1) == n) {
+                if (copy_json_plain_avx2(p_ + 1, data, n)) {
                     p_[0] = '"';
                     p_[n + 1] = '"';
                     p_ += n + 2;
