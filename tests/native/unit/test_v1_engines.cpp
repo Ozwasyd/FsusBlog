@@ -53,18 +53,22 @@ void test_owned_zlib_png() {
               "Exact zlib inflation rejects a truncated zlib stream");
     }
 
-    image::RgbaBitmap bmp{257, 129, std::vector<std::uint8_t>(257uz * 129 * 4)};
-    for (std::size_t i = 0; i < bmp.pixels.size(); ++i)
-        bmp.pixels[i] = static_cast<std::uint8_t>(i * 17 + i / 13);
-    const auto png = image::encode_png(bmp);
-    const auto decoded = image::decode_png(png);
-    require(decoded && decoded->pixels == bmp.pixels, "Large PNG exact owned inflation preserves every pixel");
-    const auto norm = image::normalize_media_image("owned.png", image::MediaFormat::Png, png);
-    check(norm.bytes == png && norm.content_hash == crypto::Sha384::hash(png),
-          "PNG normalizer preserves the byte stream and content digest");
-    auto truncated_png = png;
-    truncated_png.pop_back();
-    check(!image::decode_png(truncated_png), "PNG rejects a truncated file");
+    // RGBA8 rows have one filter byte: width 255 at heights 128/129
+    // straddles the actual 128 KiB scratch capacity (130688/131709 bytes).
+    for (int height : {128, 129}) {
+        image::RgbaBitmap bmp{255, height, std::vector<std::uint8_t>(255uz * static_cast<std::size_t>(height) * 4)};
+        for (std::size_t i = 0; i < bmp.pixels.size(); ++i)
+            bmp.pixels[i] = static_cast<std::uint8_t>(i * 17 + i / 13);
+        const auto png = image::encode_png(bmp);
+        const auto decoded = image::decode_png(png);
+        require(decoded && decoded->pixels == bmp.pixels, "PNG scratch-boundary inflation preserves every pixel");
+        const auto norm = image::normalize_media_image("owned.png", image::MediaFormat::Png, png);
+        check(norm.bytes == png && norm.content_hash == crypto::Sha384::hash(png),
+              "PNG normalizer preserves the byte stream and content digest");
+        auto truncated_png = png;
+        truncated_png.pop_back();
+        check(!image::decode_png(truncated_png), "PNG rejects a truncated file");
+    }
 
     // Syntactically valid IHDR/CRC at the maximum legal pixel count, but
     // a tiny IDAT stream: no speculative allocation from the declared size.

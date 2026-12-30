@@ -17,6 +17,9 @@ export namespace fsus::zip {
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> zlib_decompress(
     std::span<const std::uint8_t> compressed,
     std::size_t max_output_bytes = 64 * 1024 * 1024);
+// The ordinary inflater lazily reuses a thread-local buffer of this capacity.
+inline constexpr std::size_t InflateScratchCapacity = 128 * 1024;
+
 // Returns exclusive ownership of exactly the requested validated output bytes,
 // or null on malformed input, checksum, size mismatch or output-limit violation.
 // Large results retain the inflater's allocation; TLS storage never escapes.

@@ -214,8 +214,21 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
     const std::size_t stride = (static_cast<std::size_t>(width) * bits_per_pixel + 7) / 8;
     const std::size_t raw_expected = static_cast<std::size_t>(height) * (1 + stride);
 
-    auto raw = zip::zlib_decompress_exact(idat_span, raw_expected, raw_expected + 16);
-    if (!raw) return std::nullopt;
+    // Images that fit the reusable inflate scratch have no owned heap to
+    // transfer. Retain the original vector-returning path for those inputs.
+    std::vector<std::uint8_t> raw_small;
+    std::unique_ptr<const std::uint8_t[]> raw_large;
+    const std::uint8_t* raw_data;
+    if (raw_expected <= zip::InflateScratchCapacity) {
+        auto raw = zip::zlib_decompress(idat_span, raw_expected + 16);
+        if (!raw || raw->size() != raw_expected) return std::nullopt;
+        raw_small = std::move(*raw);
+        raw_data = raw_small.data();
+    } else {
+        raw_large = zip::zlib_decompress_exact(idat_span, raw_expected, raw_expected + 16);
+        if (!raw_large) return std::nullopt;
+        raw_data = raw_large.get();
+    }
 
     const bool direct_rgba8 = (bit_depth == 8 && color_type == 6);
     std::vector<std::uint8_t> cur_row(direct_rgba8 ? 0 : stride, 0);
@@ -223,7 +236,7 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
     RgbaBitmap bmp{width, height, std::vector<std::uint8_t>(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4)};
 
     for (int y = 0; y < height; ++y) {
-        const std::uint8_t* src = raw.get() + static_cast<std::size_t>(y) * (1 + stride);
+        const std::uint8_t* src = raw_data + static_cast<std::size_t>(y) * (1 + stride);
         std::uint8_t filter = src[0];
         const std::uint8_t* fdata = src + 1;
         std::uint8_t* dst = bmp.pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4;

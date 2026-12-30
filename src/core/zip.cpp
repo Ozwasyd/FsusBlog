@@ -1984,7 +1984,7 @@ struct RawInflateBuf {
         thread_local std::size_t s_cap = 0;
         thread_local std::unique_ptr<std::uint8_t[]> s_buf;
         if (!s_buf) {
-            s_cap = 131072;
+            s_cap = InflateScratchCapacity;
             s_buf = std::make_unique_for_overwrite<std::uint8_t[]>(s_cap + 64);
         }
         tls_cap = s_cap;
