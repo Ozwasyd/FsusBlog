@@ -577,7 +577,12 @@ inline void dsa_poly_ntt_with_qinv(std::int32_t a[256], std::int32_t a_qinv[256]
     fsus_mldsa_pointwise_c_invntt_arm64(out, a, c, c_qinv, kDsaTbl.inv_zetas.data(), kDsaTbl.inv_zetas_qinv.data());
 #else
 #if defined(__x86_64__)
-    if (dsa_x86_has_avx2() && !dsa_has_ifma()) [[likely]] {
+    if (dsa_has_ifma()) {
+        dsa_poly_pointwise_c(out, a, c, c_qinv);
+        dsa_ntt_ifma<true>(out, out);
+        return;
+    }
+    if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_pointwise_invntt_avx2(out, a, c, kDsaTbl.inv_zetas.data());
         return;
     }
@@ -2433,7 +2438,12 @@ bool MlDsa65SigningContext::sign_internal(
                 scr.w_tmp[1], scr.w0[i + 1], ch_buf + 64 + (i + 1) * 128,
                 kDsaTbl.inv_zetas.data(), kDsaTbl.inv_zetas_qinv.data());
 #elif defined(__x86_64__)
-            if (dsa_x86_has_avx2() && !dsa_has_ifma()) [[likely]] {
+            if (dsa_has_ifma()) {
+                dsa_ntt_ifma<true>(scr.w_tmp[0], scr.w_tmp[0]);
+                dsa_freeze_decompose_pack_w1_avx2(scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128);
+                dsa_ntt_ifma<true>(scr.w_tmp[1], scr.w_tmp[1]);
+                dsa_freeze_decompose_pack_w1_avx2(scr.w_tmp[1], scr.w0[i + 1], ch_buf + 64 + (i + 1) * 128);
+            } else if (dsa_x86_has_avx2()) [[likely]] {
                 fsus_mldsa_invntt_decompose_pack_w1_avx2(
                     scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128, kDsaTbl.inv_zetas.data());
                 fsus_mldsa_invntt_decompose_pack_w1_avx2(
@@ -2470,7 +2480,14 @@ bool MlDsa65SigningContext::sign_internal(
                 break;
             }
 #elif defined(__x86_64__)
-            if (dsa_x86_has_avx2() && !dsa_has_ifma()) [[likely]] {
+            if (dsa_has_ifma()) {
+                dsa_poly_pointwise_c(scr.w_tmp[0], s2_hat_[i], c_poly, c_qinv);
+                dsa_ntt_ifma<true>(scr.w_tmp[0], scr.w_tmp[0]);
+                if (dsa_poly_sub_reduce_chknorm_avx2(scr.w0[i], scr.w0[i], scr.w_tmp[0], kDsaGamma2 - kDsaBeta)) {
+                    reject = true;
+                    break;
+                }
+            } else if (dsa_x86_has_avx2()) [[likely]] {
                 if (fsus_mldsa_pointwise_invntt_sub_chknorm_avx2(
                         scr.w0[i], scr.w_tmp[0], s2_hat_[i], c_poly,
                         kDsaTbl.inv_zetas.data(), kDsaGamma2 - kDsaBeta) != 0) {
@@ -2504,7 +2521,14 @@ bool MlDsa65SigningContext::sign_internal(
                 break;
             }
 #elif defined(__x86_64__)
-            if (dsa_x86_has_avx2() && !dsa_has_ifma()) [[likely]] {
+            if (dsa_has_ifma()) {
+                dsa_poly_pointwise_c(scr.y_hat[j], s1_hat_[j], c_poly, c_qinv);
+                dsa_ntt_ifma<true>(scr.y_hat[j], scr.y_hat[j]);
+                if (dsa_poly_add_reduce_chknorm_avx2(scr.y_hat[j], scr.y_hat[j], scr.y[j], kDsaGamma1 - kDsaBeta)) {
+                    reject = true;
+                    break;
+                }
+            } else if (dsa_x86_has_avx2()) [[likely]] {
                 if (fsus_mldsa_pointwise_invntt_add_chknorm_avx2(
                         scr.y_hat[j], s1_hat_[j], c_poly, scr.y[j],
                         kDsaTbl.inv_zetas.data(), kDsaGamma1 - kDsaBeta) != 0) {
@@ -2539,7 +2563,14 @@ bool MlDsa65SigningContext::sign_internal(
                 break;
             }
 #elif defined(__x86_64__)
-            if (dsa_x86_has_avx2() && !dsa_has_ifma()) [[likely]] {
+            if (dsa_has_ifma()) {
+                dsa_poly_pointwise_c(scr.w_tmp[0], t0_hat_[i], c_poly, c_qinv);
+                dsa_ntt_ifma<true>(scr.w_tmp[0], scr.w_tmp[0]);
+                if (dsa_poly_reduce_chknorm_avx2(scr.w_tmp[0], kDsaGamma2)) {
+                    reject = true;
+                    break;
+                }
+            } else if (dsa_x86_has_avx2()) [[likely]] {
                 if (fsus_mldsa_pointwise_invntt_chknorm_avx2(
                         scr.w_tmp[0], t0_hat_[i], c_poly,
                         kDsaTbl.inv_zetas.data(), kDsaGamma2) != 0) {
@@ -2615,6 +2646,18 @@ bool MlDsa65SigningContext::sign_hedged(
             fsus_mldsa_invntt_use_hint_pack_w1_arm64(
                 w_acc1, hints[i + 1], ch_buf + 64 + (i + 1) * 128,
                 kDsaTbl.inv_zetas.data(), kDsaTbl.inv_zetas_qinv.data());
+#elif defined(__x86_64__)
+            if (dsa_has_ifma()) {
+                dsa_ntt_ifma<true>(w_acc0, w_acc0);
+                dsa_freeze_use_hint_pack_w1_avx2(w_acc0, hints[i], ch_buf + 64 + i * 128);
+                dsa_ntt_ifma<true>(w_acc1, w_acc1);
+                dsa_freeze_use_hint_pack_w1_avx2(w_acc1, hints[i + 1], ch_buf + 64 + (i + 1) * 128);
+            } else {
+                dsa_poly_invntt(w_acc0);
+                dsa_freeze_use_hint_pack_w1(w_acc0, hints[i], ch_buf + 64 + i * 128);
+                dsa_poly_invntt(w_acc1);
+                dsa_freeze_use_hint_pack_w1(w_acc1, hints[i + 1], ch_buf + 64 + (i + 1) * 128);
+            }
 #else
             dsa_poly_invntt(w_acc0);
             dsa_freeze_use_hint_pack_w1(w_acc0, hints[i], ch_buf + 64 + i * 128);
@@ -2682,6 +2725,18 @@ bool MlDsa65VerifyContext::verify(
         fsus_mldsa_invntt_use_hint_pack_w1_arm64(
             w_acc1, hints[i + 1], ch_buf + 64 + (i + 1) * 128,
             kDsaTbl.inv_zetas.data(), kDsaTbl.inv_zetas_qinv.data());
+#elif defined(__x86_64__)
+        if (dsa_has_ifma()) {
+            dsa_ntt_ifma<true>(w_acc0, w_acc0);
+            dsa_freeze_use_hint_pack_w1_avx2(w_acc0, hints[i], ch_buf + 64 + i * 128);
+            dsa_ntt_ifma<true>(w_acc1, w_acc1);
+            dsa_freeze_use_hint_pack_w1_avx2(w_acc1, hints[i + 1], ch_buf + 64 + (i + 1) * 128);
+        } else {
+            dsa_poly_invntt(w_acc0);
+            dsa_freeze_use_hint_pack_w1(w_acc0, hints[i], ch_buf + 64 + i * 128);
+            dsa_poly_invntt(w_acc1);
+            dsa_freeze_use_hint_pack_w1(w_acc1, hints[i + 1], ch_buf + 64 + (i + 1) * 128);
+        }
 #else
         dsa_poly_invntt(w_acc0);
         dsa_freeze_use_hint_pack_w1(w_acc0, hints[i], ch_buf + 64 + i * 128);
