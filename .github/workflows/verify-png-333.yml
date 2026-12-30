@@ -27,6 +27,13 @@ jobs:
           uname -a
       - name: Build actual exact-ref codecs
         run: bash .github/diagnostics/png333-build.sh native | tee "${RUNNER_TEMP}/png333-build.txt"
+      - name: Capture generated decode and zlib symbols
+        run: |
+          set -euo pipefail
+          for v in base candidate; do
+            objdump -d -C "${RUNNER_TEMP}/png333/$v-native" | python3 .github/diagnostics/png333-asm.py > "${RUNNER_TEMP}/png333-$v-asm.txt"
+            nm -S --defined-only -C "${RUNNER_TEMP}/png333/$v-native" | grep -E 'fsus::(image::decode_png|zip::zlib_decompress)' || true
+          done
       - name: Verify complete output, allocation work, and paired CPU timings
         run: python3 -u .github/diagnostics/png333-paired.py | tee "${RUNNER_TEMP}/png333-results.txt"
       - name: Install sanitizer runtime only after native timing
@@ -47,5 +54,7 @@ jobs:
             ${{ runner.temp }}/png333-build.txt
             ${{ runner.temp }}/png333-results.txt
             ${{ runner.temp }}/png333-sanitize.txt
+            ${{ runner.temp }}/png333-base-asm.txt
+            ${{ runner.temp }}/png333-candidate-asm.txt
           if-no-files-found: ignore
           retention-days: 14

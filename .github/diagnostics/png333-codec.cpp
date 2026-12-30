@@ -45,10 +45,10 @@ int main(int argc,char**argv) {
             for(std::size_t i=0;i<n;++i)sample[i]=static_cast<std::uint8_t>(i*17+i/11);
             auto z=zip::zlib_compress(sample,1);
             auto o=zip::zlib_decompress_exact(z,n,n+16);
-            if(!o || !std::equal(sample.begin(),sample.end(),o.get()))return 6;
+            if(!o || o->size()!=n || (n!=0 && !std::equal(sample.begin(),sample.end(),o->data())))return 6;
             const std::array<std::uint8_t,4> second{12,34,56,78};
             auto q=zip::zlib_decompress_exact(zip::zlib_compress(second),4,4);
-            if(!q || !std::equal(second.begin(),second.end(),q.get()) || !std::equal(sample.begin(),sample.end(),o.get()))return 7;
+            if(!q || q->size()!=4 || !std::equal(second.begin(),second.end(),q->data()) || (n!=0 && !std::equal(sample.begin(),sample.end(),o->data())))return 7;
             if(zip::zlib_decompress_exact(z,n+1,n+16))return 8;
             if(n!=0 && zip::zlib_decompress_exact(z,n-1,n-1))return 9;
             auto corrupt=z;corrupt.back()^=1;
