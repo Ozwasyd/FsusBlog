@@ -685,9 +685,21 @@ async function verifyIndexChrome() {
 
 async function verifySpeculation() {
   const [, viewport, colorScheme, mobile] = quadrants[2]
-  const reader = await context(viewport, colorScheme, mobile)
-  const readOnlyReader = await context(viewport, colorScheme, mobile)
+  const reader = await context(viewport, colorScheme, mobile, true)
+  const readOnlyReader = await context(viewport, colorScheme, mobile, true)
+  const guestReader = await context(viewport, colorScheme, mobile)
   try {
+    const guest = await guestReader.newPage()
+    const guestTrace = observe(guest)
+    await initial(guest, commentLink, commentLink)
+    await expect(guest.locator('[data-comment-sign-in]')).toBeVisible()
+    await guest.waitForFunction(() => performance.getEntriesByName('fsus-article-reading-ready').length)
+    await guest.waitForTimeout(1000)
+    noVue(guestTrace.urls)
+    assert.equal(await guest.evaluate(() => performance.getEntriesByName('fsus-article-editor-assets-start').length), 0)
+    assert.ok(manifest.deferred.styles.every(style => !guestTrace.urls.some(url => new URL(url).pathname === '/' + style)))
+    assert.deepEqual(guestTrace.errors, [])
+
     const page = await reader.newPage()
     const openTrace = observe(page)
     await initial(page, commentLink, commentLink)
@@ -722,9 +734,9 @@ async function verifySpeculation() {
       'cover-free SFC reader requested a media manifest')
     assert.ok(manifest.deferred.styles.every(style => !paths.includes('/' + style)))
     assert.deepEqual(trace.errors, [])
-    console.log('Default editor prewarm followed readiness, and the real read-only permalink made zero editor requests')
+    console.log('Signed-in editor prewarm followed readiness; guest and read-only permalinks made zero editor requests')
   } finally {
-    await Promise.all([reader.close(), readOnlyReader.close()])
+    await Promise.all([reader.close(), readOnlyReader.close(), guestReader.close()])
   }
 }
 
