@@ -4156,6 +4156,91 @@ SearchPageResult PublicSearchEngine::search_page(
             SegTermCursor c1 = cursors[1];
             const double idf0 = c0.idf;
             const double idf1 = c1.idf;
+
+            if (sort_latest && !has_filter && seg.docs_in_latest_order) {
+                // Local document IDs are newest-first. Only the first K live union
+                // matches can enter the global heap, but all matches must be counted.
+                const auto count_matches = [&](std::uint32_t matched, std::int32_t count) noexcept {
+                    total_matched += count;
+                    if (matched >= required_primary) primary_matched += count;
+                    else relaxed_matched += count;
+                };
+                std::size_t selected = 0;
+                while (selected < top_k && (!c0.exhausted() || !c1.exhausted())) {
+                    const std::uint32_t doc = std::min(c0.cur_doc, c1.cur_doc);
+                    const bool m0 = c0.cur_doc == doc;
+                    const bool m1 = c1.cur_doc == doc;
+                    const std::uint32_t matched = static_cast<std::uint32_t>(m0) + static_cast<std::uint32_t>(m1);
+                    if (all_alive || sref.is_alive(doc)) {
+                        const double score = m0 && m1
+                            ? static_cast<double>(c0.tf_norm()) * idf0 + static_cast<double>(c1.tf_norm()) * idf1
+                            : m0 ? static_cast<double>(c0.tf_norm()) * idf0 : static_cast<double>(c1.tf_norm()) * idf1;
+                        const auto tier = matched >= required_primary
+                            ? wire::PublicSearchMatchTier::Primary
+                            : wire::PublicSearchMatchTier::Relaxed;
+                        count_matches(matched, 1);
+                        push_top_k_meta(seg_docs, seg_meta, doc, score, tier);
+                        ++selected;
+                    }
+                    if (m0) c0.step_one();
+                    if (m1) c1.step_one();
+                }
+
+                // Do not load the tf_norms or article metadata in the count-only
+                // suffix. A contiguous pair can be counted by interval arithmetic
+                // (and the existing live-bitset popcount for retired documents).
+                const auto contiguous = [](const SegTermCursor& c) noexcept {
+                    return !c.exhausted() &&
+                        c.doc_ids[c.n_ps - 1] - c.cur_doc == c.n_ps - c.pos - 1;
+                };
+                const auto count_interval = [&](std::uint32_t lo, std::uint32_t hi) noexcept {
+                    return static_cast<std::int32_t>(all_alive ? hi - lo + 1 : sref.count_alive_inclusive(lo, hi));
+                };
+                if (contiguous(c0) && contiguous(c1)) {
+                    const auto end0 = c0.doc_ids[c0.n_ps - 1];
+                    const auto end1 = c1.doc_ids[c1.n_ps - 1];
+                    const auto lo = std::max(c0.cur_doc, c1.cur_doc);
+                    const auto hi = std::min(end0, end1);
+                    const std::int32_t both = lo <= hi ? count_interval(lo, hi) : 0;
+                    count_matches(2, both);
+                    count_matches(1, count_interval(c0.cur_doc, end0) - both);
+                    count_matches(1, count_interval(c1.cur_doc, end1) - both);
+                    continue;
+                }
+                std::size_t p0 = c0.pos;
+                std::size_t p1 = c1.pos;
+                while (p0 < c0.n_ps && p1 < c1.n_ps) {
+                    const std::uint32_t d0 = c0.doc_ids[p0];
+                    const std::uint32_t d1 = c1.doc_ids[p1];
+                    if (d0 == d1) {
+                        if (all_alive || sref.is_alive(d0)) count_matches(2, 1);
+                        ++p0;
+                        ++p1;
+                    } else if (d0 < d1) {
+                        if (all_alive || sref.is_alive(d0)) count_matches(1, 1);
+                        ++p0;
+                    } else {
+                        if (all_alive || sref.is_alive(d1)) count_matches(1, 1);
+                        ++p1;
+                    }
+                }
+                const auto count_tail = [&](const SegTermCursor& c, std::size_t pos) noexcept {
+                    if (pos == c.n_ps) return;
+                    if (all_alive) {
+                        count_matches(1, static_cast<std::int32_t>(c.n_ps - pos));
+                    } else if (c.doc_ids[c.n_ps - 1] - c.doc_ids[pos] == c.n_ps - pos - 1) {
+                        count_matches(1, count_interval(c.doc_ids[pos], c.doc_ids[c.n_ps - 1]));
+                    } else {
+                        std::int32_t live = 0;
+                        for (; pos < c.n_ps; ++pos) live += sref.is_alive(c.doc_ids[pos]);
+                        count_matches(1, live);
+                    }
+                };
+                count_tail(c0, p0);
+                count_tail(c1, p1);
+                continue;
+            }
+
             const bool can_match_primary = (2 >= required_primary);
             const bool both_idf_pos = (idf0 > 0.0 && idf1 > 0.0);
             const double max_pair_ub = c0.max_score + c1.max_score;
