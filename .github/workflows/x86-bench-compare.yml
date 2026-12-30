@@ -2,6 +2,8 @@ name: x86 Same-Machine Microbench Compare
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
