@@ -433,142 +433,6 @@ void dsa_ntt_ifma(std::int32_t* dst, const std::int32_t* src) noexcept {
     if constexpr (Inverse) outer(dst, dst);
 }
 
-// 16-wide signed Montgomery product matching the AVX-512 pointwise kernel.
-[[gnu::target("avx512f"), gnu::always_inline]]
-inline __m512i dsa_mont_mul_avx512(__m512i va, __m512i vb) noexcept {
-    const __m512i q = _mm512_set1_epi32(kDsaQ);
-    const __m512i qinv = _mm512_set1_epi32(static_cast<int>(kDsaQInv));
-    const __m512i even_prod = _mm512_mul_epi32(va, vb);
-    const __m512i odd_prod = _mm512_mul_epi32(_mm512_srli_epi64(va, 32), _mm512_srli_epi64(vb, 32));
-    const __m512i even_t = _mm512_mul_epi32(even_prod, qinv);
-    const __m512i odd_t = _mm512_mul_epi32(odd_prod, qinv);
-    const __m512i even = _mm512_srli_epi64(_mm512_sub_epi64(even_prod, _mm512_mul_epi32(even_t, q)), 32);
-    const __m512i odd = _mm512_srli_epi64(_mm512_sub_epi64(odd_prod, _mm512_mul_epi32(odd_t, q)), 32);
-    return _mm512_or_si512(even, _mm512_slli_epi64(odd, 32));
-}
-
-struct DsaAvx512ShortLayer {
-    alignas(64) std::array<std::int32_t, 16> pack_u{};
-    alignas(64) std::array<std::int32_t, 16> pack_v{};
-    alignas(64) std::array<std::int32_t, 16> unpack{};
-    alignas(64) std::array<std::int32_t, 16> zeta{};
-};
-
-template<bool Inverse>
-consteval std::array<std::array<DsaAvx512ShortLayer, 16>, 4> build_dsa_avx512_short_layers() noexcept {
-    std::array<std::array<DsaAvx512ShortLayer, 16>, 4> layers{};
-    constexpr int kLens[4] = {Inverse ? 1 : 8, Inverse ? 2 : 4, Inverse ? 4 : 2, Inverse ? 8 : 1};
-    int k = Inverse ? 0 : 16;
-    for (int li = 0; li < 4; ++li) {
-        const int len = kLens[li];
-        for (int vec = 0; vec < 16; ++vec) {
-            auto& layer = layers[static_cast<std::size_t>(li)][static_cast<std::size_t>(vec)];
-            int pair = 0;
-            for (int start = 0; start < 16; start += 2 * len) {
-                const std::int32_t z = Inverse ? kDsaTbl.inv_zetas[static_cast<std::size_t>(k)]
-                                               : kDsaTbl.zetas[static_cast<std::size_t>(k)];
-                ++k;
-                for (int j = 0; j < len; ++j) {
-                    layer.pack_u[static_cast<std::size_t>(pair)] = start + j;
-                    layer.pack_v[static_cast<std::size_t>(pair)] = start + j + len;
-                    layer.zeta[static_cast<std::size_t>(pair)] = z;
-                    layer.unpack[static_cast<std::size_t>(start + j)] = pair;
-                    layer.unpack[static_cast<std::size_t>(start + j + len)] = 16 + pair;
-                    ++pair;
-                }
-            }
-            for (int i = 8; i < 16; ++i) {
-                layer.pack_u[static_cast<std::size_t>(i)] = layer.pack_u[static_cast<std::size_t>(i - 8)];
-                layer.pack_v[static_cast<std::size_t>(i)] = layer.pack_v[static_cast<std::size_t>(i - 8)];
-                layer.zeta[static_cast<std::size_t>(i)] = layer.zeta[static_cast<std::size_t>(i - 8)];
-            }
-        }
-    }
-    return layers;
-}
-
-constexpr auto kDsaAvx512ShortFwd = build_dsa_avx512_short_layers<false>();
-constexpr auto kDsaAvx512ShortInv = build_dsa_avx512_short_layers<true>();
-
-[[gnu::target("avx512f"), gnu::always_inline]]
-inline void dsa_ct_bfly_avx512(__m512i& u, __m512i& v, __m512i z) noexcept {
-    const __m512i t = dsa_mont_mul_avx512(v, z);
-    v = _mm512_sub_epi32(u, t);
-    u = _mm512_add_epi32(u, t);
-}
-
-[[gnu::target("avx512f"), gnu::always_inline]]
-inline void dsa_gs_bfly_avx512(__m512i& u, __m512i& v, __m512i z) noexcept {
-    const __m512i t = _mm512_sub_epi32(u, v);
-    u = _mm512_add_epi32(u, v);
-    v = dsa_mont_mul_avx512(t, z);
-}
-
-template<bool Inverse>
-[[gnu::target("avx512f"), gnu::always_inline]]
-inline void dsa_short_layer_avx512(__m512i& r, const DsaAvx512ShortLayer& layer) noexcept {
-    __m512i u = _mm512_permutexvar_epi32(_mm512_loadu_si512(layer.pack_u.data()), r);
-    __m512i v = _mm512_permutexvar_epi32(_mm512_loadu_si512(layer.pack_v.data()), r);
-    const __m512i z = _mm512_loadu_si512(layer.zeta.data());
-    if constexpr (Inverse) dsa_gs_bfly_avx512(u, v, z);
-    else dsa_ct_bfly_avx512(u, v, z);
-    r = _mm512_permutex2var_epi32(u, _mm512_loadu_si512(layer.unpack.data()), v);
-}
-
-template<bool Inverse>
-[[gnu::target("avx512f")]]
-void dsa_ntt_avx512(std::int32_t* dst, const std::int32_t* src) noexcept {
-    __m512i r[16];
-    for (int i = 0; i < 16; ++i)
-        r[i] = _mm512_loadu_si512(src + i * 16);
-
-    if constexpr (!Inverse) {
-        const __m512i z128 = _mm512_set1_epi32(kDsaTbl.zetas[1]);
-        for (int i = 0; i < 8; ++i) dsa_ct_bfly_avx512(r[i], r[i + 8], z128);
-        for (int g = 0; g < 2; ++g) {
-            const __m512i z = _mm512_set1_epi32(kDsaTbl.zetas[static_cast<std::size_t>(2 + g)]);
-            for (int i = 0; i < 4; ++i) dsa_ct_bfly_avx512(r[g * 8 + i], r[g * 8 + i + 4], z);
-        }
-        for (int g = 0; g < 4; ++g) {
-            const __m512i z = _mm512_set1_epi32(kDsaTbl.zetas[static_cast<std::size_t>(4 + g)]);
-            for (int i = 0; i < 2; ++i) dsa_ct_bfly_avx512(r[g * 4 + i], r[g * 4 + i + 2], z);
-        }
-        for (int g = 0; g < 8; ++g) {
-            const __m512i z = _mm512_set1_epi32(kDsaTbl.zetas[static_cast<std::size_t>(8 + g)]);
-            dsa_ct_bfly_avx512(r[g * 2], r[g * 2 + 1], z);
-        }
-        for (int li = 0; li < 4; ++li)
-            for (int vec = 0; vec < 16; ++vec)
-                dsa_short_layer_avx512<false>(r[vec], kDsaAvx512ShortFwd[static_cast<std::size_t>(li)][static_cast<std::size_t>(vec)]);
-    } else {
-        for (int li = 0; li < 4; ++li)
-            for (int vec = 0; vec < 16; ++vec)
-                dsa_short_layer_avx512<true>(r[vec], kDsaAvx512ShortInv[static_cast<std::size_t>(li)][static_cast<std::size_t>(vec)]);
-        for (int g = 0; g < 8; ++g) {
-            const __m512i z = _mm512_set1_epi32(kDsaTbl.inv_zetas[static_cast<std::size_t>(240 + g)]);
-            dsa_gs_bfly_avx512(r[g * 2], r[g * 2 + 1], z);
-        }
-        for (int g = 0; g < 4; ++g) {
-            const __m512i z = _mm512_set1_epi32(kDsaTbl.inv_zetas[static_cast<std::size_t>(248 + g)]);
-            for (int i = 0; i < 2; ++i) dsa_gs_bfly_avx512(r[g * 4 + i], r[g * 4 + i + 2], z);
-        }
-        for (int g = 0; g < 2; ++g) {
-            const __m512i z = _mm512_set1_epi32(kDsaTbl.inv_zetas[static_cast<std::size_t>(252 + g)]);
-            for (int i = 0; i < 4; ++i) dsa_gs_bfly_avx512(r[g * 8 + i], r[g * 8 + i + 4], z);
-        }
-        const __m512i zf = _mm512_set1_epi32(kDsaTbl.inv_zetas[255]);
-        const __m512i zfused = _mm512_set1_epi32(kDsaTbl.inv_zetas[254]);
-        for (int i = 0; i < 8; ++i) {
-            const __m512i diff = _mm512_sub_epi32(r[i], r[i + 8]);
-            r[i] = dsa_mont_mul_avx512(_mm512_add_epi32(r[i], r[i + 8]), zf);
-            r[i + 8] = dsa_mont_mul_avx512(diff, zfused);
-        }
-    }
-
-    for (int i = 0; i < 16; ++i)
-        _mm512_storeu_si512(dst + i * 16, r[i]);
-    _mm256_zeroupper();
-}
 #endif
 
 void dsa_poly_ntt(std::int32_t a[256]) noexcept {
@@ -577,11 +441,6 @@ void dsa_poly_ntt(std::int32_t a[256]) noexcept {
 #else
 #if defined(__x86_64__)
     if (dsa_has_ifma()) return dsa_ntt_ifma<false>(a, a);
-    // The 16-wide vpmuldq NTT was slower than the fused AVX2 kernel on EPYC 9V74.
-    if (dsa_x86_has_avx512f() && !dsa_x86_is_amd()) {
-        dsa_ntt_avx512<false>(a, a);
-        return;
-    }
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_ntt_avx2(a, kDsaTbl.zetas.data());
         return;
@@ -607,10 +466,6 @@ void dsa_poly_invntt(std::int32_t a[256]) noexcept {
 #else
 #if defined(__x86_64__)
     if (dsa_has_ifma()) return dsa_ntt_ifma<true>(a, a);
-    if (dsa_x86_has_avx512f() && !dsa_x86_is_amd()) {
-        dsa_ntt_avx512<true>(a, a);
-        return;
-    }
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_invntt_avx2(a, kDsaTbl.inv_zetas.data());
         return;
@@ -682,10 +537,6 @@ void dsa_poly_ntt_out(std::int32_t dst[256], const std::int32_t src[256]) noexce
 #else
 #if defined(__x86_64__)
     if (dsa_has_ifma()) return dsa_ntt_ifma<false>(dst, src);
-    if (dsa_x86_has_avx512f() && !dsa_x86_is_amd()) {
-        dsa_ntt_avx512<false>(dst, src);
-        return;
-    }
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_ntt_out_avx2(dst, src, kDsaTbl.zetas.data());
         return;
