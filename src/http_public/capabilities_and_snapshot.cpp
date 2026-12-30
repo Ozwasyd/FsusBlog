@@ -4090,8 +4090,10 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 : preencode_list_slice("archive", start, 20);
         }
 
-        const bool same_neighbor_inputs = prev_snap &&
-            prev_snap->preencoded_neighbor_aeds.size() == snap->articles.size() &&
+        // Neighbor frames encode only their ordered adjacent article entries, not
+        // generation. Share the whole byte projection only on an exact input match.
+        const bool same_neighbor_inputs = prev_snap && prev_snap->preencoded_neighbor_aeds &&
+            prev_snap->preencoded_neighbor_aeds->size() == snap->articles.size() &&
             prev_snap->articles.size() == snap->articles.size() &&
             std::ranges::equal(snap->articles, prev_snap->articles, [](const auto& a, const auto& b) {
                 return a.id == b.id && a.created_at_ms == b.created_at_ms && a.title() == b.title();
@@ -4099,7 +4101,10 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         if (same_neighbor_inputs) [[likely]] {
             snap->preencoded_neighbor_aeds = prev_snap->preencoded_neighbor_aeds;
         } else {
-            snap->preencoded_neighbor_aeds.resize(snap->articles.size());
+            // Keep the original dense byte vectors for changed projections; no
+            // per-frame reference counts or owners are needed on this path.
+            auto frames = std::make_shared<std::vector<std::vector<std::uint8_t>>>();
+            frames->resize(snap->articles.size());
             for (std::size_t i = 0; i < snap->articles.size(); ++i) {
                 constexpr std::string_view chronological_reason = "chronological";
                 const auto chronological = [&](const contracts::PublishedArticleRecord& article) {
@@ -4110,9 +4115,10 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 std::optional<contracts::RelatedReadingEntry> next;
                 if (i + 1 < snap->articles.size()) previous = chronological(snap->articles[i + 1]);
                 if (i > 0) next = chronological(snap->articles[i - 1]);
-                snap->preencoded_neighbor_aeds[i] = contracts::encode_related_reading_frame(
+                (*frames)[i] = contracts::encode_related_reading_frame(
                     snap->generation, previous, next, {});
             }
+            snap->preencoded_neighbor_aeds = std::move(frames);
         }
 
         const bool same_categories_frame = prev_snap && !prev_snap->preencoded_categories_aeds.empty() &&
