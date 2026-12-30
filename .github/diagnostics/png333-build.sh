@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-base=8b1f97c1a6a6db6764904f598e66d721407a6557
-candidate=86b17024302ec1ab218093288b45e021243773be
+base=e4bc46e7b76ccec59d011ceb34d22be1aa5b7618
+candidate=ac45e42d27285735870f3e897de5c921b53c9dc3
 diag="${GITHUB_WORKSPACE}/.github/diagnostics"
 root="${RUNNER_TEMP}/png333"
 mkdir -p "$root"

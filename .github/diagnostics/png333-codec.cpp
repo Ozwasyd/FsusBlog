@@ -27,7 +27,7 @@ int main(int argc,char**argv) {
     const std::string_view mode=argv[1];
     if (mode=="verify") {
         crypto::Sha384 hash;
-        for(bool random:{false,true}) for(auto [w,h]:std::initializer_list<std::pair<int,int>>{{1,1},{15,17},{128,128},{257,129},{1024,1024}}) {
+        for(bool random:{false,true}) for(auto [w,h]:std::initializer_list<std::pair<int,int>>{{1,1},{15,17},{128,128},{255,128},{255,129},{257,129},{1024,1024}}) {
             auto bmp=fixture(w,h,random);
             auto png=image::encode_png(bmp);
             auto dec=image::decode_png(png);
@@ -71,7 +71,8 @@ int main(int argc,char**argv) {
     }
     const bool random = std::stoi(argv[2])==1, norm=std::stoi(argv[3])==1;
     const int side=std::stoi(argv[4]);
-    const auto bmp=fixture(side,side,random);
+    const int height=argc>=6?std::stoi(argv[5]):side;
+    const auto bmp=fixture(side,height,random);
     const auto png=image::encode_png(bmp);
     std::uint64_t sum=0;
     auto one=[&](int i) {
@@ -85,10 +86,10 @@ int main(int argc,char**argv) {
         std::size_t bytes=0,count=0;fsus_alloc_stop(&bytes,&count);
         std::cout<<bytes<<' '<<count<<' '<<sum<<'\n';return 0;
     }
-    const int repeats=std::max(3,(norm?2000000:10000000)/(side*side));
+    const int repeats=std::max(3,(norm?2000000:10000000)/(side*height));
     timespec t{},e{};clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t);
     for(int i=0;i<repeats;++i)one(i);
     clock_gettime(CLOCK_THREAD_CPUTIME_ID,&e);
     const double ns=(e.tv_sec-t.tv_sec)*1e9+(e.tv_nsec-t.tv_nsec);
-    std::cout<<std::format("{:.6f} {} {}\n",ns/(repeats*double(side*side)),repeats,sum);
+    std::cout<<std::format("{:.6f} {} {}\n",ns/(repeats*double(side*height)),repeats,sum);
 }
