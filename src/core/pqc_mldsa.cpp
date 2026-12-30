@@ -165,6 +165,15 @@ namespace {
 #endif
 
 #if defined(__x86_64__)
+[[nodiscard]] inline bool dsa_x86_is_amd() noexcept {
+    static const bool amd = []() noexcept -> bool {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        if (!__get_cpuid(0, &a, &b, &c, &d)) return false;
+        return b == 0x68747541u && d == 0x69746e65u && c == 0x444d4163u;
+    }();
+    return amd;
+}
+
 [[nodiscard]] inline bool dsa_x86_has_avx2() noexcept {
 #if defined(__AVX2__)
     return true;
@@ -587,7 +596,8 @@ inline void dsa_poly_ntt_with_qinv(std::int32_t a[256], std::int32_t a_qinv[256]
         dsa_poly_invntt(out);
         return;
     }
-    if (dsa_x86_has_avx2()) [[likely]] {
+    // The fused AVX2 pointwise/invNTT head stayed slightly slower on EPYC 7763.
+    if (dsa_x86_has_avx2() && !dsa_x86_is_amd()) [[likely]] {
         fsus_mldsa_pointwise_invntt_avx2(out, a, c, kDsaTbl.inv_zetas.data());
         return;
     }
