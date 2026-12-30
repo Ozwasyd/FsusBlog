@@ -259,6 +259,115 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(decode_aeds(raw)[0], 33081)
 
+    def test_draft_rollback_copies_stored_revision_atomically(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with isolated_stack() as s:
+            _, _, auth = s.ensure_admin()
+            published_id, _ = s.ensure_articles()
+            title = "Stored rollback source | 中文"
+            body = "源😀\n" + "0123456789abcdef" * (16 * 1024)
+
+            def save(article_id: int, rev: int, text: str) -> tuple[int, int]:
+                payload = struct.pack("<iq", article_id, rev) + uuid.uuid4().bytes
+                payload += aeds_text(title) + aeds_text(text)
+                st, _, _, reply = s.req("POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, payload), auth)
+                self.assertEqual(st, 200, reply)
+                return struct.unpack_from("<iq", decode_aeds(reply)[1])
+
+            def rollback(article_id: int, expected: int, source: int) -> tuple[int, bytes]:
+                payload = struct.pack("<iqq", article_id, expected, source) + uuid.uuid4().bytes
+                payload += aeds_text("Restore previous draft")
+                st, _, _, reply = s.req("POST", "/api/v2/authoring/rollback.aeds", encode_aeds(32802, payload), auth)
+                return st, reply
+
+            article_id, initial_rev = save(0, 0, body)
+            self.assertEqual(initial_rev, 1)
+            summary = "Stored rollback summary"
+            tag_ids = sorted(s.tag_ids[:2])
+            # The source revision contains metadata that differs from the current draft.
+            s.admin_sql(f"UPDATE public.article_revision SET author_summary = '{summary}' "
+                        f"WHERE article_id = {article_id} AND revision = 1")
+            s.admin_sql(f"INSERT INTO public.article_revision_category VALUES ({article_id}, 1, {s.cat_id})")
+            s.admin_sql("INSERT INTO public.article_revision_tag VALUES " +
+                        ", ".join(f"({article_id}, 1, {tag})" for tag in tag_ids))
+            _, second_rev = save(article_id, 1, "Current draft")
+            self.assertEqual(second_rev, 2)
+            # Create a legitimate sparse revision history in the isolated fixture.
+            s.admin_sql(f"INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                        f"SELECT article_id, 4, title, body, clock_timestamp() FROM public.article_revision "
+                        f"WHERE article_id = {article_id} AND revision = 2; "
+                        f"UPDATE public.article SET revision = 4 WHERE id = {article_id}")
+
+            for expected, source, status, message in (
+                (3, 1, 409, b"Draft revision changed."),
+                (4, 3, 404, b"Source revision not found."),
+            ):
+                st, reply = rollback(article_id, expected, source)
+                self.assertEqual(st, status, reply)
+                self.assertIn(message, decode_aeds(reply)[1])
+
+            owner = s.sql(f"SELECT owner_id FROM public.article WHERE id = {article_id}")
+            foreign = uuid.uuid4()
+            s.admin_sql(f"INSERT INTO public.blog_user (id, name, role, enabled, generation) "
+                        f"VALUES ('{foreign}', 'rollback-foreign-owner', 'user', true, 1); "
+                        f"UPDATE public.article SET owner_id = '{foreign}' WHERE id = {article_id}")
+            st, reply = rollback(article_id, 4, 1)
+            self.assertEqual(st, 404, reply)
+            self.assertIn(b"Draft not found.", decode_aeds(reply)[1])
+            s.admin_sql(f"UPDATE public.article SET owner_id = '{owner}', deleted = true WHERE id = {article_id}")
+            st, reply = rollback(article_id, 4, 1)
+            self.assertEqual(st, 404, reply)
+            s.admin_sql(f"UPDATE public.article SET deleted = false WHERE id = {article_id}")
+
+            constraint = "e2e_reject_rollback_category"
+            s.admin_sql(f"ALTER TABLE public.article_revision_category ADD CONSTRAINT {constraint} "
+                        f"CHECK (article_id <> {article_id} OR revision <> 5)")
+            try:
+                st, reply = rollback(article_id, 4, 1)
+                self.assertEqual(st, 500, reply)
+                self.assertEqual(s.sql(f"SELECT revision FROM public.article WHERE id = {article_id}"), "4")
+                self.assertEqual(s.sql(f"SELECT count(*) FROM public.article_revision "
+                                       f"WHERE article_id = {article_id} AND revision = 5"), "0")
+            finally:
+                s.admin_sql(f"ALTER TABLE public.article_revision_category DROP CONSTRAINT {constraint}")
+
+            # The existing FOR UPDATE/expected-revision contract permits one winner.
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                replies = list(executor.map(lambda _: rollback(article_id, 4, 1), range(2)))
+            self.assertEqual(sorted(st for st, _ in replies), [200, 409], replies)
+            expected_reply = encode_aeds(32770, struct.pack("<iq", article_id, 5)
+                                         + aeds_text(title) + aeds_text(body) + b"\0")
+            self.assertEqual(next(reply for st, reply in replies if st == 200), expected_reply)
+            self.assertEqual(s.sql(
+                f"SELECT a.revision = 5 AND a.title = r.title AND a.body = r.body "
+                f"AND r.title = src.title AND r.body = src.body "
+                f"AND r.author_summary = src.author_summary AND r.happened_at <= a.updated_at "
+                f"FROM public.article a JOIN public.article_revision r ON (r.article_id, r.revision) = (a.id, a.revision) "
+                f"JOIN public.article_revision src ON src.article_id = a.id AND src.revision = 1 WHERE a.id = {article_id}"
+            ), "t")
+            self.assertEqual(s.sql(f"SELECT category_id FROM public.article_revision_category "
+                                   f"WHERE article_id = {article_id} AND revision = 5"), str(s.cat_id))
+            self.assertEqual(s.sql(f"SELECT string_agg(tag_id::text, ',' ORDER BY tag_id) FROM public.article_revision_tag "
+                                   f"WHERE article_id = {article_id} AND revision = 5"), ",".join(map(str, tag_ids)))
+
+            # Rolling back a private draft never withdraws the existing publication.
+            prior_publication = s.sql(f"SELECT publication_id FROM public.article_publication WHERE article_id = {published_id}")
+            source = s.art_rev
+            _, current = save(published_id, source, "Private edit after publication")
+            st, reply = rollback(published_id, current, source)
+            self.assertEqual(st, 200, reply)
+            self.assertEqual(reply, encode_aeds(32770, struct.pack("<iq", published_id, current + 1)
+                                                + aeds_text(s.art_title) + aeds_text(s.art_body) + b"\1"))
+            self.assertEqual(s.sql(f"SELECT publication_id FROM public.article_publication WHERE article_id = {published_id}"),
+                             prior_publication)
+
+            # The epoch is the durable fence; no mutation is permitted after it advances.
+            s.admin_sql("UPDATE public.instance_lease_state SET epoch = epoch + 1 WHERE singleton")
+            st, reply = rollback(article_id, 5, 1)
+            self.assertEqual(st, 503, reply)
+            self.assertEqual(s.sql(f"SELECT revision FROM public.article WHERE id = {article_id}"), "5")
+
     def test_04_draft_save_receipts_metadata_and_body_edit_chain(self) -> None:
         s = shared_stack()
         _, _, auth = s.ensure_admin()
