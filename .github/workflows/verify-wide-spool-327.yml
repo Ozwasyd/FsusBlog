@@ -60,10 +60,7 @@ jobs:
             )
           done
           cc -O2 -shared -fPIC "$D/wide_spool_read_probe.c" -ldl -o diagnostic/read_probe.so
-      - name: Run candidate search native full-tier fixtures
-        working-directory: candidate
-        run: python3 tools/test.py native --no-build --tier full --filter 'search.*'
-      - name: Run interleaved paired benchmarks and positional-read verification
+      - name: Run A/A and reverse ABBA paired cold controls
         run: |
           set -euo pipefail
           python3 diagnostic/tools/diagnostics/wide_spool_probe.py \

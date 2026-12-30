@@ -25,9 +25,12 @@ int main(int argc, char** argv) {
     }
     auto measure = [&](std::string_view label, auto&& work) {
         std::cerr << "MARK " << label << " BEGIN\n";
+        const auto cpu_begin = std::clock();
         auto t = Clock::now();
         work();
         const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - t).count();
+        const auto cpu_ticks = std::clock() - cpu_begin;
+        std::cerr << "CPU_TICKS " << label << ' ' << cpu_ticks << '\n';
         std::cerr << "MARK " << label << " END " << ms << " ms\n";
     };
     contracts::PublicSearchEngine base, unchanged, edited;
