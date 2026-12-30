@@ -776,6 +776,175 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     lease.stop();
 }
 
+void test_pg_neighbor_frame_incremental_reuse() {
+    using Class = pg::DbClass;
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{};
+    opts.num_articles = 7;
+    (void)fsus::test::seed_dataset(db, opts);
+
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "InstanceLease::start schema verification");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool pool(cfg, 1);
+    pool.prewarm(1);
+    server::Publications pubs(caps, lease);
+    server::InboxStreamHub inbox;
+    server::ServerRuntimeContext runtime{
+        .capabilities = caps, .lease = lease, .pool = pool, .publications = pubs, .inbox_hub = inbox
+    };
+    http::Router router;
+    server::map_public_and_media_endpoints(router, runtime);
+    http::RequestPipelineConfig config;
+    config.lease_is_current = [&] { return lease.is_current(); };
+    http::HttpServer http_server(router, config);
+    const auto dispatch = [&](std::int32_t id, std::int64_t generation) {
+        http::Request request;
+        request.on_reactor_thread = true;
+        require(http::assign_request_target(std::format(
+            "/api/binary/article/{}/related.aeds?publication={}&neighbors=1", id, generation), request),
+            "Valid neighbor request target");
+        return http_server.dispatch_through_pipeline(request);
+    };
+    using Snapshot = std::shared_ptr<const server::PublicSnapshot>;
+    const auto check = [&](const Snapshot& current, const Snapshot& old = {}) {
+        const auto& owner = current->preencoded_neighbor_aeds;
+        require(owner && owner->size() == current->articles.size(),
+                "Every visible article has a neighbor frame");
+        // The projection may only be reused as a whole, independent of whether
+        // individual frame bytes happen to be unchanged.
+        const bool same_inputs = old && std::ranges::equal(
+            current->articles, old->articles, [](const auto& a, const auto& b) {
+                return a.id == b.id && a.created_at_ms == b.created_at_ms && a.title() == b.title();
+            });
+        if (old) require((owner == old->preencoded_neighbor_aeds) == same_inputs,
+                         "Only a completely unchanged ordered projection retains its owner");
+        for (std::size_t i = 0; i < current->articles.size(); ++i) {
+            const auto& article = current->articles[i];
+            const auto entry = [](const auto& a) {
+                return contracts::RelatedReadingEntry{a.id, a.created_at_ms, a.title(), std::nullopt, "chronological"};
+            };
+            std::optional<contracts::RelatedReadingEntry> previous, next;
+            if (i + 1 < current->articles.size()) previous = entry(current->articles[i + 1]);
+            if (i > 0) next = entry(current->articles[i - 1]);
+            const auto expected = contracts::encode_related_reading_frame(current->generation, previous, next, {});
+            const auto& frame = (*owner)[i];
+            require(frame == expected, "Neighbor frame equals fresh encoding in chronological order");
+            const auto response = dispatch(article.id, article.published_generation);
+            const auto body = fsus::test::resp_body_span(response);
+            require(response.status == 200 && response.worker_lane == http::WorkerLane::None &&
+                    body.data() == frame.data() && std::ranges::equal(body, expected) &&
+                    response.header(wire::headers::SearchIndexGeneration).value_or("") == current->generation_header,
+                    "The reactor borrows the exact current bytes and emits the current generation header");
+        }
+        return same_inputs;
+    };
+
+    const auto initial = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(initial->articles.size() == 7 && !check(initial), "Cold build includes all seven articles");
+    const auto warm = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(check(warm, initial), "Unchanged refresh shares the entire neighbor projection");
+
+    // Body-only publication changes generation but none of the encoded neighbor fields.
+    republish_snapshot_fixture_article(db, 4);
+    const auto body_edit = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(body_edit->generation != warm->generation && check(body_edit, warm),
+            "A body-only publication retains the projection and refreshes response headers");
+    require(dispatch(4, warm->articles[warm->article_index_by_id.at(4)].published_generation).status == 409,
+            "Reused bytes do not bypass the current publication-coordinate check");
+
+    {
+        const std::array key{pg::PgParam::i32(4)};
+        pg::PgTransaction tx(db);
+        (void)db.execute(
+            "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+            "SELECT ar.article_id, ar.revision+1, ar.title || ' revised', ar.body, now(), ar.author_summary "
+            "FROM public.article_publication ap JOIN public.article_revision ar "
+            "ON (ar.article_id, ar.revision)=(ap.article_id, ap.revision) WHERE ap.article_id=$1", key);
+        (void)db.execute(
+            "UPDATE public.article_publication SET revision=revision+1, publication_no=publication_no+1, "
+            "publication_id=(SELECT MAX(publication_id)+1 FROM public.article_publication), published_at=now() "
+            "WHERE article_id=$1", key);
+        (void)db.execute(
+            "UPDATE public.article a SET revision=ap.revision, published_revision=ap.revision, "
+            "publication_count=ap.publication_no, title=ar.title, updated_at=now() "
+            "FROM public.article_publication ap JOIN public.article_revision ar "
+            "ON (ar.article_id, ar.revision)=(ap.article_id, ap.revision) WHERE a.id=ap.article_id AND a.id=$1", key);
+        tx.commit();
+    }
+    const auto renamed = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(renamed->articles[renamed->article_index_by_id.at(4)].title().ends_with(" revised") &&
+            !check(renamed, body_edit), "A middle title change rebuilds the neighbor projection");
+
+    (void)db.execute(
+        "WITH a AS ("
+        " INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted, created_at)"
+        " SELECT owner_id, 1, 'Inserted neighbor', 'Neighbor body', 1, 1, false, created_at - interval '30 seconds'"
+        " FROM public.article WHERE id=4 RETURNING id, title, body, created_at"
+        "), r AS ("
+        " INSERT INTO public.article_revision (article_id, revision, title, body, happened_at)"
+        " SELECT id, 1, title, body, created_at FROM a RETURNING article_id, revision, happened_at"
+        ") INSERT INTO public.article_publication (article_id, publication_id, revision, published_at)"
+        " SELECT article_id, (SELECT MAX(publication_id)+1 FROM public.article_publication), revision, happened_at FROM r");
+    const auto inserted = pubs.rebuild_from_db(pool, Class::PublicRead);
+    const auto inserted_slot = inserted->article_index_by_id.at(8);
+    require(inserted->articles.size() == 8 && inserted_slot == 4 &&
+            !check(inserted, renamed), "Middle insertion rebuilds the projection in shifted order");
+
+    // Same timestamp as another article tests the descending ID tie breaker as well.
+    (void)db.execute("UPDATE public.article SET created_at=(SELECT created_at FROM public.article WHERE id=5) WHERE id=1");
+    const auto reordered = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(reordered->article_index_by_id.at(1) == reordered->article_index_by_id.at(5) + 1 &&
+            !check(reordered, inserted), "Timestamp change and ID tie break replace the projection");
+
+    // PostgreSQL retains microsecond ordering even when both wire timestamps
+    // truncate to the same millisecond. Do not merge by the wire timestamp and
+    // descending ID alone, or infer neighboring slots from those lossy keys.
+    (void)db.execute("UPDATE public.article SET created_at=(SELECT created_at FROM public.article WHERE id=5) "
+                     "+ interval '200 microseconds' WHERE id=1");
+    const auto submillisecond = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(submillisecond->article_index_by_id.at(1) + 1 == submillisecond->article_index_by_id.at(5) &&
+            submillisecond->articles[submillisecond->article_index_by_id.at(1)].created_at_ms ==
+                submillisecond->articles[submillisecond->article_index_by_id.at(5)].created_at_ms &&
+            !check(submillisecond, reordered),
+            "Sub-millisecond database order wins over the truncated wire timestamp and ID order");
+
+    const auto withdrawn_pub = submillisecond->articles[submillisecond->article_index_by_id.at(8)].published_generation;
+    auto held_response = dispatch(8, withdrawn_pub);
+    const auto held_body = fsus::test::resp_body_span(held_response);
+    const std::vector<std::uint8_t> held_bytes(held_body.begin(), held_body.end());
+    {
+        pg::PgTransaction tx(db);
+        (void)db.execute("UPDATE public.article SET published_revision=NULL WHERE id=8");
+        (void)db.execute("DELETE FROM public.article_publication WHERE article_id=8");
+        tx.commit();
+    }
+    const auto withdrawn = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(withdrawn->articles.size() == 7 && !withdrawn->article_index_by_id.contains(8) &&
+            !check(withdrawn, submillisecond) && dispatch(8, withdrawn_pub).status == 404,
+            "Withdrawal removes the article and rebuilds the projection");
+    require(std::ranges::equal(fsus::test::resp_body_span(held_response), held_bytes),
+            "In-flight responses retain immutable prior bytes without re-exposing them to new requests");
+    held_response = {};
+
+    (void)db.execute("UPDATE public.article SET deleted=true WHERE id<>7");
+    const auto single = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(single->articles.size() == 1 && !check(single, withdrawn),
+            "The sole remaining article has neither neighbor despite retained deleted publication rows");
+    (void)db.execute("UPDATE public.article SET created_at=created_at+interval '1 second' WHERE id=7");
+    const auto single_shifted = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(single_shifted->articles.size() == 1 && !check(single_shifted, single) &&
+            *single_shifted->preencoded_neighbor_aeds == *single->preencoded_neighbor_aeds,
+            "Even byte-identical singleton output receives a new owner when its exact input changes");
+    (void)db.execute("UPDATE public.article SET deleted=true WHERE id=7");
+    const auto empty = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(empty->articles.empty() && !check(empty, single_shifted) &&
+            dispatch(7, single_shifted->articles.front().published_generation).status == 404,
+            "Empty publication set holds no neighbor frames and rejects the last deleted article");
+    lease.stop();
+}
+
 void test_pg_comment_roots_pipeline_timeout() {
     auto cfg = fsus::test::require_pg_config();
     cfg.command_timeout_ms = 6'000;
@@ -2200,6 +2369,7 @@ const fsus::test::Registrar reg_hot_ref{"pg", "hot_articles_refresh_parity", fsu
 const fsus::test::Registrar reg_cold_fmt{"pg", "cold_artifact_format_parity", fsus::test::Tier::Fast, test_pg_cold_artifact_format_parity};
 const fsus::test::Registrar reg_cold_reuse{"pg", "cold_html_reuse", fsus::test::Tier::Fast, test_pg_cold_html_reuse};
 const fsus::test::Registrar reg_snap_inc{"pg", "snapshot_incremental_read_and_taxonomy", fsus::test::Tier::Fast, test_pg_snapshot_incremental_read_and_taxonomy};
+const fsus::test::Registrar reg_neighbor_reuse{"pg", "neighbor_frame_incremental_reuse", fsus::test::Tier::Fast, test_pg_neighbor_frame_incremental_reuse};
 const fsus::test::Registrar reg_prewarm{"pg", "prewarm_parallel_parity", fsus::test::Tier::Full, test_pg_prewarm_parallel_parity};
 const fsus::test::Registrar reg_sitemap{"pg", "sitemap_page_boundary", fsus::test::Tier::Full, test_pg_sitemap_page_boundary};
 const fsus::test::Registrar reg_snap_10k{"pg", "snapshot_read_10k_soak", fsus::test::Tier::Soak, test_pg_snapshot_read_10k_soak};
