@@ -2057,26 +2057,31 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::int64_t cur_rev = arows[0][0].as_i64();
             if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
 
-            auto srows = db.query_args("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2",
-                cmd.id, cmd.source_revision);
-            if (srows.empty()) throw BusinessError(Rejection::NotFound, "Source revision not found.");
-
-            std::int64_t next_rev = cur_rev + 1;
-            std::string title = srows[0][0].as_str();
-            std::string body = srows[0][1].as_str();
-
-            std::array<pg::PgParam, 4> rp = {
-                pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev), pg::PgParam::text(title), pg::PgParam::text(body),
-            };
-            db.execute(
+            // Copy the stored content inside PostgreSQL. Only the new revision's response
+            // crosses the wire; neither write needs another copy of the title/body.
+            bool inserted = false;
+            std::int64_t next_rev = 0;
+            std::string title;
+            std::string body;
+            db.query_each_args(
                 "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                rp);
+                "SELECT article_id, $3 + 1::bigint, title, body, pg_catalog.clock_timestamp() "
+                "FROM public.article_revision WHERE article_id = $1 AND revision = $2 "
+                "RETURNING revision, title, body",
+                [&](const pg::PgRowView& row) {
+                    next_rev = row.as_i64(0);
+                    title = row.as_str(1);
+                    body = row.as_str(2);
+                    inserted = true;
+                }, cmd.id, cmd.source_revision, cur_rev);
+            if (!inserted) throw BusinessError(Rejection::NotFound, "Source revision not found.");
+
             copy_revision_metadata(db, cmd.id, cmd.source_revision, next_rev);
-            db.execute(
-                "UPDATE public.article SET revision = $2, title = $3, body = $4, updated_at = pg_catalog.clock_timestamp() "
-                "WHERE id = $1",
-                rp);
+            db.execute_args(
+                "UPDATE public.article a SET revision = $2, title = r.title, body = r.body, "
+                "updated_at = pg_catalog.clock_timestamp() FROM public.article_revision r "
+                "WHERE a.id = $1 AND r.article_id = a.id AND r.revision = $2",
+                cmd.id, next_rev);
 
             result = wire::Draft{cmd.id, next_rev, std::move(title), std::move(body), arows[0][1].as_bool()};
         });
