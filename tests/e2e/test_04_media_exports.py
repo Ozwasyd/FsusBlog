@@ -109,6 +109,21 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
             self.assertEqual(second, first)
             retry_status, _, _, retry = s.req("POST", f"{prefix}/finalize.aeds", b"", auth)
             self.assertEqual((retry_status, retry), first)
+
+            # A completed manifest determines the retry response even when
+            # stale fragment rows remain in a restored database.
+            stale_part = b"stale fragment"
+            s.sql(
+                "INSERT INTO public.private_media_upload_part (upload_id, part, digest, bytes) "
+                f"VALUES ('{upload_id}', 0, decode('{hashlib.sha384(stale_part).hexdigest()}', 'hex'), "
+                f"decode('{stale_part.hex()}', 'hex'))"
+            )
+            stale_status, _, _, stale_retry = s.req("POST", f"{prefix}/finalize.aeds", b"", auth)
+            self.assertEqual((stale_status, stale_retry), first)
+            self.assertEqual(
+                s.sql(f"SELECT count(*) FROM public.private_media_upload_part WHERE upload_id = '{upload_id}'"),
+                "1",
+            )
             self.assertEqual(s.sql("SELECT count(*) FROM public.private_media"), "1")
             private_files = [p for p in (s.data_dir / "private-media").iterdir() if p.is_file()]
             self.assertEqual(len(private_files), 1)
@@ -173,12 +188,17 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
                 f"VALUES ('{other_uid}', '{other_owner}', '{uuid.uuid4()}', 'foreign.png', 1, {len(png)}, {part_size}, "
                 f"decode('{full_dig}', 'hex'), clock_timestamp() + interval '1 hour')"
             )
+            foreign_part = bytes([0x21]) * part_size
             s.sql(
                 f"INSERT INTO public.private_media_upload_part (upload_id, part, digest, bytes) "
-                f"VALUES ('{other_uid}', 0, decode('{hashlib.sha384(png[:128]).hexdigest()}', 'hex'), "
-                f"decode('{png[:128].hex()}', 'hex'))"
+                f"VALUES ('{other_uid}', 0, decode('{hashlib.sha384(foreign_part).hexdigest()}', 'hex'), "
+                f"decode(repeat('21', {part_size}), 'hex'))"
             )
             self.assertEqual(s.req("POST", f"/api/v2/media/resumable/{other_uid}/finalize.aeds", b"", auth)[0], 404)
+            self.assertEqual(
+                s.sql(f"SELECT octet_length(bytes) FROM public.private_media_upload_part WHERE upload_id = '{other_uid}'"),
+                str(part_size),
+            )
 
             # 2. Gap (parts 0 and 2 uploaded, part 1 omitted) -> 409 Conflict
             gap_uid = begin_upload("gap.png", len(png), full_dig, part_size)
