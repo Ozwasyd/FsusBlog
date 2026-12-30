@@ -276,6 +276,84 @@ void test_live_search_ranked_blocks() {
           "Latest search counts retained duplicate slots and preserves their pagination order");
 }
 
+void test_two_term_latest_exact_suffix() {
+    using contracts::PublicSearchEngine;
+    using contracts::PublishedArticleRecord;
+    using wire::PublicSearchTotalRelation;
+    constexpr std::int32_t count = 640;
+
+    // Every document has category 1. Adding this redundant filter forces the
+    // existing general two-term route without changing the result set or IDF.
+    const auto compare = [](const PublicSearchEngine& engine) {
+        for (const std::string_view query : {"reactor 搜索", "reactor 搜索 absentunindexedterm"}) {
+            for (const std::size_t offset : {0u, 1u, 63u, 123u, 500u}) {
+                for (const std::size_t size : {1u, 10u, 64u}) {
+                    const auto a = engine.search_page(query, {}, {}, true, offset, size);
+                    const auto b = engine.search_page(query, 1, {}, true, offset, size);
+                    require(a.total_matches == b.total_matches && a.primary_count == b.primary_count &&
+                            a.relaxed_count == b.relaxed_count && a.total_relation == PublicSearchTotalRelation::Exact &&
+                            a.total_relation == b.total_relation && a.has_more == b.has_more &&
+                            a.page_hits.size() == b.page_hits.size(),
+                            "Latest two-term suffix counts and pagination match exhaustive filtered traversal");
+                    for (std::size_t i = 0; i < a.page_hits.size(); ++i) {
+                        const auto& x = a.page_hits[i];
+                        const auto& y = b.page_hits[i];
+                        check(x.article_id == y.article_id && std::bit_cast<std::uint64_t>(x.score) ==
+                              std::bit_cast<std::uint64_t>(y.score) && x.match_tier == y.match_tier &&
+                              x.snippet_field == y.snippet_field && x.snippet == y.snippet && x.highlights == y.highlights,
+                              "Latest two-term top-K retains the exact score, ordering, tier and UTF-16 snippets");
+                    }
+                }
+            }
+        }
+    };
+    for (const int shape : {0, 1, 2, 3}) {
+        std::vector<PublishedArticleRecord> docs;
+        for (std::int32_t id = count; id > 0; --id) {
+            auto& d = docs.emplace_back();
+            d.id = id;
+            d.revision = 1;
+            d.published_at_ms = id / 8;
+            d.category_id = 1;
+            // Dense coincident, overlapping, disjoint and sparse posting lists.
+            const bool a = shape == 0 || (shape == 1 ? id > 100 : shape == 2 ? id > 320 : id % 2 == 0);
+            const bool b = shape == 0 || (shape == 1 ? id < 500 : shape == 2 ? id <= 320 : id % 3 == 0);
+            std::string title = "Document";
+            if (a) title += id % 5 ? " reactor" : " reactor reactor";
+            if (b) title += id % 7 ? " 搜索" : " 搜索 搜索";
+            set_revision_text(d, std::move(title));
+        }
+        PublicSearchEngine base;
+        base.build(1, docs, false, false);
+        const auto page = base.search_page("reactor 搜索", {}, {}, true, 0, 1);
+        const std::int32_t expected_total = shape == 3 ? count / 2 + count / 3 - count / 6 : count;
+        const std::int32_t expected_primary = shape == 0 ? count : shape == 1 ? 399 : shape == 3 ? count / 6 : 0;
+        check(page.total_matches == expected_total && page.primary_count == expected_primary &&
+              page.relaxed_count == expected_total - expected_primary,
+              "Two-term union and intersection counts are exact for every posting distribution");
+        compare(base);
+
+        // Tombstones near the prefix and in the suffix, plus a one-document
+        // segment republished with later timestamp. Keep the base segment live.
+        auto changed = docs;
+        changed.erase(changed.begin() + 1);
+        changed.erase(changed.begin() + 130);
+        changed.erase(changed.begin() + 300);
+        auto& republished = changed[100];
+        ++republished.revision;
+        republished.published_at_ms = count;
+        PublicSearchEngine next;
+        next.build_incremental(2, changed, &base, false, false);
+        require(next.build_stats().segment_count == 2, "The changed fixture retains a tombstoned base and a delta segment");
+        compare(next);
+
+        std::ranges::rotate(docs, docs.begin() + 32);
+        PublicSearchEngine unordered;
+        unordered.build(3, docs, false, false);
+        compare(unordered);
+    }
+}
+
 void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
     check_snippet_window_boundaries();
     // Generate 1,500 synthetic bilingual articles (newest-first)
@@ -1494,6 +1572,7 @@ void test_phase32_cow_overlay_mutex_cache_md() {
 
 const fsus::test::Registrar reg_wand_lsm{"search", "wand_lsm_fspt_wide", fsus::test::Tier::Fast, test_wand_lsm_fspt_and_disk_spooled_wide_search};
 const fsus::test::Registrar reg_ranked_blocks{"search", "ranked_blocks", fsus::test::Tier::Fast, test_live_search_ranked_blocks};
+const fsus::test::Registrar reg_two_term_latest{"search", "two_term_latest_exact_suffix", fsus::test::Tier::Fast, test_two_term_latest_exact_suffix};
 const fsus::test::Registrar reg_over_cap{"search", "disk_spool_over_cap", fsus::test::Tier::Full, test_search_disk_spool_over_cap};
 const fsus::test::Registrar reg_filtered_cache{"cache", "filtered_list_frame", fsus::test::Tier::Fast, test_filtered_list_frame_cache};
 const fsus::test::Registrar reg_tiered_cache{"cache", "tiered_and_projections", fsus::test::Tier::Fast, test_tiered_caches_and_projections};
