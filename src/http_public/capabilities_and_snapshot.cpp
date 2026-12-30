@@ -1982,16 +1982,29 @@ Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& leas
                         return;
                     }
                     if (!retired_objects_.empty()) {
-                        std::vector<std::shared_ptr<const void>> still_busy;
-                        still_busy.reserve(retired_objects_.size());
-                        for (auto& obj : retired_objects_) {
-                            if (obj.use_count() <= 1) {
-                                to_destroy.push_back(std::move(obj));
+                        // Move sole owners into the destructor batch before compacting.
+                        // Every overwritten or erased slot is moved-from, so no object
+                        // is destroyed while holding retired_mu_. A pinned-only poll
+                        // neither allocates nor moves the retained owners.
+                        auto keep = retired_objects_.begin();
+                        for (auto it = retired_objects_.begin(); it != retired_objects_.end(); ++it) {
+                            if (it->use_count() <= 1) {
+                                to_destroy.push_back(std::move(*it));
                             } else {
-                                still_busy.push_back(std::move(obj));
+                                if (keep != it) *keep = std::move(*it);
+                                ++keep;
                             }
                         }
-                        retired_objects_.swap(still_busy);
+                        const bool removed = keep != retired_objects_.end();
+                        retired_objects_.erase(keep, retired_objects_.end());
+                        if (retired_objects_.empty()) {
+                            // Do not retain a burst-sized queue allocation when idle.
+                            std::vector<std::shared_ptr<const void>>{}.swap(retired_objects_);
+                        } else if (removed && retired_objects_.capacity() / 4 > retired_objects_.size()) {
+                            // Recover burst storage while a small set of owners remains pinned.
+                            // This is opportunistic: allocation failure must not stop the reaper.
+                            try { retired_objects_.shrink_to_fit(); } catch (const std::bad_alloc&) {}
+                        }
                     }
                 };
 
