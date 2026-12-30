@@ -765,8 +765,9 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
               wide_only_next.local_fspk_page_count() == 0 &&
               wide_only_next.read_wide_shard_page_bytes(0) == old_bytes,
               "Wide-only unchanged rebuild preserves identical file reuse");
-        check(wide_only_next.build_stats().reused_fspk_pages == wide_only_next.wide_shard_page_count(),
-              "Wide-only unchanged rebuild skips encoding every spooled page");
+        check(wide_only_next.build_stats().reused_fspk_pages == wide_only_next.wide_shard_page_count() &&
+              wide_only_next.build_stats().wide_raw_restore_bytes == 0,
+              "Wide-only unchanged rebuild skips encoding and staging spooled raw pages");
 
         const auto expect_wide_equal = [](const auto& fast, const auto& fresh) {
             check(fast.wide_shard_page_count() == fresh.wide_shard_page_count() &&
@@ -776,8 +777,9 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
                   "Wide manifest bytes and digest equal a fresh rebuild");
             for (std::size_t i = 0; i < fresh.wide_shard_page_count(); ++i) {
                 auto reference = fresh.read_wide_shard_page_bytes(i);
-                check(reference && fast.read_wide_shard_page_bytes(i) == reference,
-                      "Each wide shard matches a fresh rebuild");
+                check(reference && fast.read_wide_shard_page_bytes(i) == reference &&
+                      std::ranges::equal(fast.wide_shard_page_gzip(i), fresh.wide_shard_page_gzip(i)),
+                      "Each wide shard and gzip representation match a fresh rebuild");
             }
         };
         contracts::PublicSearchEngine fresh, changed_wide, removed_wide, back_in_ram, restored_local;
@@ -790,8 +792,9 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         fresh.build_incremental(17, changed, nullptr, false, true, 1, 1);
         expect_wide_equal(changed_wide, fresh);
         const auto changed_slice = changed_wide.wide_shard_spool_slice(0);
-        check(changed_slice && changed_slice->fd != wide_next_slice->fd,
-              "An edited wide-only page does not reuse the old file");
+        check(changed_slice && changed_slice->fd != wide_next_slice->fd &&
+              changed_wide.build_stats().wide_raw_restore_bytes == 0,
+              "An edited wide-only page uses a new file without staging unchanged raw pages");
         changed.pop_back();
         removed_wide.build_incremental(18, changed, &wide_only_next, false, true, 1, 1);
         fresh.build_incremental(18, changed, nullptr, false, true, 1, 1);
@@ -800,14 +803,16 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         back_in_ram.build_incremental(19, corpus, &wide_only_next, false, true, ram_cap, 1);
         fresh.build_incremental(19, corpus, nullptr, false, true, ram_cap, 1);
         expect_wide_equal(back_in_ram, fresh);
-        check(!back_in_ram.wide_shard_spool_slice(0) && back_in_ram.wide_shard_page(0),
+        check(!back_in_ram.wide_shard_spool_slice(0) && back_in_ram.wide_shard_page(0) &&
+              back_in_ram.build_stats().wide_raw_restore_bytes > 0,
               "A larger RAM budget restores resident wide pages");
         restored_local.build_incremental(20, corpus, &wide_only_next, true, true, 1, 1);
         fresh.build_incremental(20, corpus, nullptr, true, true, 1, 1);
         expect_wide_equal(restored_local, fresh);
         check(restored_local.local_fspk_page_count() == fresh.local_fspk_page_count() &&
               restored_local.local_fspk_page_count() > 0 &&
-              restored_local.local_fspk_etag() == fresh.local_fspk_etag(),
+              restored_local.local_fspk_etag() == fresh.local_fspk_etag() &&
+              restored_local.build_stats().wide_raw_restore_bytes > 0,
               "Enabling local again rebuilds its resident pages and aggregate digest");
         for (std::size_t i = 0; i < fresh.local_fspk_page_count(); ++i) {
             check(std::ranges::equal(restored_local.local_fspk_page_gzip(i), fresh.local_fspk_page_gzip(i)),
@@ -1284,6 +1289,7 @@ void test_search_disk_spool_over_cap() {
     check(base.local_fspk_page_count() == 0 && unchanged.local_fspk_page_count() == 0 &&
           unchanged.wide_shard_page_count() == base.wide_shard_page_count() &&
           unchanged.build_stats().reused_fspk_pages == unchanged.wide_shard_page_count() &&
+          unchanged.build_stats().wide_raw_restore_bytes == 0 &&
           unchanged.wide_manifest_digest() == base.wide_manifest_digest() &&
           !std::ranges::equal(unchanged.wide_manifest_frame(), base.wide_manifest_frame()),
           "Default over-capacity rebuild skips all shard encoding but renews its manifest");
@@ -1308,7 +1314,8 @@ void test_search_disk_spool_over_cap() {
     contracts::PublicSearchEngine smaller;
     smaller.build_incremental(23, stays_under_cap, &unchanged, true, true, wide_cap, 4);
     check(smaller.local_fspk_page_count() > 0 && smaller.wide_shard_spool_slice(0) &&
-          smaller.wide_manifest_digest() != unchanged.wide_manifest_digest(),
+          smaller.wide_manifest_digest() != unchanged.wide_manifest_digest() &&
+          smaller.build_stats().wide_raw_restore_bytes > 0,
           "Deleting enough docs restores local artifacts without dropping wide disk backing");
     const auto local_page_count = smaller.local_fspk_page_count();
     for (std::size_t j = 0; j < local_page_count; ++j) {
@@ -1347,8 +1354,9 @@ void test_search_disk_spool_over_cap() {
     const auto original_second = unchanged.read_wide_shard_page_bytes(1);
     require(base_slice && original_first && original_second, "Read the unchanged spool before editing");
     const auto check_base_slices = [&](const auto& index, std::size_t first_retained) {
-        check(index.local_fspk_page_count() == 0 && index.wide_shard_page_count() == base_pages,
-              "Sparse edits keep the over-capacity corpus spooled");
+        check(index.local_fspk_page_count() == 0 && index.wide_shard_page_count() == base_pages &&
+              index.build_stats().wide_raw_restore_bytes == 0,
+              "Sparse edits keep the over-capacity corpus spooled without staging unchanged raw pages");
         for (std::size_t j = first_retained; j < base_pages; ++j) {
             const auto old_slice = unchanged.wide_shard_spool_slice(j);
             const auto slice = index.wide_shard_spool_slice(j);
@@ -1420,6 +1428,8 @@ void test_search_disk_spool_over_cap() {
     }
     fresh_small.build_incremental(28, small, nullptr, false, true, small_spool_budget, 4);
     check_fresh_wide(consolidated, fresh_small);
+    check(consolidated.build_stats().wide_raw_restore_bytes == 0,
+          "Spool consolidation copies surviving slices without staging their entire raw pages");
 }
 
 void test_phase32_cow_overlay_mutex_cache_md() {
