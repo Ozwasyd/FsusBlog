@@ -893,6 +893,11 @@ void test_http2_integrated_pipeline() {
         const auto name = req.query_bounded("name", 32).value_or("-");
         return http::Response::text(std::format("{}|{}|{}|{}|{}", req.path, name, cookie, leak, req.host));
     }, {.nonblocking_fast_path = true, .noexcept_fast_path = true});
+    router.add(http::Method::Get, "/cookie-probe", [](const http::Request& req) {
+        return http::Response::text(std::format("{}|{}|{}|{}", req.header_count("Cookie"),
+            req.cookie("sid").value_or("-"), req.cookie("other").value_or("-"),
+            req.header("Cookie").value_or("-")));
+    }, {.nonblocking_fast_path = true, .noexcept_fast_path = true});
     router.add(http::Method::Get, "/large", [](const http::Request&) {
         return http::Response::text(std::string(110'000, 'Z'));
     });
@@ -1065,6 +1070,34 @@ void test_http2_integrated_pipeline() {
         const std::string third_body(third_resp.body.begin(), third_resp.body.end());
         check(third_resp.status == 200 && third_body == "/reuse-probe|-|-|-|localhost",
               "HTTP/1.1 keep-alive reuse drops previous query, cookie, header, and host bytes");
+    }
+
+    // Changing the target forces a full parse even if Cookie bytes are stable.
+    {
+        auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", port, 3000);
+        std::size_t step = 0;
+        auto probe = [&](std::string_view fields, std::string_view expected) {
+            const auto request = std::format(
+                "GET /cookie-probe?step={} HTTP/1.1\r\nHost: localhost\r\n"
+                "X-Before: one\r\n{}X-After: two\r\nConnection: keep-alive\r\n\r\n",
+                step++, fields);
+            sock.write_all(as_bytes(request));
+            const auto response = read_loopback_response(sock, "GET");
+            check(response.status == 200 && std::ranges::equal(response.body, as_bytes(expected)),
+                  "Cookie index reuse preserves first value, multiplicity and parsed cookie order");
+        };
+        probe("", "0|-|-|-");
+        probe("Cookie: sid=one\r\n", "1|one|-|sid=one");
+        probe("Cookie: sid=one\r\n", "1|one|-|sid=one");
+        probe("cOoKiE: sid=two\r\n", "1|two|-|sid=two");
+        probe("Cookie: sid=first\r\nX-Between: field\r\ncookie: sid=second; other=three\r\n",
+              "2|first|three|sid=first");
+        probe("Cookie: sid=second; other=three\r\nX-Between: field\r\nCookie: sid=first\r\n",
+              "2|second|three|sid=second; other=three");
+        probe("Cookie: \r\n", "1|-|-|");
+        probe("Cookie: malformed\r\n", "1|-|-|malformed");
+        probe("Cookie: sid=fresh\r\n", "1|fresh|-|sid=fresh");
+        probe("", "0|-|-|-");
     }
 
     // 1d. HTTP/2 stream-slot reuse must keep identical cookies/query and drop leftovers.
