@@ -2,6 +2,7 @@ import std;
 import fsus.types;
 import fsus.pg;
 import fsus.server.context;
+import fsus.server.domains;
 import fsus.test;
 import fsus.test.pg;
 
@@ -551,6 +552,142 @@ int main(int argc, char** argv) {
             std::cout << std::format(
                 "  [8] 8-Thread Pipelined 4-Table Index-Only  : {:8.0f} QPS | ok={}/{} err={} | batch-8 P50={:5.1f}us P99={:6.1f}us\n",
                 st.qps, ok_q.load(), kThreads * kBatches * kBatchSz, errs.load(), st.p50_us, st.p99_us);
+        }
+
+
+        // Paired SQL-layer draft rollback diagnostic. Both sequences use real committed
+        // rows and the same metadata-copy helper; HTTP/auth/fencing are covered by E2E.
+        {
+            constexpr int pairs = 24;
+            const std::string title = "Draft rollback benchmark";
+            const auto owner = db.scalar("SELECT id FROM public.blog_user WHERE role = 'admin' ORDER BY id LIMIT 1");
+            require(owner.has_value(), "Draft rollback seed must find an admin");
+            const auto owner_id = owner->as_uuid();
+            for (const std::size_t bytes : {4096uz, 262144uz, 1048576uz}) {
+                std::string fixture(bytes, 'x');
+                std::uint32_t state = 0x91e10da5u;
+                constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+                for (auto& c : fixture) {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    c = alphabet[state & 63u];
+                }
+                auto make_article = [&]() {
+                    pg::PgTransaction tx(db);
+                    auto id = db.scalar_args(
+                        "INSERT INTO public.article (owner_id, revision, title, body, deleted) "
+                        "VALUES ($1, 2, $2, 'Current draft', false) RETURNING id",
+                        owner_id, title);
+                    require(id.has_value(), "Draft rollback fixture must create an article");
+                    const auto article_id = id->as_i32();
+                    db.execute_args(
+                        "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+                        "VALUES ($1, 1, $2, $3, pg_catalog.clock_timestamp(), 'Benchmark summary')",
+                        article_id, title, fixture);
+                    db.execute_args(
+                        "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                        "VALUES ($1, 2, $2, 'Current draft', pg_catalog.clock_timestamp())", article_id, title);
+                    db.execute_args(
+                        "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
+                        "SELECT $1, 1, id FROM public.category ORDER BY id LIMIT 1", article_id);
+                    db.execute_args(
+                        "INSERT INTO public.article_revision_tag (article_id, revision, tag_id) "
+                        "SELECT $1, 1, id FROM public.tag ORDER BY id LIMIT 3", article_id);
+                    tx.commit();
+                    return article_id;
+                };
+                const auto legacy_article = make_article();
+                const auto native_article = make_article();
+                auto run = [&](bool native, std::int32_t id) {
+                    const auto cpu0 = std::clock();
+                    const auto begin = monotonic_ns();
+                    pg::PgTransaction tx(db);
+                    auto locked = db.query_args(
+                        "SELECT revision, published_revision IS NOT NULL FROM public.article "
+                        "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE", id, owner_id);
+                    require(locked.row_count() == 1, "Draft rollback fixture lock");
+                    const auto cur_rev = locked[0][0].as_i64();
+                    std::int64_t next_rev = 0;
+                    std::string returned_title;
+                    std::string returned_body;
+                    if (native) {
+                        bool inserted = false;
+                        db.query_each_args(
+                            "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                            "SELECT article_id, $3 + 1::bigint, title, body, pg_catalog.clock_timestamp() "
+                            "FROM public.article_revision WHERE article_id = $1 AND revision = $2 "
+                            "RETURNING revision, title, body",
+                            [&](const pg::PgRowView& row) {
+                                next_rev = row.as_i64(0);
+                                returned_title = row.as_str(1);
+                                returned_body = row.as_str(2);
+                                inserted = true;
+                            }, id, std::int64_t{1}, cur_rev);
+                        require(inserted, "Native rollback must return a revision");
+                        server::copy_revision_metadata(db, id, 1, next_rev);
+                        db.execute_args(
+                            "UPDATE public.article a SET revision = $2, title = r.title, body = r.body, "
+                            "updated_at = pg_catalog.clock_timestamp() FROM public.article_revision r "
+                            "WHERE a.id = $1 AND r.article_id = a.id AND r.revision = $2", id, next_rev);
+                    } else {
+                        auto src = db.query_args(
+                            "SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2",
+                            id, std::int64_t{1});
+                        require(src.row_count() == 1, "Legacy rollback must find source revision");
+                        next_rev = cur_rev + 1;
+                        returned_title = src[0][0].as_str();
+                        returned_body = src[0][1].as_str();
+                        const std::array<pg::PgParam, 4> p = {
+                            pg::PgParam::i32(id), pg::PgParam::i64(next_rev),
+                            pg::PgParam::text(returned_title), pg::PgParam::text(returned_body)};
+                        db.execute(
+                            "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                            "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())", p);
+                        server::copy_revision_metadata(db, id, 1, next_rev);
+                        db.execute(
+                            "UPDATE public.article SET revision = $2, title = $3, body = $4, updated_at = pg_catalog.clock_timestamp() "
+                            "WHERE id = $1", p);
+                    }
+                    tx.commit();
+                    const auto elapsed = static_cast<double>(monotonic_ns() - begin) / 1000.0;
+                    const auto cpu = std::clock();
+                    require(next_rev == cur_rev + 1 && returned_title == title && returned_body == fixture,
+                            "Draft rollback revision/content parity");
+                    return std::pair{elapsed, cpu0 >= 0 && cpu >= cpu0 ? static_cast<double>(cpu - cpu0) : 0.0};
+                };
+                // Prepare both statement sets and warm their working sets before samples.
+                for (int i = 0; i < 2; ++i) {
+                    (void)run(false, legacy_article);
+                    (void)run(true, native_article);
+                }
+                std::vector<double> legacy, native, paired;
+                double legacy_cpu = 0.0, native_cpu = 0.0;
+                for (int i = 0; i < pairs; ++i) {
+                    std::pair<double, double> a, b;
+                    if ((i & 1) == 0) {
+                        a = run(false, legacy_article); b = run(true, native_article);
+                    } else {
+                        b = run(true, native_article); a = run(false, legacy_article);
+                    }
+                    legacy.push_back(a.first); native.push_back(b.first);
+                    paired.push_back(100.0 * (a.first - b.first) / a.first);
+                    legacy_cpu += a.second; native_cpu += b.second;
+                }
+                const auto median = [](std::vector<double> samples) {
+                    std::ranges::sort(samples);
+                    return (samples[samples.size() / 2 - 1] + samples[samples.size() / 2]) / 2.0;
+                };
+                const auto legacy_content_bytes = 3 * (title.size() + fixture.size());
+                const auto native_content_bytes = title.size() + fixture.size();
+                std::cout << std::format(
+                    "  [9] Draft rollback body={} bytes, {} alternating pairs: "
+                    "legacy P50={:.1f}us native P50={:.1f}us paired improvement={:.2f}% "
+                    "client CPU clock ticks/operation={:.1f}->{:.1f} "
+                    "title/body protocol payload bytes={}->{} (excludes framing)\n",
+                    bytes, pairs, median(legacy), median(native), median(paired),
+                    legacy_cpu / pairs, native_cpu / pairs, legacy_content_bytes, native_content_bytes);
+            }
         }
 
         if (sink == 0xDEAD'BEEF'CAFE'BABEULL) std::cout << "";
