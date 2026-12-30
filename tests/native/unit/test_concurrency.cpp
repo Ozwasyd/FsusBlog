@@ -548,6 +548,61 @@ void test_publication_reaper_lifetimes() {
     std::cout << "  [PASS] Publication reaper keeps live off-thread reclamation and bounded shutdown\n";
 }
 
+void test_publication_reaper_mixed_retirements() {
+    server::SiteCapabilities caps{};
+    pg::InstanceLease lease(pg::PgConnectionConfig{});
+    server::Publications publisher(caps, lease);
+    constexpr std::size_t count = 64;
+    constexpr std::uint64_t even = 0x5555555555555555ULL;
+    constexpr std::uint64_t all = ~std::uint64_t{0};
+    const auto caller = std::this_thread::get_id();
+    struct Reclaimed {
+        std::atomic<std::uint64_t> mask{0};
+        std::atomic<bool> on_caller{false};
+    };
+    auto reclaimed = std::make_shared<Reclaimed>();
+    std::array<std::shared_ptr<const int>, count> pins;
+    for (std::size_t i = 0; i < count; ++i) {
+        pins[i] = std::shared_ptr<const int>(new int(static_cast<int>(i)),
+            [reclaimed, caller, i](const int* ptr) {
+                delete ptr;
+                if (std::this_thread::get_id() == caller) {
+                    reclaimed->on_caller.store(true, std::memory_order_relaxed);
+                }
+                reclaimed->mask.fetch_or(std::uint64_t{1} << i, std::memory_order_release);
+            });
+        publisher.retire_off_reactor(pins[i]);
+    }
+    auto wait_for = [&](std::uint64_t bits) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while ((reclaimed->mask.load(std::memory_order_acquire) & bits) != bits &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return reclaimed->mask.load(std::memory_order_acquire);
+    };
+
+    // Alternate sole owners and pinned objects, forcing holes between survivors.
+    for (std::size_t i = 0; i < count; i += 2) pins[i].reset();
+    check(wait_for(even) == even, "Publication reaper compacts sole owners without destroying pinned ones");
+    for (std::size_t i = 1; i < count; i += 2) {
+        check(*pins[i] == static_cast<int>(i), "Compacted pinned publication stays readable");
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    check(reclaimed->mask.load(std::memory_order_acquire) == even,
+          "Repeated reaper polling preserves all retained pins");
+
+    // Drain nearly the whole burst while one old owner remains pinned, including
+    // the queue's optional storage contraction path.
+    for (std::size_t i = 1; i + 1 < count; i += 2) pins[i].reset();
+    constexpr auto without_last = all >> 1;
+    check(wait_for(without_last) == without_last && *pins.back() == static_cast<int>(count - 1),
+          "The final pin survives contraction after a retirement burst");
+    pins.back().reset();
+    check(wait_for(all) == all && !reclaimed->on_caller.load(std::memory_order_relaxed),
+          "Released survivors are reclaimed exactly once off the caller thread");
+}
+
 void test_wait_free_striped_rcu() {
     struct TrackedGen {
         std::int64_t gen = 0;
@@ -1254,6 +1309,8 @@ const fsus::test::Registrar reg_http_races{"concurrency", "http_worker_races", f
 const fsus::test::Registrar reg_lease_latch{"concurrency", "instance_lease_deadline_latch",
                                          fsus::test::Tier::Fast, test_instance_lease_deadline_latch};
 const fsus::test::Registrar reg_reaper{"concurrency", "publication_reaper_lifetimes", fsus::test::Tier::Fast, test_publication_reaper_lifetimes};
+const fsus::test::Registrar reg_reaper_mixed{"concurrency", "publication_reaper_mixed_retirements",
+                                             fsus::test::Tier::Fast, test_publication_reaper_mixed_retirements};
 const fsus::test::Registrar reg_rcu{"concurrency", "wait_free_striped_rcu", fsus::test::Tier::Fast, test_wait_free_striped_rcu};
 const fsus::test::Registrar reg_lockfree{"concurrency", "lock_free_primitives", fsus::test::Tier::Fast, test_lock_free_primitives_and_hot_paths};
 
