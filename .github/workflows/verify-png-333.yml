@@ -1,0 +1,35 @@
+name: Isolated PNG ownership diagnostic
+on:
+  push:
+    branches: [perf/verify-png-333-20261230]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired-png:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install Clang and sanitizer runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev libclang-rt-19-dev
+          clang++-19 --version
+          lscpu
+          uname -a
+      - name: Build actual exact-ref codecs
+        run: bash .github/diagnostics/png333-build.sh | tee "${RUNNER_TEMP}/png333-build.txt"
+      - name: Verify complete output, allocation work, and paired CPU timings
+        run: python3 -u .github/diagnostics/png333-paired.py | tee "${RUNNER_TEMP}/png333-results.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: png333-paired-results
+          path: |
+            ${{ runner.temp }}/png333-build.txt
+            ${{ runner.temp }}/png333-results.txt
+          if-no-files-found: ignore
+          retention-days: 14
