@@ -636,6 +636,52 @@ alignas(64) inline constexpr auto HexDecodeLower = build_hex_decode_lut(true);
 alignas(64) inline constexpr auto B64DecodeStd = build_b64_decode_lut(false);
 alignas(64) inline constexpr auto B64DecodeUrl = build_b64_decode_lut(true);
 
+#if defined(__x86_64__)
+// These classify public encodings only; cryptographic comparisons must remain
+// constant-time. The overlapping final block never reads beyond the input.
+template <bool Base64Url>
+__attribute__((target("avx2")))
+[[nodiscard]] inline bool validate_encoded_chars_avx2(std::string_view s) noexcept {
+    using Bytes = char __attribute__((ext_vector_type(32)));
+    auto test = [](const char* p) __attribute__((target("avx2"))) noexcept {
+        Bytes v;
+        std::memcpy(&v, p, 32);
+        auto valid = ((v >= '0') & (v <= '9')) |
+                     ((v >= 'a') & (v <= (Base64Url ? 'z' : 'f')));
+        if constexpr (Base64Url) {
+            valid |= ((v >= 'A') & (v <= 'Z')) | (v == '-') | (v == '_');
+        }
+        return static_cast<unsigned>(__builtin_ia32_pmovmskb256(valid)) == 0xffffffffu;
+    };
+    const char* const end = s.data() + s.size() - 32;
+    for (const char* p = s.data(); p < end; p += 32) {
+        if (!test(p)) return false;
+    }
+    return test(end);
+}
+
+template <bool Base64Url>
+[[nodiscard]] [[gnu::noinline]] inline bool validate_encoded_chars_x86(std::string_view s) noexcept {
+    if (s.size() >= 32 && has_avx2()) return validate_encoded_chars_avx2<Base64Url>(s);
+    using Bytes = char __attribute__((ext_vector_type(16)));
+    auto test = [](const char* p) noexcept {
+        Bytes v;
+        std::memcpy(&v, p, 16);
+        auto valid = ((v >= '0') & (v <= '9')) |
+                     ((v >= 'a') & (v <= (Base64Url ? 'z' : 'f')));
+        if constexpr (Base64Url) {
+            valid |= ((v >= 'A') & (v <= 'Z')) | (v == '-') | (v == '_');
+        }
+        return __builtin_ia32_pmovmskb128(valid) == 0xffff;
+    };
+    const char* const end = s.data() + s.size() - 16;
+    for (const char* p = s.data(); p < end; p += 16) {
+        if (!test(p)) return false;
+    }
+    return test(end);
+}
+#endif
+
 } // namespace detail
 
 // Hex & Base64 / Base64Url
@@ -716,6 +762,14 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
 
 [[nodiscard]] inline constexpr bool is_lower_hex(std::string_view s, std::size_t expected_len) noexcept {
     if (s.size() != expected_len) return false;
+#if defined(__x86_64__)
+    if !consteval {
+        if (s.size() >= 16) {
+            if (detail::HexDecodeLower[static_cast<std::uint8_t>(s.front())] > 15u) return false;
+            return detail::validate_encoded_chars_x86<false>(s);
+        }
+    }
+#endif
     for (char c : s) {
         if (detail::HexDecodeLower[static_cast<std::uint8_t>(c)] > 15u) return false;
     }
@@ -723,6 +777,14 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
 }
 
 [[nodiscard]] inline constexpr bool is_base64url_chars(std::string_view s) noexcept {
+#if defined(__x86_64__)
+    if !consteval {
+        if (s.size() >= 16) {
+            if ((detail::B64DecodeUrl[static_cast<std::uint8_t>(s.front())] & 0xC0u) != 0) return false;
+            return detail::validate_encoded_chars_x86<true>(s);
+        }
+    }
+#endif
     for (char c : s) {
         if ((detail::B64DecodeUrl[static_cast<std::uint8_t>(c)] & 0xC0u) != 0) return false;
     }

@@ -1175,6 +1175,47 @@ void run_markdown_microbenchmarks() {
     }
 }
 
+template <bool Base64Url>
+[[gnu::noinline]] bool validate_encoded_benchmark(std::string_view s) {
+    if constexpr (Base64Url) return is_base64url_chars(s);
+    else return is_lower_hex(s, s.size());
+}
+
+void run_encoded_validation_benchmarks() {
+    constexpr std::string_view hex = "0123456789abcdef";
+    constexpr std::string_view url = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    constexpr std::size_t count = 1024;
+    constexpr std::size_t repeats = 600;
+    auto run = [&]<bool Base64Url>(std::size_t len, std::size_t invalid) {
+        std::mt19937 rng(7259);
+        const std::string_view alphabet = Base64Url ? url : hex;
+        std::vector<std::string> inputs(count, std::string(len, 'a'));
+        for (auto& input : inputs) {
+            for (char& c : input) c = alphabet[rng() % alphabet.size()];
+            if (invalid == 1) input.front() = '!';
+            if (invalid == 2) input.back() = '!';
+        }
+        std::uint64_t accepted = 0;
+        for (const auto& input : inputs) accepted += validate_encoded_benchmark<Base64Url>(input);
+        const auto start = monotonic_ns();
+        for (std::size_t iteration = 0; iteration < repeats; ++iteration)
+            for (const auto& input : inputs) accepted += validate_encoded_benchmark<Base64Url>(input);
+        const double ns = static_cast<double>(monotonic_ns() - start) / (repeats * count);
+        if (accepted != (invalid ? 0 : (repeats + 1) * count))
+            throw std::runtime_error("Encoded character validation benchmark mismatch");
+        std::cout << std::format("{} {} B {} : {:.2f} ns/op (accepted={})\n",
+                                 Base64Url ? "Base64URL" : "Hex", len,
+                                 invalid == 0 ? "valid" : invalid == 1 ? "early-invalid" : "late-invalid",
+                                 ns, accepted);
+    };
+    for (std::size_t len : {8, 16, 24, 43, 64, 96}) {
+        for (std::size_t invalid : {0, 1, 2}) {
+            run.operator()<false>(len, invalid);
+            run.operator()<true>(len, invalid);
+        }
+    }
+}
+
 void run_microbenchmarks() {
     std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
     // Base64 decode into a caller buffer at SIMD block boundaries.
@@ -3316,6 +3357,10 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[i]) == "--sha2") {
             run_sha2_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--encoded-validation") {
+            run_encoded_validation_benchmarks();
             return 0;
         }
         if (std::string_view(argv[i]) == "--aead") {
