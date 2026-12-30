@@ -232,6 +232,37 @@ void test_user_agent_matches_independent_reference() {
     }
     for (auto product : products) require_match(product);
 
+    // Exercise all byte values including NUL/high-bit bytes and cache hit/miss
+    // boundaries. A one-byte mutation at any position must never reuse the
+    // previous value's result (in particular across a SIMD block or tail).
+    for (std::size_t n : {0u, 1u, 2u, 3u, 4u, 7u, 8u, 15u, 16u, 17u, 31u, 32u,
+                          33u, 63u, 64u, 65u, 127u, 128u, 129u, 255u, 256u, 257u, 513u}) {
+        std::string ua(n, '!');
+        require_match(ua);
+        require_match(ua);
+        if (n >= 3) {
+            for (std::size_t pos = 0; pos + 3 <= n; ++pos) {
+                ua.replace(pos, 3, "bot");
+                require_match(ua);
+                require_match(ua);
+                ua[pos + 2] = '!';
+                require_match(ua);
+                ua.replace(pos, 3, "!!!");
+                require_match(ua);
+            }
+        }
+    }
+    for (unsigned byte = 0; byte < 256; ++byte) {
+        for (std::size_t pos : {0u, 15u, 16u, 31u, 63u, 64u, 127u, 255u}) {
+            std::string ua(256, '!');
+            ua.replace(pos >= 253 ? 253 : pos, 3, "bot");
+            require_match(ua);
+            ua[pos] = static_cast<char>(byte);
+            require_match(ua);
+            require_match(ua);
+        }
+    }
+
     std::minstd_rand rng(5461);
     for (int run = 0; run < 1024; ++run) {
         std::string ua = "ExampleClient/1.0 (compatible";
