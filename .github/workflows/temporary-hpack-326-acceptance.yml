@@ -1,4 +1,4 @@
-name: Temporary PR 326 real H2 acceptance
+name: Temporary PR 326 refreshed main full and paired Huffman acceptance
 
 on:
   push:
@@ -9,10 +9,180 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  real-http:
-    name: Real HTTP/2 response acceptance
+  linux-full:
+    name: Nightly Linux x86_64 (Full Tier + Benchmarks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: 90964454da96f910c4eb38441da6767c9e985699
+          persist-credentials: false
+
+      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
+            postgresql-18
+          sudo systemctl stop postgresql || true
+
+      - name: Run Full Regression Gate (Clean ThinLTO + Concurrency & Fault Suites)
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 tools/test.py full --clean --junit build/test-results
+
+      - name: Run Native & HTTP Benchmarks
+        env:
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 tools/test.py bench --suite micro,pg-explain,http-protocols,mixed-arrivals --no-build
+
+      - name: Upload Nightly JUnit Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-junit-linux-x86_64
+          path: build/test-results/*.xml
+          if-no-files-found: ignore
+          retention-days: 30
+
+  linux-arm64-full:
+    name: Nightly Linux ARM64 (Full Tier + Benchmarks)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: 90964454da96f910c4eb38441da6767c9e985699
+          persist-credentials: false
+
+      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
+            postgresql-18
+          sudo systemctl stop postgresql || true
+
+      - name: Run Full Regression Gate (Clean ThinLTO + Concurrency & Fault Suites)
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 tools/test.py full --clean --junit build/test-results
+
+      - name: Run Native & HTTP Benchmarks
+        env:
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 tools/test.py bench --suite micro,pg-explain,http-protocols,mixed-arrivals --no-build
+
+      - name: Upload Nightly JUnit Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-junit-linux-arm64
+          path: build/test-results/*.xml
+          if-no-files-found: ignore
+          retention-days: 30
+
+  web-playwright:
+    name: Nightly Web Playwright Smoke (Desktop + Mobile x Light + Dark)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: 90964454da96f910c4eb38441da6767c9e985699
+          persist-credentials: false
+
+      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
+            postgresql-18
+          sudo systemctl stop postgresql || true
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+
+      - name: Setup Node.js 24 with GitHub Packages scope
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: "@ozwasyd"
+
+      - name: Install frontend dependencies and Playwright Chromium
+        working-directory: web
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install --with-deps chromium
+
+      - name: Build production backend binaries
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+        run: |
+          python3 tools/build.py --targets prod --no-lto
+
+      - name: Run Web Typecheck, Vite Build, and Playwright 4-Quadrant Smoke Suite
+        env:
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 tools/test.py web --no-build --junit build/test-results
+
+      - name: Upload Playwright JUnit Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-junit-web-playwright
+          path: build/test-results/*.xml
+          if-no-files-found: ignore
+          retention-days: 30
+
+  paired-huffman:
+    name: Paired Huffman modules and H2 (${{ matrix.isa }})
     runs-on: ubuntu-24.04
     timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        isa: [native, portable]
     permissions:
       contents: read
     steps:
@@ -33,40 +203,90 @@ jobs:
           sudo systemctl stop postgresql || true
       - name: Build exact modules and production server with identical probe
         env:
-          ISA: native
+          ISA: ${{ matrix.isa }}
           CLANGXX: /usr/bin/clang++-19
           STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
           PG_BIN: /usr/lib/postgresql/18/bin
         run: |
           set -euo pipefail
-          D="$RUNNER_TEMP/pr326-native"
+          D="$RUNNER_TEMP/pr326-$ISA"
           mkdir -p "$D/evidence"
+          cp tools/diagnostic_hpack_probe_326.cpp "$D/probe.cpp"
           cp tools/diagnostic_hpack_http_326.py "$D/hpack_http_driver.py"
+          cp tools/diagnostic_hpack_sanitizer_326.py "$D/sanitizer.py"
           { lscpu; uname -a; clang++-19 --version; "$PG_BIN/postgres" --version; } | tee "$D/evidence/host.txt"
+          opt=--native; [ "$ISA" != portable ] || opt=--portable
           for version in B A; do
-            label=candidate; target=c3dcff99324b13459c1cca69b1a960537a9c8bbc
-            if [ "$version" = A ]; then label=base; target=7279e42d4b3d439def847de462207417ebcc4c69; fi
+            label=candidate; target=90964454da96f910c4eb38441da6767c9e985699
+            if [ "$version" = A ]; then label=base; target=8b1f97c1a6a6db6764904f598e66d721407a6557; fi
             git checkout --detach "$target"
             test "$(git rev-parse HEAD)" = "$target"
             test -z "$(git status --porcelain)"
-            python3 -u tools/build.py --native --targets prod -j 4 | tee "$D/evidence/build-$label.log"
+            cp "$D/probe.cpp" tests/bench/native_microbench.cpp
+            python3 -u tools/build.py "$opt" --clean --targets prod,bench -j 4 | tee "$D/evidence/build-$label.log"
+            git restore tests/bench/native_microbench.cpp
+            test -z "$(git status --porcelain)"
+            cp build/bin/fsusblog-bench-native "$D/probe-$label"
             cp build/bin/fsusblog-server "$D/server-$label"
+            "$D/probe-$label" parity | tee "$D/evidence/parity-$label.txt"
+            "$D/probe-$label" guard | tee "$D/evidence/guard-$label.txt"
+            llvm-nm-19 -C --print-size "$D/probe-$label" | grep -E 'HuffmanWriter|huffman_encode_into|emit_lower_name' > "$D/evidence/symbols-$label.txt" || true
+            llvm-objdump-19 --disassemble --demangle "$D/probe-$label" | sed -n '/<.*huffman_encode_into.*>:/,/^$/p' > "$D/evidence/code-$label.txt"
           done
-          git checkout --detach c3dcff99324b13459c1cca69b1a960537a9c8bbc
+          diff -u "$D/evidence/parity-base.txt" "$D/evidence/parity-candidate.txt"
+          diff -u "$D/evidence/guard-base.txt" "$D/evidence/guard-candidate.txt"
+          sha256sum "$D"/probe-* "$D"/server-* | tee "$D/evidence/build-sha256.txt"
+          if [ "$ISA" = portable ]; then
+            qemu-x86_64 -cpu Westmere "$D/probe-candidate" guard | tee "$D/evidence/guard-westmere.txt"
+            diff -u "$D/evidence/guard-candidate.txt" "$D/evidence/guard-westmere.txt"
+          fi
+          git checkout --detach 90964454da96f910c4eb38441da6767c9e985699
           test -z "$(git status --porcelain)"
-          sha256sum "$D"/server-* | tee "$D/evidence/build-sha256.txt"
-      - name: Native paired sustained HTTP/2 closed-loop control
+      - name: Paired exact module measurements
+        env:
+          ISA: ${{ matrix.isa }}
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/pr326-$ISA"
+          cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
+          for mode in short mixed long binary; do
+            for version in A A A B B A; do
+              label=base; [ "$version" = A ] || label=candidate
+              printf '%s %s literal ' "$ISA" "$version"
+              taskset -c "$cpu" "$D/probe-$label" "$mode" 10
+            done
+          done | tee "$D/evidence/literal-aa-abba.txt"
+          for protocol in h2 h3; do
+            for mode in dynamic hot; do
+              for version in A A A B B A; do
+                label=base; [ "$version" = A ] || label=candidate
+                printf '%s %s %s ' "$ISA" "$version" "$protocol"
+                taskset -c "$cpu" "$D/probe-$label" response "$protocol" "$mode" 10
+              done
+            done
+          done | tee "$D/evidence/response-aa-abba.txt"
+      - name: Isolated exact-source ASan and UBSan guard-page differential
+        if: matrix.isa == 'portable'
+        run: |
+          set -euo pipefail
+          D="$RUNNER_TEMP/pr326-portable"
+          python3 "$D/sanitizer.py" "$D/probe.cpp" "$D/sanitizer.cpp"
+          clang++-19 -std=c++23 -stdlib=libc++ -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -march=x86-64 "$D/sanitizer.cpp" -o "$D/sanitized"
+          ASAN_OPTIONS=halt_on_error=1:detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 "$D/sanitized" guard | tee "$D/evidence/guard-sanitizer.txt"
+          diff -u "$D/evidence/guard-candidate.txt" "$D/evidence/guard-sanitizer.txt"
+      - name: Native paired paced HTTP/2 response control
+        if: matrix.isa == 'native'
         env:
           PG_BIN: /usr/lib/postgresql/18/bin
         run: |
           set -euo pipefail
           D="$RUNNER_TEMP/pr326-native"
-          PYTHONPATH=. python3 -u "$D/hpack_http_driver.py" "$D" 60 AABAAB | tee "$D/evidence/http-h2-aa-baab.jsonl"
+          PYTHONPATH=. python3 -u "$D/hpack_http_driver.py" "$D" 60 AAABBA | tee "$D/evidence/http-h2-aa-abba.jsonl"
       - name: Upload exact paired evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr326-huffman-real-h2
-          path: ${{ runner.temp }}/pr326-native/evidence/
+          name: pr326-huffman-${{ matrix.isa }}
+          path: ${{ runner.temp }}/pr326-${{ matrix.isa }}/evidence/
           if-no-files-found: warn
           retention-days: 14
