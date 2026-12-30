@@ -311,6 +311,7 @@ SYM(fsus_mldsa_pointwise_invntt_avx2):
     vpbroadcastd L_dsa_qinv(%rip), %ymm14
     movq    %rdi, %r11
     movq    %rcx, %r8
+    leaq    L_avx2_dsa_intt_plain_ret(%rip), %r9
     xorq    %r10, %r10
 L_avx2_dsa_pw_intt_head:
     movq    %r10, %rax
@@ -386,6 +387,7 @@ L_avx2_dsa_pw_intt_head:
 SYM(fsus_mldsa_invntt_avx2):
     vpbroadcastd L_dsa_q(%rip), %ymm15
     vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    leaq    L_avx2_dsa_intt_plain_ret(%rip), %r9
 
     // Fused layers len = 1, 2, 4 per 16-coeff block (16 blocks)
     xorq    %r10, %r10
@@ -543,6 +545,259 @@ L_avx2_dsa_intt_p3:
     cmpq    $128, %rax
     jne     L_avx2_dsa_intt_p3
 
+    jmp     *%r9
+
+L_avx2_dsa_intt_plain_ret:
+    vzeroupper
+    ret
+
+// Freeze one InvNTT YMM from (-q, q) into [0, q), matching the AVX2 C++ path.
+.macro AVX2_DSA_FREEZE dst, src
+    vpbroadcastd L_dsa_half(%rip), %ymm11
+    vpaddd  %ymm11, \src, %ymm10
+    vpsrad  $23, %ymm10, %ymm10
+    vpmulld %ymm15, %ymm10, %ymm10
+    vpsubd  %ymm10, \src, \dst
+    vpsrad  $31, \dst, %ymm10
+    vpand   %ymm15, %ymm10, %ymm10
+    vpaddd  %ymm10, \dst, \dst
+    vpsubd  %ymm15, \dst, \dst
+    vpsrad  $31, \dst, %ymm10
+    vpand   %ymm15, %ymm10, %ymm10
+    vpaddd  %ymm10, \dst, \dst
+.endm
+
+.macro AVX2_DSA_REDUCE32 dst, src
+    vpbroadcastd L_dsa_half(%rip), %ymm11
+    vpaddd  %ymm11, \src, %ymm10
+    vpsrad  $23, %ymm10, %ymm10
+    vpmulld %ymm15, %ymm10, %ymm10
+    vpsubd  %ymm10, \src, \dst
+.endm
+
+// Decompose 8 frozen coeffs in \src into w0 at \w0mem and 4 packed w1 bytes at (\w1ptr).
+.macro AVX2_DSA_DECOMPOSE_PACK src, w0mem, w1ptr
+    vpbroadcastd L_dsa_127(%rip), %ymm11
+    vpaddd  %ymm11, \src, %ymm8
+    vpsrad  $7, %ymm8, %ymm8
+    vpbroadcastd L_dsa_1025(%rip), %ymm11
+    vpmulld %ymm11, %ymm8, %ymm8
+    vpbroadcastd L_dsa_2p21(%rip), %ymm11
+    vpaddd  %ymm11, %ymm8, %ymm8
+    vpsrad  $22, %ymm8, %ymm8
+    vpbroadcastd L_dsa_15(%rip), %ymm11
+    vpand   %ymm11, %ymm8, %ymm8
+    vpbroadcastd L_dsa_2g2(%rip), %ymm11
+    vpmulld %ymm11, %ymm8, %ymm10
+    vpsubd  %ymm10, \src, %ymm10
+    vpbroadcastd L_dsa_qhalf(%rip), %ymm11
+    vpsubd  %ymm10, %ymm11, %ymm11
+    vpsrad  $31, %ymm11, %ymm11
+    vpand   %ymm15, %ymm11, %ymm11
+    vpsubd  %ymm11, %ymm10, %ymm10
+    vmovdqu %ymm10, \w0mem
+    vmovdqu %ymm8, (%rsp)
+    movl    (%rsp), %eax
+    movl    4(%rsp), %ecx
+    shll    $4, %ecx
+    orl     %ecx, %eax
+    movb    %al, (\w1ptr)
+    movl    8(%rsp), %eax
+    movl    12(%rsp), %ecx
+    shll    $4, %ecx
+    orl     %ecx, %eax
+    movb    %al, 1(\w1ptr)
+    movl    16(%rsp), %eax
+    movl    20(%rsp), %ecx
+    shll    $4, %ecx
+    orl     %ecx, %eax
+    movb    %al, 2(\w1ptr)
+    movl    24(%rsp), %eax
+    movl    28(%rsp), %ecx
+    shll    $4, %ecx
+    orl     %ecx, %eax
+    movb    %al, 3(\w1ptr)
+.endm
+
+.macro AVX2_DSA_CHKNORM_ACC src, acc, boundm1
+    vpabsd  \src, %ymm10
+    vpcmpgtd \boundm1, %ymm10, %ymm10
+    vpor    %ymm10, \acc, \acc
+.endm
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_invntt_decompose_pack_w1_avx2(
+//     int32_t w[256], int32_t w0[256], uint8_t out_w1_128[128], const int32_t* inv_zetas)
+//   rdi = w, rsi = w0, rdx = out_w1_128, rcx = inv_zetas
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_invntt_decompose_pack_w1_avx2)
+SYM(fsus_mldsa_invntt_decompose_pack_w1_avx2):
+    pushq   %r12
+    pushq   %r13
+    subq    $32, %rsp
+    movq    %rsi, %r12
+    movq    %rdx, %r13
+    movq    %rcx, %rsi
+    vpbroadcastd L_dsa_q(%rip), %ymm15
+    vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    leaq    L_avx2_dsa_intt_decompose_tail(%rip), %r9
+    xorq    %r10, %r10
+    jmp     L_avx2_dsa_intt_head
+
+L_avx2_dsa_intt_decompose_tail:
+    xorq    %r8, %r8
+    .p2align 4
+L_avx2_dsa_decompose_loop:
+    vmovdqu (%rdi, %r8), %ymm0
+    AVX2_DSA_FREEZE %ymm1, %ymm0
+    movq    %r8, %rax
+    shrq    $3, %rax
+    leaq    (%r13, %rax), %rdx
+    AVX2_DSA_DECOMPOSE_PACK %ymm1, (%r12, %r8), %rdx
+    addq    $32, %r8
+    cmpq    $1024, %r8
+    jne     L_avx2_dsa_decompose_loop
+    addq    $32, %rsp
+    popq    %r13
+    popq    %r12
+    vzeroupper
+    ret
+
+// -----------------------------------------------------------------------------
+// int fsus_mldsa_pointwise_invntt_chknorm_avx2(
+//     int32_t out[256], const int32_t a[256], const int32_t c[256],
+//     const int32_t* inv_zetas, int32_t bound)
+//   rdi = out, rsi = a, rdx = c, rcx = inv_zetas, r8d = bound
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_pointwise_invntt_chknorm_avx2)
+SYM(fsus_mldsa_pointwise_invntt_chknorm_avx2):
+    pushq   %r12
+    movl    %r8d, %r12d
+    vpbroadcastd L_dsa_q(%rip), %ymm15
+    vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    movq    %rdi, %r11
+    movq    %rcx, %r8
+    leaq    L_avx2_dsa_intt_chknorm_tail(%rip), %r9
+    xorq    %r10, %r10
+    jmp     L_avx2_dsa_pw_intt_head
+
+L_avx2_dsa_intt_chknorm_tail:
+    leal    -1(%r12d), %eax
+    vmovd   %eax, %xmm2
+    vpbroadcastd %xmm2, %ymm2
+    vpxor   %ymm3, %ymm3, %ymm3
+    xorq    %rax, %rax
+    .p2align 4
+L_avx2_dsa_chknorm_loop:
+    vmovdqu (%rdi, %rax), %ymm0
+    AVX2_DSA_REDUCE32 %ymm1, %ymm0
+    vmovdqu %ymm1, (%rdi, %rax)
+    AVX2_DSA_CHKNORM_ACC %ymm1, %ymm3, %ymm2
+    addq    $32, %rax
+    cmpq    $1024, %rax
+    jne     L_avx2_dsa_chknorm_loop
+    vptest  %ymm3, %ymm3
+    setnz   %al
+    movzbl  %al, %eax
+    popq    %r12
+    vzeroupper
+    ret
+
+// -----------------------------------------------------------------------------
+// int fsus_mldsa_pointwise_invntt_add_chknorm_avx2(
+//     int32_t out[256], const int32_t a[256], const int32_t c[256],
+//     const int32_t add_src[256], const int32_t* inv_zetas, int32_t bound)
+//   rdi = out, rsi = a, rdx = c, rcx = add_src, r8 = inv_zetas, r9d = bound
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_pointwise_invntt_add_chknorm_avx2)
+SYM(fsus_mldsa_pointwise_invntt_add_chknorm_avx2):
+    pushq   %r12
+    pushq   %r13
+    movl    %r9d, %r12d
+    movq    %rcx, %r13
+    movq    %r8, %rcx
+    vpbroadcastd L_dsa_q(%rip), %ymm15
+    vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    movq    %rdi, %r11
+    movq    %rcx, %r8
+    leaq    L_avx2_dsa_intt_add_chknorm_tail(%rip), %r9
+    xorq    %r10, %r10
+    jmp     L_avx2_dsa_pw_intt_head
+
+L_avx2_dsa_intt_add_chknorm_tail:
+    leal    -1(%r12d), %eax
+    vmovd   %eax, %xmm2
+    vpbroadcastd %xmm2, %ymm2
+    vpxor   %ymm3, %ymm3, %ymm3
+    xorq    %rax, %rax
+    .p2align 4
+L_avx2_dsa_add_chknorm_loop:
+    vmovdqu (%rdi, %rax), %ymm0
+    vpaddd  (%r13, %rax), %ymm0, %ymm0
+    AVX2_DSA_REDUCE32 %ymm1, %ymm0
+    vmovdqu %ymm1, (%rdi, %rax)
+    AVX2_DSA_CHKNORM_ACC %ymm1, %ymm3, %ymm2
+    addq    $32, %rax
+    cmpq    $1024, %rax
+    jne     L_avx2_dsa_add_chknorm_loop
+    vptest  %ymm3, %ymm3
+    setnz   %al
+    movzbl  %al, %eax
+    popq    %r13
+    popq    %r12
+    vzeroupper
+    ret
+
+// -----------------------------------------------------------------------------
+// int fsus_mldsa_pointwise_invntt_sub_chknorm_avx2(
+//     int32_t lhs[256], int32_t scratch[256], const int32_t a[256],
+//     const int32_t c[256], const int32_t* inv_zetas, int32_t bound)
+//   rdi = lhs, rsi = scratch, rdx = a, rcx = c, r8 = inv_zetas, r9d = bound
+//   Computes scratch = InvNTT(a * c), then lhs = reduce32(lhs - scratch).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_pointwise_invntt_sub_chknorm_avx2)
+SYM(fsus_mldsa_pointwise_invntt_sub_chknorm_avx2):
+    pushq   %r12
+    pushq   %r13
+    movl    %r9d, %r12d
+    movq    %rdi, %r13
+    movq    %rsi, %rdi
+    movq    %rdx, %rsi
+    movq    %rcx, %rdx
+    movq    %r8, %rcx
+    vpbroadcastd L_dsa_q(%rip), %ymm15
+    vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    movq    %rdi, %r11
+    movq    %rcx, %r8
+    leaq    L_avx2_dsa_intt_sub_chknorm_tail(%rip), %r9
+    xorq    %r10, %r10
+    jmp     L_avx2_dsa_pw_intt_head
+
+L_avx2_dsa_intt_sub_chknorm_tail:
+    leal    -1(%r12d), %eax
+    vmovd   %eax, %xmm2
+    vpbroadcastd %xmm2, %ymm2
+    vpxor   %ymm3, %ymm3, %ymm3
+    xorq    %rax, %rax
+    .p2align 4
+L_avx2_dsa_sub_chknorm_loop:
+    vmovdqu (%r13, %rax), %ymm0
+    vpsubd  (%rdi, %rax), %ymm0, %ymm0
+    AVX2_DSA_REDUCE32 %ymm1, %ymm0
+    vmovdqu %ymm1, (%r13, %rax)
+    AVX2_DSA_CHKNORM_ACC %ymm1, %ymm3, %ymm2
+    addq    $32, %rax
+    cmpq    $1024, %rax
+    jne     L_avx2_dsa_sub_chknorm_loop
+    vptest  %ymm3, %ymm3
+    setnz   %al
+    movzbl  %al, %eax
+    popq    %r13
+    popq    %r12
     vzeroupper
     ret
 
@@ -830,6 +1085,20 @@ L_dsa_q:
     .long 8380417
 L_dsa_qinv:
     .long 58728449
+L_dsa_half:
+    .long 4194304
+L_dsa_127:
+    .long 127
+L_dsa_1025:
+    .long 1025
+L_dsa_2p21:
+    .long 2097152
+L_dsa_15:
+    .long 15
+L_dsa_2g2:
+    .long 523776
+L_dsa_qhalf:
+    .long 4190208
 
 #endif // __x86_64__
 

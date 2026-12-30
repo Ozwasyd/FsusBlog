@@ -113,6 +113,18 @@ extern "C" void fsus_mldsa_invntt_avx2(std::int32_t a[256], const std::int32_t* 
 extern "C" void fsus_mldsa_pointwise_invntt_avx2(
     std::int32_t out[256], const std::int32_t a[256], const std::int32_t c[256],
     const std::int32_t* inv_zetas) noexcept;
+extern "C" void fsus_mldsa_invntt_decompose_pack_w1_avx2(
+    std::int32_t w[256], std::int32_t w0[256], std::uint8_t out_w1_128[128],
+    const std::int32_t* inv_zetas) noexcept;
+extern "C" int fsus_mldsa_pointwise_invntt_chknorm_avx2(
+    std::int32_t out[256], const std::int32_t a[256], const std::int32_t c[256],
+    const std::int32_t* inv_zetas, std::int32_t bound) noexcept;
+extern "C" int fsus_mldsa_pointwise_invntt_add_chknorm_avx2(
+    std::int32_t out[256], const std::int32_t a[256], const std::int32_t c[256],
+    const std::int32_t add_src[256], const std::int32_t* inv_zetas, std::int32_t bound) noexcept;
+extern "C" int fsus_mldsa_pointwise_invntt_sub_chknorm_avx2(
+    std::int32_t lhs[256], std::int32_t scratch[256], const std::int32_t a[256],
+    const std::int32_t c[256], const std::int32_t* inv_zetas, std::int32_t bound) noexcept;
 extern "C" void fsus_mldsa_pointwise_acc_avx2(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], int acc) noexcept;
 extern "C" void fsus_mldsa_polyvec_dot5_avx2(std::int32_t r[256], const std::int32_t a[5][256], const std::int32_t b[5][256]) noexcept;
 extern "C" void fsus_mldsa_polyvec_dot5_x2_avx2(
@@ -763,6 +775,40 @@ inline void dsa_polyvec_dot5_sub_x2(
     }
 }
 
+[[gnu::target("avx2")]] void dsa_freeze_use_hint_pack_w1_avx2(
+    const std::int32_t w[256], const std::uint8_t hints[256], std::uint8_t* out_w1_128) noexcept {
+    const __m256i vq = _mm256_set1_epi32(kDsaQ);
+    const __m256i v127 = _mm256_set1_epi32(127);
+    const __m256i v1025 = _mm256_set1_epi32(1025);
+    const __m256i v2p21 = _mm256_set1_epi32(1 << 21);
+    const __m256i v15 = _mm256_set1_epi32(15);
+    const __m256i v2g2 = _mm256_set1_epi32(2 * kDsaGamma2);
+    const __m256i vqhalf = _mm256_set1_epi32((kDsaQ - 1) / 2);
+    const __m256i vzero = _mm256_setzero_si256();
+    const __m256i vone = _mm256_set1_epi32(1);
+    const __m256i vmone = _mm256_set1_epi32(-1);
+    alignas(32) std::int32_t hbuf[8];
+    for (int i = 0; i < 256; i += 8) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i));
+        const __m256i r = _mm256_add_epi32(v, _mm256_and_si256(_mm256_srai_epi32(v, 31), vq));
+        __m256i h = _mm256_srai_epi32(_mm256_add_epi32(r, v127), 7);
+        h = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(h, v1025), v2p21), 22);
+        h = _mm256_and_si256(h, v15);
+        __m256i lo = _mm256_sub_epi32(r, _mm256_mullo_epi32(h, v2g2));
+        lo = _mm256_sub_epi32(lo, _mm256_and_si256(_mm256_srai_epi32(_mm256_sub_epi32(vqhalf, lo), 31), vq));
+        const __m128i h8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(hints + i));
+        const __m256i hm = _mm256_cmpgt_epi32(_mm256_cvtepu8_epi32(h8), vzero);
+        const __m256i delta = _mm256_blendv_epi8(vmone, vone, _mm256_cmpgt_epi32(lo, vzero));
+        const __m256i hinted = _mm256_and_si256(_mm256_add_epi32(h, delta), v15);
+        const __m256i res = _mm256_blendv_epi8(h, hinted, hm);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(hbuf), res);
+        out_w1_128[(i >> 1) + 0] = static_cast<std::uint8_t>(hbuf[0] | (hbuf[1] << 4));
+        out_w1_128[(i >> 1) + 1] = static_cast<std::uint8_t>(hbuf[2] | (hbuf[3] << 4));
+        out_w1_128[(i >> 1) + 2] = static_cast<std::uint8_t>(hbuf[4] | (hbuf[5] << 4));
+        out_w1_128[(i >> 1) + 3] = static_cast<std::uint8_t>(hbuf[6] | (hbuf[7] << 4));
+    }
+}
+
 [[gnu::target("avx2")]] void dsa_poly_add_reduce_avx2(
     std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256]) noexcept {
     const __m256i vq = _mm256_set1_epi32(kDsaQ);
@@ -1133,6 +1179,12 @@ inline void dsa_decompose(std::int32_t a_canon, std::int32_t& a1, std::int32_t& 
         std::memcpy(out_w1_128 + (i >> 1), &w4, 4);
     }
 #elif defined(__x86_64__) && defined(__SSE4_1__)
+#if defined(__x86_64__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_freeze_use_hint_pack_w1_avx2(w, hints, out_w1_128);
+        return;
+    }
+#endif
     const __m128i vq = _mm_set1_epi32(kDsaQ);
     const __m128i v127 = _mm_set1_epi32(127);
     const __m128i v1025 = _mm_set1_epi32(1025);
@@ -2380,6 +2432,18 @@ bool MlDsa65SigningContext::sign_internal(
             fsus_mldsa_invntt_decompose_pack_w1_arm64(
                 scr.w_tmp[1], scr.w0[i + 1], ch_buf + 64 + (i + 1) * 128,
                 kDsaTbl.inv_zetas.data(), kDsaTbl.inv_zetas_qinv.data());
+#elif defined(__x86_64__)
+            if (dsa_x86_has_avx2() && !dsa_has_ifma()) [[likely]] {
+                fsus_mldsa_invntt_decompose_pack_w1_avx2(
+                    scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128, kDsaTbl.inv_zetas.data());
+                fsus_mldsa_invntt_decompose_pack_w1_avx2(
+                    scr.w_tmp[1], scr.w0[i + 1], ch_buf + 64 + (i + 1) * 128, kDsaTbl.inv_zetas.data());
+            } else {
+                dsa_poly_invntt(scr.w_tmp[0]);
+                dsa_freeze_decompose_pack_w1(scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128);
+                dsa_poly_invntt(scr.w_tmp[1]);
+                dsa_freeze_decompose_pack_w1(scr.w_tmp[1], scr.w0[i + 1], ch_buf + 64 + (i + 1) * 128);
+            }
 #else
             dsa_poly_invntt(scr.w_tmp[0]);
             dsa_freeze_decompose_pack_w1(scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128);
@@ -2405,6 +2469,21 @@ bool MlDsa65SigningContext::sign_internal(
                 reject = true;
                 break;
             }
+#elif defined(__x86_64__)
+            if (dsa_x86_has_avx2() && !dsa_has_ifma()) [[likely]] {
+                if (fsus_mldsa_pointwise_invntt_sub_chknorm_avx2(
+                        scr.w0[i], scr.w_tmp[0], s2_hat_[i], c_poly,
+                        kDsaTbl.inv_zetas.data(), kDsaGamma2 - kDsaBeta) != 0) {
+                    reject = true;
+                    break;
+                }
+            } else {
+                dsa_poly_pointwise_c_invntt(scr.w_tmp[0], s2_hat_[i], c_poly, c_qinv);
+                if (dsa_poly_sub_reduce_chknorm(scr.w0[i], scr.w0[i], scr.w_tmp[0], kDsaGamma2 - kDsaBeta)) {
+                    reject = true;
+                    break;
+                }
+            }
 #else
             dsa_poly_pointwise_c_invntt(scr.w_tmp[0], s2_hat_[i], c_poly, c_qinv);
             if (dsa_poly_sub_reduce_chknorm(scr.w0[i], scr.w0[i], scr.w_tmp[0], kDsaGamma2 - kDsaBeta)) {
@@ -2423,6 +2502,21 @@ bool MlDsa65SigningContext::sign_internal(
                     kDsaTbl.inv_zetas.data(), kDsaTbl.inv_zetas_qinv.data()) != 0) {
                 reject = true;
                 break;
+            }
+#elif defined(__x86_64__)
+            if (dsa_x86_has_avx2() && !dsa_has_ifma()) [[likely]] {
+                if (fsus_mldsa_pointwise_invntt_add_chknorm_avx2(
+                        scr.y_hat[j], s1_hat_[j], c_poly, scr.y[j],
+                        kDsaTbl.inv_zetas.data(), kDsaGamma1 - kDsaBeta) != 0) {
+                    reject = true;
+                    break;
+                }
+            } else {
+                dsa_poly_pointwise_c_invntt(scr.y_hat[j], s1_hat_[j], c_poly, c_qinv);
+                if (dsa_poly_add_reduce_chknorm(scr.y_hat[j], scr.y_hat[j], scr.y[j], kDsaGamma1 - kDsaBeta)) {
+                    reject = true;
+                    break;
+                }
             }
 #else
             dsa_poly_pointwise_c_invntt(scr.y_hat[j], s1_hat_[j], c_poly, c_qinv);
@@ -2443,6 +2537,21 @@ bool MlDsa65SigningContext::sign_internal(
                     kDsaTbl.inv_zetas.data(), kDsaTbl.inv_zetas_qinv.data(), kDsaGamma2) != 0) {
                 reject = true;
                 break;
+            }
+#elif defined(__x86_64__)
+            if (dsa_x86_has_avx2() && !dsa_has_ifma()) [[likely]] {
+                if (fsus_mldsa_pointwise_invntt_chknorm_avx2(
+                        scr.w_tmp[0], t0_hat_[i], c_poly,
+                        kDsaTbl.inv_zetas.data(), kDsaGamma2) != 0) {
+                    reject = true;
+                    break;
+                }
+            } else {
+                dsa_poly_pointwise_c_invntt(scr.w_tmp[0], t0_hat_[i], c_poly, c_qinv);
+                if (dsa_poly_reduce_chknorm(scr.w_tmp[0], kDsaGamma2)) {
+                    reject = true;
+                    break;
+                }
             }
 #else
             dsa_poly_pointwise_c_invntt(scr.w_tmp[0], t0_hat_[i], c_poly, c_qinv);
