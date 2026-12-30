@@ -235,6 +235,27 @@ void test_markdown_inline_run_boundaries() {
         }
     }
 
+    // Feature-bit classification must preserve exact byte identity, including
+    // high-nibble collisions, unaligned boundaries and the bounded final block.
+    for (std::size_t length = 64; length <= 129; ++length) {
+        for (const std::size_t lane : {std::size_t{1}, std::size_t{31}, std::size_t{32}, length - 1}) {
+            std::string plain(length, 'a');
+            for (unsigned byte = 0; byte < 256; ++byte) {
+                plain[lane] = static_cast<char>(byte);
+                const auto features = markdown::analyze_markdown(plain);
+                check(features.has_table == (byte == static_cast<unsigned>('|')) &&
+                      !features.has_math && !features.has_footnote,
+                      "Markdown feature-mask recognizes the exact byte at every vector boundary");
+            }
+        }
+        const std::string prefix(length, 'x');
+        const auto features = markdown::analyze_markdown(prefix + R"( | [^footnote] \(a+b\))");
+        check(features.has_table && features.has_footnote && features.has_math,
+              "Markdown feature-mask combines simultaneous independent feature bits");
+        check(!markdown::analyze_markdown("## " + prefix + "|").has_table,
+              "A pipe in an ATX heading does not trigger table analysis");
+    }
+
     // analyze_markdown detects \(...\), \[...\], and $...$ math while ignoring literal currency
     check(markdown::analyze_markdown(R"(Inline \(x^2\) only)").has_math,
           "analyze_markdown detects \\(...\\) math so SFC standalone pilot defers to FsusMarkdownRenderer");

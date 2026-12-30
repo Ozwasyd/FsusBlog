@@ -53,7 +53,39 @@ enum MdFeatureMask : std::uint8_t {
     kFeatBackslash = 1u << 3,
 };
 
+#if defined(__x86_64__)
+// The low and high nibble tables encode feature bits independently. A byte
+// must match both nibbles; high bytes map to zero. Fold all 32 lanes once.
+__attribute__((target("avx2")))
+std::uint8_t scan_md_features_avx2(const char* data, std::size_t n) noexcept {
+    const auto low = _mm256_setr_epi8(0,0,0,0,kFeatDollar,0,0,0,0,0,0,kFeatLBracket,kFeatPipe|kFeatBackslash,0,0,0,
+                                     0,0,0,0,kFeatDollar,0,0,0,0,0,0,kFeatLBracket,kFeatPipe|kFeatBackslash,0,0,0);
+    const auto high = _mm256_setr_epi8(0,0,kFeatDollar,0,0,kFeatLBracket|kFeatBackslash,0,kFeatPipe,0,0,0,0,0,0,0,0,
+                                      0,0,kFeatDollar,0,0,kFeatLBracket|kFeatBackslash,0,kFeatPipe,0,0,0,0,0,0,0,0);
+    const auto nibble = _mm256_set1_epi8(15);
+    auto acc = _mm256_setzero_si256();
+    auto offset = std::size_t{0};
+    for (; offset + 32 < n; offset += 32) {
+        const auto bytes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + offset));
+        acc |= _mm256_shuffle_epi8(low, bytes & nibble) & _mm256_shuffle_epi8(high, _mm256_srli_epi16(bytes, 4) & nibble);
+    }
+    // The caller guarantees >=64 bytes; re-reading a previously OR-reduced
+    // part of the final block is idempotent and never reads beyond n.
+    const auto tail = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + n - 32));
+    acc |= _mm256_shuffle_epi8(low, tail & nibble) & _mm256_shuffle_epi8(high, _mm256_srli_epi16(tail, 4) & nibble);
+    auto r = _mm_or_si128(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+    r = _mm_or_si128(r, _mm_srli_si128(r, 8));
+    r = _mm_or_si128(r, _mm_srli_si128(r, 4));
+    r = _mm_or_si128(r, _mm_srli_si128(r, 2));
+    r = _mm_or_si128(r, _mm_srli_si128(r, 1));
+    return static_cast<std::uint8_t>(_mm_cvtsi128_si32(r));
+}
+#endif
+
 [[nodiscard]] inline std::uint8_t scan_md_features_mask(const char* data, std::size_t n) noexcept {
+#if defined(__x86_64__)
+    if (n >= 64 && fsus::detail::has_avx2()) return scan_md_features_avx2(data, n);
+#endif
     std::uint8_t mask = 0;
     std::size_t pos = 0;
 #if defined(__aarch64__)
