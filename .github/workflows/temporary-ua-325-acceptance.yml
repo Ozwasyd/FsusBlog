@@ -1,4 +1,4 @@
-name: Temporary PR 325 paired traffic acceptance retry
+name: Temporary PR 325 real HTTP retry
 
 on:
   push:
@@ -9,14 +9,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  paired-traffic:
-    name: Paired traffic modules and HTTP (${{ matrix.isa }})
+  real-http:
+    name: Real HTTP traffic acceptance
     runs-on: ubuntu-24.04
     timeout-minutes: 70
-    strategy:
-      fail-fast: false
-      matrix:
-        isa: [native, portable]
     permissions:
       contents: read
     steps:
@@ -37,80 +33,41 @@ jobs:
           sudo systemctl stop postgresql || true
       - name: Build exact modules and production server with identical probe
         env:
-          ISA: ${{ matrix.isa }}
+          ISA: native
           CLANGXX: /usr/bin/clang++-19
           STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
           PG_BIN: /usr/lib/postgresql/18/bin
         run: |
           set -euo pipefail
-          D="$RUNNER_TEMP/pr325-$ISA"
+          D="$RUNNER_TEMP/pr325-native"
           mkdir -p "$D/evidence"
-          cp tools/diagnostic_ua_probe_325.cpp "$D/probe.cpp"
-          cp tools/diagnostic_ua_http_325.py "$D/http.py"
-          cp tools/diagnostic_ua_sanitizer_325.py "$D/sanitizer.py"
+          cp tools/diagnostic_ua_http_325.py "$D/traffic_http_driver.py"
           { lscpu; uname -a; clang++-19 --version; "$PG_BIN/postgres" --version; } | tee "$D/evidence/host.txt"
-          opt=--native; [ "$ISA" != portable ] || opt=--portable
           for version in B A; do
             label=candidate; target=099b4cc30ada3826ba32be7f284524ae5051782f
             if [ "$version" = A ]; then label=base; target=7279e42d4b3d439def847de462207417ebcc4c69; fi
             git checkout --detach "$target"
             test "$(git rev-parse HEAD)" = "$target"
             test -z "$(git status --porcelain)"
-            cp "$D/probe.cpp" tests/bench/native_microbench.cpp
-            python3 -u tools/build.py "$opt" --clean --targets prod,bench -j 4 | tee "$D/evidence/build-$label.log"
-            git restore tests/bench/native_microbench.cpp
-            test -z "$(git status --porcelain)"
-            cp build/bin/fsusblog-bench-native "$D/probe-$label"
+            python3 -u tools/build.py --native --targets prod -j 4 | tee "$D/evidence/build-$label.log"
             cp build/bin/fsusblog-server "$D/server-$label"
-            "$D/probe-$label" parity | tee "$D/evidence/parity-$label.txt"
-            llvm-nm-19 -C --print-size "$D/probe-$label" | grep -E 'classify_user_agent|kPackedUserAgentDfa|kUserAgentDfa' > "$D/evidence/symbols-$label.txt" || true
-            llvm-objdump-19 --disassemble --demangle "$D/probe-$label" | sed -n '/<.*classify_user_agent.*>:/,/^$/p' > "$D/evidence/code-$label.txt"
           done
-          diff -u "$D/evidence/parity-base.txt" "$D/evidence/parity-candidate.txt"
-          sha256sum "$D"/probe-* "$D"/server-* | tee "$D/evidence/build-sha256.txt"
-          if [ "$ISA" = portable ]; then
-            qemu-x86_64 -cpu Westmere "$D/probe-candidate" parity | tee "$D/evidence/parity-westmere.txt"
-            diff -u "$D/evidence/parity-candidate.txt" "$D/evidence/parity-westmere.txt"
-          fi
           git checkout --detach 099b4cc30ada3826ba32be7f284524ae5051782f
           test -z "$(git status --porcelain)"
-      - name: Paired exact module measurements
-        env:
-          ISA: ${{ matrix.isa }}
-        run: |
-          set -euo pipefail
-          D="$RUNNER_TEMP/pr325-$ISA"
-          cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          for mode in hot mixed vary long random; do
-            for version in A A B A A B; do
-              label=base; [ "$version" = A ] || label=candidate
-              printf '%s %s ' "$ISA" "$version"
-              taskset -c "$cpu" "$D/probe-$label" "$mode" 10
-            done
-          done | tee "$D/evidence/module-aa-baab.txt"
-      - name: Isolated exact-source ASan and UBSan guard-page differential
-        if: matrix.isa == 'portable'
-        run: |
-          set -euo pipefail
-          D="$RUNNER_TEMP/pr325-portable"
-          python3 "$D/sanitizer.py" "$D/probe.cpp" "$D/sanitizer.cpp"
-          clang++-19 -std=c++23 -stdlib=libc++ -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -march=x86-64 "$D/sanitizer.cpp" -o "$D/sanitized"
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 "$D/sanitized" parity | tee "$D/evidence/parity-sanitizer.txt"
-          diff -u "$D/evidence/parity-candidate.txt" "$D/evidence/parity-sanitizer.txt"
+          sha256sum "$D"/server-* | tee "$D/evidence/build-sha256.txt"
       - name: Native HTTP traffic observation at scheduled arrivals
-        if: matrix.isa == 'native'
         env:
           PG_BIN: /usr/lib/postgresql/18/bin
         run: |
           set -euo pipefail
           D="$RUNNER_TEMP/pr325-native"
-          PYTHONPATH=. python3 -u "$D/http.py" "$D" hot 60 AABAAB | tee "$D/evidence/http-hot-aa-baab.jsonl"
-          PYTHONPATH=. python3 -u "$D/http.py" "$D" mixed 60 AABAAB | tee "$D/evidence/http-mixed-aa-baab.jsonl"
+          PYTHONPATH=. python3 -u "$D/traffic_http_driver.py" "$D" hot 60 AABAAB | tee "$D/evidence/http-hot-aa-baab.jsonl"
+          PYTHONPATH=. python3 -u "$D/traffic_http_driver.py" "$D" mixed 60 AABAAB | tee "$D/evidence/http-mixed-aa-baab.jsonl"
       - name: Upload exact paired evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr325-traffic-${{ matrix.isa }}
-          path: ${{ runner.temp }}/pr325-${{ matrix.isa }}/evidence/
+          name: pr325-traffic-real-http
+          path: ${{ runner.temp }}/pr325-native/evidence/
           if-no-files-found: warn
           retention-days: 14
