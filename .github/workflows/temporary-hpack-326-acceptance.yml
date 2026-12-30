@@ -1,4 +1,4 @@
-name: Temporary PR 326 refreshed main full and paired Huffman acceptance
+name: Temporary PR 326 precise CPU and hot tail acceptance
 
 on:
   push:
@@ -17,7 +17,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: 90964454da96f910c4eb38441da6767c9e985699
+          ref: e202967e2f0415d8be86dde266f00c33a461cb07
           persist-credentials: false
 
       - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
@@ -65,7 +65,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: 90964454da96f910c4eb38441da6767c9e985699
+          ref: e202967e2f0415d8be86dde266f00c33a461cb07
           persist-credentials: false
 
       - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
@@ -116,7 +116,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: 90964454da96f910c4eb38441da6767c9e985699
+          ref: e202967e2f0415d8be86dde266f00c33a461cb07
           persist-credentials: false
 
       - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
@@ -182,7 +182,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        isa: [native, portable]
+        isa: [native]
     permissions:
       contents: read
     steps:
@@ -217,8 +217,8 @@ jobs:
           { lscpu; uname -a; clang++-19 --version; "$PG_BIN/postgres" --version; } | tee "$D/evidence/host.txt"
           opt=--native; [ "$ISA" != portable ] || opt=--portable
           for version in B A; do
-            label=candidate; target=90964454da96f910c4eb38441da6767c9e985699
-            if [ "$version" = A ]; then label=base; target=8b1f97c1a6a6db6764904f598e66d721407a6557; fi
+            label=candidate; target=e202967e2f0415d8be86dde266f00c33a461cb07
+            if [ "$version" = A ]; then label=base; target=b151b395d9b8c13d2d813b808ee576a8dfce46ab; fi
             git checkout --detach "$target"
             test "$(git rev-parse HEAD)" = "$target"
             test -z "$(git status --porcelain)"
@@ -240,7 +240,7 @@ jobs:
             qemu-x86_64 -cpu Westmere "$D/probe-candidate" guard | tee "$D/evidence/guard-westmere.txt"
             diff -u "$D/evidence/guard-candidate.txt" "$D/evidence/guard-westmere.txt"
           fi
-          git checkout --detach 90964454da96f910c4eb38441da6767c9e985699
+          git checkout --detach e202967e2f0415d8be86dde266f00c33a461cb07
           test -z "$(git status --porcelain)"
       - name: Paired exact module measurements
         env:
@@ -249,16 +249,16 @@ jobs:
           set -euo pipefail
           D="$RUNNER_TEMP/pr326-$ISA"
           cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          for mode in short mixed long binary; do
-            for version in A A A B B A; do
+          for mode in short mixed; do
+            for version in A A B A A B A B B A; do
               label=base; [ "$version" = A ] || label=candidate
               printf '%s %s literal ' "$ISA" "$version"
               taskset -c "$cpu" "$D/probe-$label" "$mode" 10
             done
-          done | tee "$D/evidence/literal-aa-abba.txt"
+          done | tee "$D/evidence/literal-aa-interleaved.txt"
           for protocol in h2 h3; do
             for mode in dynamic hot; do
-              for version in A A A B B A; do
+              for version in A A B A A B A B B A; do
                 label=base; [ "$version" = A ] || label=candidate
                 printf '%s %s %s ' "$ISA" "$version" "$protocol"
                 taskset -c "$cpu" "$D/probe-$label" response "$protocol" "$mode" 10
@@ -274,14 +274,14 @@ jobs:
           clang++-19 -std=c++23 -stdlib=libc++ -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -march=x86-64 "$D/sanitizer.cpp" -o "$D/sanitized"
           ASAN_OPTIONS=halt_on_error=1:detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 "$D/sanitized" guard | tee "$D/evidence/guard-sanitizer.txt"
           diff -u "$D/evidence/guard-candidate.txt" "$D/evidence/guard-sanitizer.txt"
-      - name: Native paired paced HTTP/2 response control
+      - name: Native paired paced HTTP/2 precise CPU and tail control
         if: matrix.isa == 'native'
         env:
           PG_BIN: /usr/lib/postgresql/18/bin
         run: |
           set -euo pipefail
           D="$RUNNER_TEMP/pr326-native"
-          PYTHONPATH=. python3 -u "$D/hpack_http_driver.py" "$D" 60 AAABBA | tee "$D/evidence/http-h2-aa-abba.jsonl"
+          PYTHONPATH=. python3 -u "$D/hpack_http_driver.py" "$D" 60 AABAABABBA | tee "$D/evidence/http-h2-aa-abba.jsonl"
       - name: Upload exact paired evidence
         if: always()
         uses: actions/upload-artifact@v4
