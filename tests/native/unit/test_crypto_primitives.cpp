@@ -905,8 +905,8 @@ void test_low_level_primitives_and_crypto() {
     // SIMD find_crlfcrlf exhaustive length/offset/false-CRLF parity against std::string_view::find
     {
         bool crlf_ok = true;
-        // Lengths 0..80 with \r\n\r\n placed at every offset 0..len-4, preceded by deceptive \r\n and \r\r\n sequences.
-        for (std::size_t total = 0; total <= 80 && crlf_ok; ++total) {
+        // Lengths 0..320 with \r\n\r\n placed at every offset 0..len-4, preceded by deceptive \r\n and \r\r\n sequences.
+        for (std::size_t total = 0; total <= 320 && crlf_ok; ++total) {
             std::string base(total, 'A');
             for (std::size_t k = 0; k + 2 < total; k += 7) {
                 base[k] = '\r';
@@ -944,7 +944,7 @@ void test_low_level_primitives_and_crypto() {
         check(crlf_ok, "SIMD find_crlfcrlf matches std::string_view::find across all boundaries and deceptive CRLFs");
 
         bool line_ok = true;
-        for (std::size_t total = 0; total <= 80 && line_ok; ++total) {
+        for (std::size_t total = 0; total <= 320 && line_ok; ++total) {
             std::string base(total, 'A');
             for (std::size_t k = 0; k + 2 < total; k += 5) {
                 base[k] = '\r';

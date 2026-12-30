@@ -13,6 +13,10 @@ import std;
 namespace fsus::detail {
 
 #if defined(__x86_64__)
+const bool kX86FindCrAvx2 = has_avx2();
+
+bool crlf_use_avx2() noexcept { return kX86FindCrAvx2; }
+
 __attribute__((target("avx2")))
 bool valid_text_avx2(std::string_view text, ByteRule rule) noexcept {
     const auto limit = _mm256_set1_epi8(rule == ByteRule::Path ? 0x20 : 0x1f);
@@ -1049,6 +1053,154 @@ bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
     }
     return true;
 }
+
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((target("avx2")))
+std::size_t find_crlfcrlf_avx2(const char* data, std::size_t len) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(data);
+    const __m256i cr = _mm256_set1_epi8('\r');
+    std::size_t i = 0;
+    while (i + 67 <= len) {
+        const __m256i a0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const __m256i a2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 2));
+        const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 32));
+        const __m256i b2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 34));
+        unsigned mask0 = static_cast<unsigned>(_mm256_movemask_epi8(
+            _mm256_and_si256(_mm256_cmpeq_epi8(a0, cr), _mm256_cmpeq_epi8(a2, cr))));
+        unsigned mask1 = static_cast<unsigned>(_mm256_movemask_epi8(
+            _mm256_and_si256(_mm256_cmpeq_epi8(b0, cr), _mm256_cmpeq_epi8(b2, cr))));
+        while (mask0 != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask0));
+            const std::size_t pos = i + bit;
+            if (p[pos + 1] == '\n' && p[pos + 3] == '\n') {
+                _mm256_zeroupper();
+                return pos;
+            }
+            mask0 &= (mask0 - 1u);
+        }
+        while (mask1 != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask1));
+            const std::size_t pos = i + 32 + bit;
+            if (p[pos + 1] == '\n' && p[pos + 3] == '\n') {
+                _mm256_zeroupper();
+                return pos;
+            }
+            mask1 &= (mask1 - 1u);
+        }
+        i += 64;
+    }
+    while (i + 35 <= len) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 2));
+        unsigned mask = static_cast<unsigned>(_mm256_movemask_epi8(
+            _mm256_and_si256(_mm256_cmpeq_epi8(v0, cr), _mm256_cmpeq_epi8(v2, cr))));
+        while (mask != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask));
+            const std::size_t pos = i + bit;
+            if (p[pos + 1] == '\n' && p[pos + 3] == '\n') {
+                _mm256_zeroupper();
+                return pos;
+            }
+            mask &= (mask - 1u);
+        }
+        i += 32;
+    }
+    const __m128i cr128 = _mm_set1_epi8('\r');
+    while (i + 19 <= len) {
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 2));
+        unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(
+            _mm_and_si128(_mm_cmpeq_epi8(v0, cr128), _mm_cmpeq_epi8(v2, cr128))));
+        while (mask != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask));
+            const std::size_t pos = i + bit;
+            if (p[pos + 1] == '\n' && p[pos + 3] == '\n') {
+                _mm256_zeroupper();
+                return pos;
+            }
+            mask &= (mask - 1u);
+        }
+        i += 16;
+    }
+    for (; i + 4 <= len; ++i) {
+        if (p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r' && p[i + 3] == '\n') {
+            _mm256_zeroupper();
+            return i;
+        }
+    }
+    _mm256_zeroupper();
+    return std::string_view::npos;
+}
+
+__attribute__((target("avx2")))
+std::size_t find_crlf_avx2(const char* data, std::size_t len) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(data);
+    const __m256i cr = _mm256_set1_epi8('\r');
+    std::size_t i = 0;
+    while (i + 65 <= len) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i + 32));
+        unsigned mask0 = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, cr)));
+        unsigned mask1 = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, cr)));
+        while (mask0 != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask0));
+            const std::size_t pos = i + bit;
+            if (pos + 1 < len && p[pos + 1] == '\n') {
+                _mm256_zeroupper();
+                return pos;
+            }
+            mask0 &= (mask0 - 1u);
+        }
+        while (mask1 != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask1));
+            const std::size_t pos = i + 32 + bit;
+            if (pos + 1 < len && p[pos + 1] == '\n') {
+                _mm256_zeroupper();
+                return pos;
+            }
+            mask1 &= (mask1 - 1u);
+        }
+        i += 64;
+    }
+    while (i + 33 <= len) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        unsigned mask = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, cr)));
+        while (mask != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask));
+            const std::size_t pos = i + bit;
+            if (pos + 1 < len && p[pos + 1] == '\n') {
+                _mm256_zeroupper();
+                return pos;
+            }
+            mask &= (mask - 1u);
+        }
+        i += 32;
+    }
+    const __m128i cr128 = _mm_set1_epi8('\r');
+    while (i + 17 <= len) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, cr128)));
+        while (mask != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask));
+            const std::size_t pos = i + bit;
+            if (pos + 1 < len && p[pos + 1] == '\n') {
+                _mm256_zeroupper();
+                return pos;
+            }
+            mask &= (mask - 1u);
+        }
+        i += 16;
+    }
+    for (; i + 2 <= len; ++i) {
+        if (p[i] == '\r' && p[i + 1] == '\n') {
+            _mm256_zeroupper();
+            return i;
+        }
+    }
+    _mm256_zeroupper();
+    return std::string_view::npos;
+}
+#endif
 
 std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {
     const auto* p = reinterpret_cast<const std::uint8_t*>(data);

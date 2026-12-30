@@ -463,11 +463,37 @@ void dsa_poly_invntt(std::int32_t a[256]) noexcept {
 #endif
 }
 
+#if defined(__x86_64__)
+__attribute__((target("avx512f"), noinline))
+void dsa_poly_pointwise_acc_avx512(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], bool acc) noexcept {
+    const __m512i q = _mm512_set1_epi32(kDsaQ);
+    const __m512i qinv = _mm512_set1_epi32(static_cast<int>(kDsaQInv));
+    for (int i = 0; i < 256; i += 16) {
+        const __m512i va = _mm512_loadu_si512(a + i);
+        const __m512i vb = _mm512_loadu_si512(b + i);
+        const __m512i even_prod = _mm512_mul_epi32(va, vb);
+        const __m512i odd_prod = _mm512_mul_epi32(_mm512_srli_epi64(va, 32), _mm512_srli_epi64(vb, 32));
+        const __m512i even_t = _mm512_mul_epi32(even_prod, qinv);
+        const __m512i odd_t = _mm512_mul_epi32(odd_prod, qinv);
+        const __m512i even = _mm512_srli_epi64(_mm512_sub_epi64(even_prod, _mm512_mul_epi32(even_t, q)), 32);
+        const __m512i odd = _mm512_srli_epi64(_mm512_sub_epi64(odd_prod, _mm512_mul_epi32(odd_t, q)), 32);
+        __m512i out = _mm512_or_si512(even, _mm512_slli_epi64(odd, 32));
+        if (acc) out = _mm512_add_epi32(out, _mm512_loadu_si512(r + i));
+        _mm512_storeu_si512(r + i, out);
+    }
+    _mm256_zeroupper();
+}
+#endif
+
 [[maybe_unused]] void dsa_poly_pointwise_acc(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], bool acc) noexcept {
 #if defined(__aarch64__)
     fsus_mldsa_pointwise_acc_arm64(r, a, b, acc ? 1 : 0);
 #else
 #if defined(__x86_64__)
+    if (dsa_x86_has_avx512f()) {
+        dsa_poly_pointwise_acc_avx512(r, a, b, acc);
+        return;
+    }
     if (dsa_x86_has_avx2()) [[likely]] {
         fsus_mldsa_pointwise_acc_avx2(r, a, b, acc ? 1 : 0);
         return;

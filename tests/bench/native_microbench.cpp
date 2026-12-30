@@ -1218,6 +1218,49 @@ void run_encoded_validation_benchmarks() {
 
 void run_microbenchmarks() {
     std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
+    // HTTP/1-style CRLF scans across short lines and a long header block.
+    for (std::size_t size : {48u, 96u, 192u, 768u, 3072u}) {
+        std::string block(size, 'A');
+        for (std::size_t i = 40; i + 1 < size; i += 41) {
+            block[i] = '\r';
+            block[i + 1] = '\n';
+        }
+        if (size >= 4) {
+            block[size - 4] = '\r';
+            block[size - 3] = '\n';
+            block[size - 2] = '\r';
+            block[size - 1] = '\n';
+        }
+        if (find_crlf(block) != block.find("\r\n") || find_crlfcrlf(block) != block.find("\r\n\r\n"))
+            throw std::runtime_error("CRLF benchmark parity mismatch");
+        const std::size_t iterations = std::max<std::size_t>(20000, 32 * 1024 * 1024 / size);
+        std::uint64_t sum = 0;
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < iterations; ++i) {
+            block[0] = static_cast<char>('A' + (i & 15));
+            sum += find_crlf(block) + find_crlfcrlf(block);
+        }
+        const double ns = static_cast<double>(monotonic_ns() - start) / iterations;
+        std::cout << std::format("  CRLF scan ({} B) : {:.2f} ns/op (sum={})\n", size, ns, sum);
+    }
+
+    for (std::size_t size : {64u, 128u, 1024u, 16384u}) {
+        std::vector<std::uint8_t> input(size);
+        for (std::size_t i = 0; i < size; ++i) input[i] = static_cast<std::uint8_t>(i * 17 + 3);
+        const auto expect = v1_crypto::blake2b(input, 64);
+        if (expect.size() != 64) throw std::runtime_error("BLAKE2b benchmark digest size");
+        const std::size_t iterations = std::max<std::size_t>(4000, 8 * 1024 * 1024 / size);
+        std::uint64_t sum = 0;
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < iterations; ++i) {
+            input[0] = static_cast<std::uint8_t>(i);
+            const auto digest = v1_crypto::blake2b(input, 64);
+            sum += digest[i % digest.size()];
+        }
+        const double ns = static_cast<double>(monotonic_ns() - start) / iterations;
+        std::cout << std::format("  BLAKE2b ({} B) : {:.2f} ns/op (sum={})\n", size, ns, sum);
+    }
+
     // Base64 decode into a caller buffer at SIMD block boundaries.
     for (std::size_t raw_size : {12u, 21u, 24u, 27u, 48u, 192u, 768u, 3072u}) {
         std::vector<std::uint8_t> raw(raw_size);

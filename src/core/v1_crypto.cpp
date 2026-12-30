@@ -205,6 +205,37 @@ inline void sse_undiagonalize(__m128i& r1l, __m128i& r1h,
     r3h = _mm_alignr_epi8(r3l, r3h, 8);
     r3l = t3;
 }
+template <int A, int B>
+[[nodiscard]] __attribute__((always_inline)) inline __m128i b2_pair_sse(const __m128i (&mv)[8]) noexcept {
+    constexpr int va = A >> 1, la = A & 1;
+    constexpr int vb = B >> 1, lb = B & 1;
+    if constexpr (va == vb && la == 0 && lb == 1) return mv[va];
+    else if constexpr (va == vb && la == 1 && lb == 0) return _mm_shuffle_epi32(mv[va], _MM_SHUFFLE(1, 0, 3, 2));
+    else if constexpr (la == 0 && lb == 0) return _mm_unpacklo_epi64(mv[va], mv[vb]);
+    else if constexpr (la == 1 && lb == 1) return _mm_unpackhi_epi64(mv[va], mv[vb]);
+    else if constexpr (la == 0 && lb == 1) {
+        return _mm_castpd_si128(_mm_shuffle_pd(_mm_castsi128_pd(mv[va]), _mm_castsi128_pd(mv[vb]), 2));
+    } else {
+        return _mm_castpd_si128(_mm_shuffle_pd(_mm_castsi128_pd(mv[va]), _mm_castsi128_pd(mv[vb]), 1));
+    }
+}
+template <int R>
+__attribute__((always_inline)) inline void blake2b_round_sse(
+    __m128i& r0l, __m128i& r0h, __m128i& r1l, __m128i& r1h,
+    __m128i& r2l, __m128i& r2h, __m128i& r3l, __m128i& r3h,
+    const __m128i (&mv)[8]) noexcept {
+    sse_blake2b_g(r0l, r1l, r2l, r3l, b2_pair_sse<kBlake2bSigma[R][0], kBlake2bSigma[R][2]>(mv),
+                  b2_pair_sse<kBlake2bSigma[R][1], kBlake2bSigma[R][3]>(mv));
+    sse_blake2b_g(r0h, r1h, r2h, r3h, b2_pair_sse<kBlake2bSigma[R][4], kBlake2bSigma[R][6]>(mv),
+                  b2_pair_sse<kBlake2bSigma[R][5], kBlake2bSigma[R][7]>(mv));
+    sse_diagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+    sse_blake2b_g(r0l, r1l, r2l, r3l, b2_pair_sse<kBlake2bSigma[R][8], kBlake2bSigma[R][10]>(mv),
+                  b2_pair_sse<kBlake2bSigma[R][9], kBlake2bSigma[R][11]>(mv));
+    sse_blake2b_g(r0h, r1h, r2h, r3h, b2_pair_sse<kBlake2bSigma[R][12], kBlake2bSigma[R][14]>(mv),
+                  b2_pair_sse<kBlake2bSigma[R][13], kBlake2bSigma[R][15]>(mv));
+    sse_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+}
+
 #endif
 
 #if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA3)
@@ -335,9 +366,9 @@ void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[
     }
 #endif
 #endif
+#if defined(__aarch64__) || defined(__ARM_NEON)
     std::uint64_t m[16];
     std::memcpy(m, block, 128);
-#if defined(__aarch64__) || defined(__ARM_NEON)
     uint64x2_t r0l = vld1q_u64(&h[0]);
     uint64x2_t r0h = vld1q_u64(&h[2]);
     uint64x2_t r1l = vld1q_u64(&h[4]);
@@ -367,6 +398,16 @@ void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[
     vst1q_u64(&h[4], veorq_u64(vld1q_u64(&h[4]), veorq_u64(r1l, r3l)));
     vst1q_u64(&h[6], veorq_u64(vld1q_u64(&h[6]), veorq_u64(r1h, r3h)));
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    const __m128i mv[8] = {
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 32)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 48)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 64)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 80)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 96)),
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 112)),
+    };
     __m128i r0l = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[0]));
     __m128i r0h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[2]));
     __m128i r1l = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[4]));
@@ -379,18 +420,18 @@ void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[
     const std::uint64_t v15 = kBlake2bIv[7];
     __m128i r3l = _mm_set_epi64x(static_cast<long long>(v13), static_cast<long long>(v12));
     __m128i r3h = _mm_set_epi64x(static_cast<long long>(v15), static_cast<long long>(v14));
-    auto pair_u64 = [&](std::uint8_t i0, std::uint8_t i1) noexcept -> __m128i {
-        return _mm_set_epi64x(static_cast<long long>(m[i1]), static_cast<long long>(m[i0]));
-    };
-    for (int r = 0; r < 12; ++r) {
-        const auto* s = kBlake2bSigma[r];
-        sse_blake2b_g(r0l, r1l, r2l, r3l, pair_u64(s[0], s[2]), pair_u64(s[1], s[3]));
-        sse_blake2b_g(r0h, r1h, r2h, r3h, pair_u64(s[4], s[6]), pair_u64(s[5], s[7]));
-        sse_diagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
-        sse_blake2b_g(r0l, r1l, r2l, r3l, pair_u64(s[8], s[10]), pair_u64(s[9], s[11]));
-        sse_blake2b_g(r0h, r1h, r2h, r3h, pair_u64(s[12], s[14]), pair_u64(s[13], s[15]));
-        sse_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
-    }
+    blake2b_round_sse<0>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<1>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<2>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<3>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<4>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<5>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<6>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<7>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<8>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<9>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<10>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_sse<11>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
     auto xor_store = [&](std::size_t off, __m128i a, __m128i b) noexcept {
         __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[off]));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(&h[off]), _mm_xor_si128(prev, _mm_xor_si128(a, b)));
@@ -398,6 +439,8 @@ void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[
     xor_store(0, r0l, r2l); xor_store(2, r0h, r2h);
     xor_store(4, r1l, r3l); xor_store(6, r1h, r3h);
 #else
+    std::uint64_t m[16];
+    std::memcpy(m, block, 128);
     std::array<std::uint64_t, 16> v{};
     for (int i = 0; i < 8; ++i) {
         v[i] = h[i];

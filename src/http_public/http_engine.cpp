@@ -2049,7 +2049,7 @@ std::size_t unmask_websocket_avx2(std::uint8_t* p, std::size_t n, std::uint32_t 
 
 [[nodiscard]] inline bool is_valid_h1_token(std::string_view s) noexcept {
 #if defined(__x86_64__)
-    if (s.size() >= 128 && fsus::detail::has_avx2()) return is_valid_h1_token_avx2(s);
+    if (s.size() >= 32 && fsus::detail::has_avx2()) return is_valid_h1_token_avx2(s);
 #endif
     const std::size_t n = s.size();
     if (n == 0) return false;
@@ -2094,7 +2094,7 @@ std::size_t unmask_websocket_avx2(std::uint8_t* p, std::size_t n, std::uint32_t 
 
 [[nodiscard]] inline bool is_valid_h1_value(std::string_view s) noexcept {
 #if defined(__x86_64__)
-    if (s.size() >= 128 && fsus::detail::has_avx2())
+    if (s.size() >= 32 && fsus::detail::has_avx2())
         return fsus::detail::valid_text_avx2(s, fsus::detail::ByteRule::FieldValue);
 #endif
     const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());

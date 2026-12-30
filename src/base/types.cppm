@@ -371,6 +371,11 @@ void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_tri
 [[nodiscard]] bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t quads, bool url_safe) noexcept;
 [[nodiscard]] std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept;
 [[nodiscard]] std::size_t find_crlf_simd(const char* data, std::size_t len) noexcept;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+[[nodiscard]] bool crlf_use_avx2() noexcept;
+[[nodiscard]] std::size_t find_crlfcrlf_avx2(const char* data, std::size_t len) noexcept;
+[[nodiscard]] std::size_t find_crlf_avx2(const char* data, std::size_t len) noexcept;
+#endif
 #endif
 
 } // namespace detail
@@ -705,6 +710,12 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
 #if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
     const std::size_t rem = sv.size() - from;
     if (rem >= 19) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+        if (__builtin_expect(rem >= 256 && detail::crlf_use_avx2(), 0)) {
+            const std::size_t pos = detail::find_crlfcrlf_avx2(sv.data() + from, rem);
+            return (pos == std::string_view::npos) ? std::string_view::npos : (from + pos);
+        }
+#endif
         const std::size_t pos = detail::find_crlfcrlf_simd(sv.data() + from, rem);
         return (pos == std::string_view::npos) ? std::string_view::npos : (from + pos);
     }
@@ -717,6 +728,12 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
 #if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
     const std::size_t rem = sv.size() - from;
     if (rem >= 17) {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+        if (__builtin_expect(rem >= 256 && detail::crlf_use_avx2(), 0)) {
+            const std::size_t pos = detail::find_crlf_avx2(sv.data() + from, rem);
+            return (pos == std::string_view::npos) ? std::string_view::npos : (from + pos);
+        }
+#endif
         const std::size_t pos = detail::find_crlf_simd(sv.data() + from, rem);
         return (pos == std::string_view::npos) ? std::string_view::npos : (from + pos);
     }
