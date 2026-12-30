@@ -17,6 +17,35 @@ export namespace fsus::zip {
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> zlib_decompress(
     std::span<const std::uint8_t> compressed,
     std::size_t max_output_bytes = 64 * 1024 * 1024);
+// The ordinary inflater lazily reuses a thread-local buffer of this capacity.
+inline constexpr std::size_t InflateScratchCapacity = 128 * 1024;
+
+// An exact result owns either the ordinary small vector or the inflater's
+// large heap allocation. The immutable view is limited to validated bytes.
+class ZlibExactOutput {
+public:
+    explicit ZlibExactOutput(std::vector<std::uint8_t>&& bytes) noexcept
+        : size_(bytes.size()), storage_(std::in_place_index<0>, std::move(bytes)) {}
+    ZlibExactOutput(std::unique_ptr<const std::uint8_t[]>&& bytes, std::size_t size) noexcept
+        : size_(size), storage_(std::in_place_index<1>, std::move(bytes)) {}
+    [[nodiscard]] const std::uint8_t* data() const noexcept {
+        if (const auto* small = std::get_if<0>(&storage_)) return small->data();
+        if (const auto* large = std::get_if<1>(&storage_)) return large->get();
+        return nullptr;
+    }
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+private:
+    std::size_t size_;
+    std::variant<std::vector<std::uint8_t>, std::unique_ptr<const std::uint8_t[]>> storage_;
+};
+
+// Returns exclusive ownership of exactly the requested validated output bytes,
+// or nullopt on malformed input, checksum, size mismatch or output-limit violation.
+// Large results retain the inflater's allocation; TLS storage never escapes.
+[[nodiscard]] std::optional<ZlibExactOutput> zlib_decompress_exact(
+    std::span<const std::uint8_t> compressed,
+    std::size_t expected_output_bytes,
+    std::size_t max_output_bytes);
 
 [[nodiscard]] std::vector<std::uint8_t> gzip_compress(std::span<const std::uint8_t> input, int level = 6);
 // Uses the same LZ77 search and chooses the cheaper Huffman encoding for each bounded block.

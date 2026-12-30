@@ -21,6 +21,65 @@ using fsus::test::require;
 
 namespace {
 
+void test_owned_zlib_png() {
+    // Exercise both TLS-backed output and the heap-growth boundary, including
+    // a second decompression while the previous result is still alive.
+    for (std::size_t size : {0uz, 1uz, 64uz, 131071uz, 131072uz, 131073uz, 524288uz}) {
+        std::vector<std::uint8_t> sample(size);
+        for (std::size_t i = 0; i < size; ++i) sample[i] = static_cast<std::uint8_t>(i * 17 + i / 11);
+        const auto packed = zip::zlib_compress(sample, 1);
+        const auto owned = zip::zlib_decompress_exact(packed, size, size + 16);
+        require(static_cast<bool>(owned), "Exact zlib inflation succeeds with validated size");
+        const std::array<std::uint8_t, 4> other{12, 34, 56, 78};
+        const auto other_packed = zip::zlib_compress(other);
+        const auto second = zip::zlib_decompress_exact(other_packed, other.size(), other.size());
+        require(static_cast<bool>(second), "Owned zlib output permits subsequent small inflations");
+        check(second->size() == other.size() && std::equal(other.begin(), other.end(), second->data()) &&
+              owned->size() == sample.size() && (sample.empty() || std::equal(sample.begin(), sample.end(), owned->data())),
+              "Owned output never aliases reusable inflater scratch");
+        check(!zip::zlib_decompress_exact(packed, size + 1, size + 16),
+              "Exact zlib inflation rejects a declared-size mismatch");
+        if (size != 0) {
+            check(!zip::zlib_decompress_exact(packed, size - 1, size - 1),
+                  "Exact zlib inflation rejects an output-limit overrun");
+        }
+        auto corrupt = packed;
+        corrupt.back() ^= 1;
+        check(!zip::zlib_decompress_exact(corrupt, size, size + 16),
+              "Exact zlib inflation rejects a corrupted Adler trailer");
+        corrupt = packed;
+        corrupt.pop_back();
+        check(!zip::zlib_decompress_exact(corrupt, size, size + 16),
+              "Exact zlib inflation rejects a truncated zlib stream");
+    }
+
+    // RGBA8 rows have one filter byte: width 255 at heights 128/129
+    // straddles the actual 128 KiB scratch capacity (130688/131709 bytes).
+    for (int height : {128, 129}) {
+        image::RgbaBitmap bmp{255, height, std::vector<std::uint8_t>(255uz * static_cast<std::size_t>(height) * 4)};
+        for (std::size_t i = 0; i < bmp.pixels.size(); ++i)
+            bmp.pixels[i] = static_cast<std::uint8_t>(i * 17 + i / 13);
+        const auto png = image::encode_png(bmp);
+        const auto decoded = image::decode_png(png);
+        require(decoded && decoded->pixels == bmp.pixels, "PNG scratch-boundary inflation preserves every pixel");
+        const auto norm = image::normalize_media_image("owned.png", image::MediaFormat::Png, png);
+        check(norm.bytes == png && norm.content_hash == crypto::Sha384::hash(png),
+              "PNG normalizer preserves the byte stream and content digest");
+        auto truncated_png = png;
+        truncated_png.pop_back();
+        check(!image::decode_png(truncated_png), "PNG rejects a truncated file");
+    }
+
+    // Syntactically valid IHDR/CRC at the maximum legal pixel count, but
+    // a tiny IDAT stream: no speculative allocation from the declared size.
+    image::RgbaBitmap tiny{1, 1, {1, 2, 3, 255}};
+    auto oversized = image::encode_png(tiny);
+    write_u32_be(oversized.data() + 16, 8192);
+    write_u32_be(oversized.data() + 20, 2048);
+    write_u32_be(oversized.data() + 29, zip::crc32(std::span<const std::uint8_t>(oversized.data() + 12, 17)));
+    check(!image::decode_png(oversized), "PNG rejects short IDAT despite a maximum-size legal IHDR");
+}
+
 void test_zip_and_image_and_js() {
     std::string sample;
     for (int i = 0; i < 200; ++i) sample += "FsusBlogV3-FastDEFLATE-Level1-And-Level6-Test! ";
@@ -2365,6 +2424,7 @@ void test_phase50_crypto_vm_zip_image() {
 
 // Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
 
+const fsus::test::Registrar reg_owned_zlib_png{"engines", "owned_zlib_png", fsus::test::Tier::Fast, test_owned_zlib_png};
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
 const fsus::test::Registrar reg_huffman{"engines", "fixed_huffman_parity", fsus::test::Tier::Fast, test_fixed_huffman_packing_parity};
 const fsus::test::Registrar reg_adaptive_huffman{"engines", "adaptive_huffman_roundtrip", fsus::test::Tier::Fast, test_adaptive_huffman_roundtrip};

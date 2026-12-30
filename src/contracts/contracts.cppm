@@ -511,6 +511,9 @@ struct SearchBuildStats {
     std::size_t reused_fspk_pages = 0;
     bool wide_spooled_to_disk = false;
     bool has_local_delta_patch = false;
+    // Raw spool bytes staged back into RAM while preparing corpus pages;
+    // excludes bounded file-to-file consolidation copies and served reads.
+    std::size_t wide_raw_restore_bytes = 0;
 };
 
 // FSPT v4 Binary Delta Patch helper (common prefix + common suffix compact patch, V2 parity)
