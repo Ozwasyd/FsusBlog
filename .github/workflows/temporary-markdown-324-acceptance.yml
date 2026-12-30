@@ -1,4 +1,4 @@
-name: Temporary PR 324 full regression and paired Markdown acceptance
+name: Temporary PR 324 reverse portable render control
 
 on:
   push:
@@ -9,172 +9,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux-full:
-    name: Nightly Linux x86_64 (Full Tier + Benchmarks)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: 78c5e99ae6de210f73c2ac6426a3170b573233bf
-          persist-credentials: false
-
-      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
-          sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
-          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
-            postgresql-18
-          sudo systemctl stop postgresql || true
-
-      - name: Run Full Regression Gate (Clean ThinLTO + Concurrency & Fault Suites)
-        env:
-          CLANGXX: /usr/bin/clang++-19
-          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
-          PG_BIN: /usr/lib/postgresql/18/bin
-        run: |
-          python3 tools/test.py full --clean --junit build/test-results
-
-      - name: Run Native & HTTP Benchmarks
-        env:
-          PG_BIN: /usr/lib/postgresql/18/bin
-        run: |
-          python3 tools/test.py bench --suite micro,pg-explain,http-protocols,mixed-arrivals --no-build
-
-      - name: Upload Nightly JUnit Results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-junit-linux-x86_64
-          path: build/test-results/*.xml
-          if-no-files-found: ignore
-          retention-days: 30
-
-  linux-arm64-full:
-    name: Nightly Linux ARM64 (Full Tier + Benchmarks)
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 40
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: 78c5e99ae6de210f73c2ac6426a3170b573233bf
-          persist-credentials: false
-
-      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
-          sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
-          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
-            postgresql-18
-          sudo systemctl stop postgresql || true
-
-      - name: Run Full Regression Gate (Clean ThinLTO + Concurrency & Fault Suites)
-        env:
-          CLANGXX: /usr/bin/clang++-19
-          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
-          PG_BIN: /usr/lib/postgresql/18/bin
-        run: |
-          python3 tools/test.py full --clean --junit build/test-results
-
-      - name: Run Native & HTTP Benchmarks
-        env:
-          PG_BIN: /usr/lib/postgresql/18/bin
-        run: |
-          python3 tools/test.py bench --suite micro,pg-explain,http-protocols,mixed-arrivals --no-build
-
-      - name: Upload Nightly JUnit Results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-junit-linux-arm64
-          path: build/test-results/*.xml
-          if-no-files-found: ignore
-          retention-days: 30
-
-  web-playwright:
-    name: Nightly Web Playwright Smoke (Desktop + Mobile x Light + Dark)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: 78c5e99ae6de210f73c2ac6426a3170b573233bf
-          persist-credentials: false
-
-      - name: Install Clang 19, libc++ 19, lld 19, and PostgreSQL 18
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
-          sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
-          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-19 lld-19 libc++-19-dev libc++abi-19-dev \
-            postgresql-18
-          sudo systemctl stop postgresql || true
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10.33.0
-
-      - name: Setup Node.js 24 with GitHub Packages scope
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          registry-url: https://npm.pkg.github.com
-          scope: "@ozwasyd"
-
-      - name: Install frontend dependencies and Playwright Chromium
-        working-directory: web
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm exec playwright install --with-deps chromium
-
-      - name: Build production backend binaries
-        env:
-          CLANGXX: /usr/bin/clang++-19
-          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
-        run: |
-          python3 tools/build.py --targets prod --no-lto
-
-      - name: Run Web Typecheck, Vite Build, and Playwright 4-Quadrant Smoke Suite
-        env:
-          PG_BIN: /usr/lib/postgresql/18/bin
-        run: |
-          python3 tools/test.py web --no-build --junit build/test-results
-
-      - name: Upload Playwright JUnit Results
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nightly-junit-web-playwright
-          path: build/test-results/*.xml
-          if-no-files-found: ignore
-          retention-days: 30
-
   paired-markdown:
     name: Paired Markdown modules (${{ matrix.isa }})
     runs-on: ubuntu-24.04
@@ -182,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        isa: [native, portable]
+        isa: [portable]
     permissions:
       contents: read
     steps:
@@ -246,113 +80,22 @@ jobs:
           D="$RUNNER_TEMP/pr324-markdown-$ISA"
           cd "$D"
           cpu=$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')
-          for mode in one prose mixed cjk math long; do
-            for v in A A A B B A; do
-              label=base; [ "$v" = A ] || label=candidate
-              printf '%s %s ' "$ISA" "$v"
-              taskset -c "$cpu" "./probe-$label" "$mode" analyze 5
-            done
-          done | tee evidence/analyze-abba.txt
-          for phase in render search; do
-            for mode in prose mixed long; do
-              for v in A B B A; do
-                label=base; [ "$v" = A ] || label=candidate
-                printf '%s %s ' "$ISA" "$v"
-                taskset -c "$cpu" "./probe-$label" "$mode" "$phase" 5
-              done
-            done
-          done | tee evidence/render-search-abba.txt
-      - name: Exact-head ASan and UBSan differential
-        if: matrix.isa == 'portable'
-        run: |
-          set -euo pipefail
-          root="$PWD"
-          D="$RUNNER_TEMP/pr324-markdown-portable"
-          mkdir "$D/sanitized"
-          cd "$D/sanitized"
-          test "$(git -C "$root" rev-parse HEAD)" = "78c5e99ae6de210f73c2ac6426a3170b573233bf"
-          C=clang++-19
-          F="-std=c++23 -stdlib=libc++ -fexperimental-library -O1 -g -fno-omit-frame-pointer -pthread -fsanitize=address,undefined -march=x86-64 -msse4.2 -maes -mpclmul"
-          $C $F -Wno-reserved-module-identifier --precompile /usr/lib/llvm-19/share/libc++/v1/std.cppm -o std.pcm
-          $C $F -c std.pcm -o std.o
-          $C $F -fmodule-file=std=std.pcm --precompile "$root/src/base/types.cppm" -o fsus.types.pcm
-          $C $F -fmodule-file=std=std.pcm -fmodule-file=fsus.types=fsus.types.pcm --precompile "$root/src/markdown/markdown.cppm" -o fsus.markdown.pcm
-          $C $F -fmodule-file=std=std.pcm -c fsus.types.pcm -o fsus.types.o
-          M="-fmodule-file=std=std.pcm -fmodule-file=fsus.types=fsus.types.pcm -fmodule-file=fsus.markdown=fsus.markdown.pcm"
-          $C $F $M -c fsus.markdown.pcm -o fsus.markdown.o
-          $C $F $M -c "$root/src/markdown/markdown.cpp" -o markdown.o
-          $C $F $M -c "$root/src/base/types_simd.cpp" -o types-simd.o
-          $C $F $M "$D/parity.cpp" std.o fsus.types.o fsus.markdown.o types-simd.o markdown.o -fuse-ld=/usr/bin/ld.lld-19 -o parity
-          ASAN_OPTIONS=halt_on_error=1:detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 ./parity | tee "$D/evidence/parity-asan-ubsan.txt"
-          diff -u "$D/evidence/parity-candidate.txt" "$D/evidence/parity-asan-ubsan.txt"
+          for v in A A B A A B; do
+            label=base; [ "$v" = A ] || label=candidate
+            printf '%s %s ' "$ISA" "$v"
+            taskset -c "$cpu" "./probe-$label" long render 60
+          done | tee evidence/render-long-aa-baab.txt
+          for v in A B B A; do
+            label=base; [ "$v" = A ] || label=candidate
+            printf '%s %s ' "$ISA" "$v"
+            taskset -c "$cpu" "./probe-$label" long analyze 5
+          done | tee evidence/analyze-long-abba.txt
       - name: Upload full Markdown measurements
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr324-markdown-${{ matrix.isa }}
+          name: pr324-markdown-portable-repeat
           path: ${{ runner.temp }}/pr324-markdown-${{ matrix.isa }}/evidence/
           if-no-files-found: warn
           retention-days: 14
 
-  paired-server:
-    name: Paired real HTTP author preview and mixed acceptance
-    runs-on: ubuntu-24.04
-    timeout-minutes: 65
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Install the existing repository toolchain
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
-          sudo install -d /usr/share/postgresql-common/pgdg
-          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
-          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
-          sudo systemctl stop postgresql || true
-      - name: Build exact baseline and candidate sequentially
-        env:
-          CLANGXX: /usr/bin/clang++-19
-          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
-          PG_BIN: /usr/lib/postgresql/18/bin
-        run: |
-          set -euo pipefail
-          D="$RUNNER_TEMP/pr324-diagnostics"
-          mkdir -p "$D/evidence"
-          cp tools/diagnostic_markdown_http_324.py "$D/export.py"
-          { lscpu; uname -a; clang++-19 --version; "$PG_BIN/postgres" --version; } | tee "$D/evidence/host.txt"
-          for v in B A; do
-            target=78c5e99ae6de210f73c2ac6426a3170b573233bf
-            label=candidate
-            if [ "$v" = A ]; then target=c916134da62602de7c8460a9df5aaff21082b888; label=base; fi
-            git checkout --detach "$target"
-            test "$(git rev-parse HEAD)" = "$target"
-            test -z "$(git status --porcelain)"
-            python3 -u tools/build.py --native --targets prod -j 4 | tee "$D/evidence/build-$label.log"
-            cp build/bin/fsusblog-server "$D/server-$label"
-          done
-          git checkout --detach 78c5e99ae6de210f73c2ac6426a3170b573233bf
-          test -z "$(git status --porcelain)"
-          sha256sum "$D/server-base" "$D/server-candidate" | tee "$D/evidence/build-sha256.txt"
-      - name: Authenticated preview ABBA and mixed A/A+BAAB
-        env:
-          PG_BIN: /usr/lib/postgresql/18/bin
-        run: |
-          set -euo pipefail
-          D="$RUNNER_TEMP/pr324-diagnostics"
-          PYTHONPATH=. python3 -u "$D/export.py" "$D" preview 60 ABBA | tee "$D/evidence/preview-abba.jsonl"
-          PYTHONPATH=. python3 -u "$D/export.py" "$D" mixed 60 AABAAB | tee "$D/evidence/mixed-aa-baab.jsonl"
-      - name: Upload complete paired diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: pr324-paired-acceptance
-          path: ${{ runner.temp }}/pr324-diagnostics/evidence/
-          if-no-files-found: warn
-          retention-days: 14
