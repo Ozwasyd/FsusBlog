@@ -67,6 +67,38 @@ void test_zip_and_image_and_js() {
               "Generated ZIP is byte-identical to materialized ZIP");
     }
 
+    // Alternate single-chunk, spilled, and stored payloads. Lock the complete
+    // pre-change archive bytes, including both sets of headers and the footer.
+    std::vector<std::uint8_t> block(4096);
+    std::uint32_t state = 7;
+    for (auto& byte : block) {
+        state = state * 1664525u + 1013904223u;
+        byte = static_cast<std::uint8_t>(state >> 24);
+    }
+    auto doubled = block;
+    doubled.insert(doubled.end(), block.begin(), block.end());
+    const std::array<zip::ZipEntry, 4> mixed{{
+        {"first.md", std::vector<std::uint8_t>(512, 'a')},
+        {"large.md", std::move(doubled)},
+        {"raw.bin", std::move(block)},
+        {"last.md", std::vector<std::uint8_t>(128, 'z')},
+    }};
+    const std::array<std::string, 4> mixed_paths{mixed[0].path, mixed[1].path, mixed[2].path, mixed[3].path};
+    for (const auto& [level, expected_crc] :
+         {std::pair{0, 2257385057u}, std::pair{1, 1631869244u}, std::pair{6, 2542897326u}}) {
+        const auto archive = zip::build_zip_archive(mixed, level);
+        check(zip::crc32(archive) == expected_crc, "ZIP preserves deterministic headers and entry bytes");
+        auto generate = [&](std::size_t budget) {
+            return zip::build_zip_archive_generated(mixed_paths,
+                [&](std::size_t i, auto& scratch) -> std::span<const std::uint8_t> {
+                    scratch = mixed[i].data;
+                    return scratch;
+                }, level, 0, {}, [budget](std::size_t bytes) { return bytes <= budget; });
+        };
+        check(generate(archive.size()) == archive, "Generated ZIP fits its exact final size");
+        check(generate(archive.size() - 1).empty(), "Generated ZIP rejects a budget one byte short");
+    }
+
     std::stop_source stop_archive;
     std::size_t generated_count = 0;
     auto cancelled = zip::build_zip_archive_generated(paths, [&](std::size_t i, auto&) -> std::span<const std::uint8_t> {

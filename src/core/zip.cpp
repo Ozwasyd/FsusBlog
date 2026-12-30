@@ -169,6 +169,14 @@ public:
         flush_chunk();
     }
 
+    // ZIP consumes each aligned entry before reusing the writer's stack frame.
+    // Only an entry that spilled into out_ needs a contiguous heap buffer.
+    std::span<const std::uint8_t> finish_view() & {
+        if (out_.empty()) return {chunk_, ptr_};
+        finish();
+        return out_;
+    }
+
     void finish() {
         if (ptr_ != chunk_) {
             if (out_.empty()) {
@@ -2535,6 +2543,12 @@ std::optional<std::vector<std::uint8_t>> gzip_decompress(
 
 namespace {
 
+// Share one compression loop across generated and materialized archives.
+[[gnu::noinline]] std::span<const std::uint8_t> deflate_entry(BitWriter& writer, std::span<const std::uint8_t> input, int level) {
+    deflate_raw_bw(writer, input, level);
+    return writer.finish_view();
+}
+
 struct ZipWriteEntry {
     std::string_view path;
     std::span<const std::uint8_t> data;
@@ -2560,11 +2574,17 @@ std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, R
     std::size_t raw_seen = 0;
     std::size_t central_bytes = 22;
 
-    auto push_u16 = [&](std::uint16_t v) {
-        std::uint8_t b[2]; write_u16_le(b, v); out.insert(out.end(), b, b + 2);
-    };
-    auto push_u32 = [&](std::uint32_t v) {
-        std::uint8_t b[4]; write_u32_le(b, v); out.insert(out.end(), b, b + 4);
+    // The local header and central directory share the same 24 bytes
+    // starting at the version needed to extract. Both headers start zeroed.
+    auto write_fields = [](std::uint8_t* dst, const CentralMeta& entry) {
+        write_u16_le(dst, 20);
+        write_u16_le(dst + 2, 0x0800u); // UTF-8 filename
+        write_u16_le(dst + 4, entry.method);
+        write_u16_le(dst + 8, 0x0021u); // 1980-01-01 at midnight
+        write_u32_le(dst + 10, entry.crc);
+        write_u32_le(dst + 14, entry.comp_size);
+        write_u32_le(dst + 18, entry.uncomp_size);
+        write_u16_le(dst + 22, static_cast<std::uint16_t>(entry.path.size()));
     };
 
     for (std::size_t i = 0; i < count; ++i) {
@@ -2573,19 +2593,16 @@ std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, R
         }
         const auto e = read_entry(i);
         std::vector<std::uint8_t> payload;
+        BitWriter writer(payload);
+        auto bytes = e.data;
         std::uint16_t method = 0;
-        const bool store_direct = e.store_uncompressed || e.data.empty() || level <= 0;
-        if (!store_direct) {
-            payload = deflate_raw(e.data, level);
-            if (payload.size() >= e.data.size()) {
-                payload.assign(e.data.begin(), e.data.end());
-                method = 0;
-            } else {
+        if (!e.store_uncompressed && !bytes.empty() && level > 0) {
+            const auto compressed = deflate_entry(writer, e.data, level);
+            if (compressed.size() < bytes.size()) {
+                bytes = compressed;
                 method = 8;
             }
         }
-        // Precompressed entries bypass the temporary compression buffer.
-        const auto bytes = store_direct ? e.data : std::span<const std::uint8_t>(payload);
         if constexpr (Generated) {
             const auto next_size = out.size() + 30 + e.path.size() + bytes.size();
             central_bytes += 46 + e.path.size();
@@ -2615,18 +2632,10 @@ std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, R
         meta.uncomp_size = static_cast<std::uint32_t>(e.data.size());
         meta.local_offset = static_cast<std::uint32_t>(out.size());
 
-        // Local file header (0x04034b50) with deterministic MS-DOS epoch 1980-01-01 00:00:00 (date=0x0021, time=0)
-        push_u32(0x04034b50u);
-        push_u16(20); // version needed 2.0
-        push_u16(0x0800u); // UTF-8 filename flag
-        push_u16(meta.method);
-        push_u16(0);
-        push_u16(0x0021u);
-        push_u32(meta.crc);
-        push_u32(meta.comp_size);
-        push_u32(meta.uncomp_size);
-        push_u16(static_cast<std::uint16_t>(meta.path.size()));
-        push_u16(0);
+        std::array<std::uint8_t, 30> local{};
+        write_u32_le(local.data(), 0x04034b50u);
+        write_fields(local.data() + 4, meta);
+        out.insert(out.end(), local.begin(), local.end());
         out.insert(out.end(), meta.path.begin(), meta.path.end());
         out.insert(out.end(), bytes.begin(), bytes.end());
 
@@ -2638,36 +2647,24 @@ std::vector<std::uint8_t> build_zip_archive_impl(std::size_t count, int level, R
     }
     const std::uint32_t cd_offset = static_cast<std::uint32_t>(out.size());
     for (const auto& m : central) {
-        push_u32(0x02014b50u);
-        push_u16(20);
-        push_u16(20);
-        push_u16(0x0800u);
-        push_u16(m.method);
-        push_u16(0);
-        push_u16(0x0021u);
-        push_u32(m.crc);
-        push_u32(m.comp_size);
-        push_u32(m.uncomp_size);
-        push_u16(static_cast<std::uint16_t>(m.path.size()));
-        push_u16(0);
-        push_u16(0);
-        push_u16(0);
-        push_u16(0);
-        push_u32(0);
-        push_u32(m.local_offset);
+        std::array<std::uint8_t, 46> header{};
+        write_u32_le(header.data(), 0x02014b50u);
+        write_u16_le(header.data() + 4, 20); // version made by
+        write_fields(header.data() + 6, m);
+        write_u32_le(header.data() + 42, m.local_offset);
+        out.insert(out.end(), header.begin(), header.end());
         out.insert(out.end(), m.path.begin(), m.path.end());
     }
     const std::uint32_t cd_size = static_cast<std::uint32_t>(out.size()) - cd_offset;
 
     // End of central directory record (0x06054b50)
-    push_u32(0x06054b50u);
-    push_u16(0);
-    push_u16(0);
-    push_u16(static_cast<std::uint16_t>(central.size()));
-    push_u16(static_cast<std::uint16_t>(central.size()));
-    push_u32(cd_size);
-    push_u32(cd_offset);
-    push_u16(0);
+    std::array<std::uint8_t, 22> footer{};
+    write_u32_le(footer.data(), 0x06054b50u);
+    write_u16_le(footer.data() + 8, static_cast<std::uint16_t>(central.size()));
+    write_u16_le(footer.data() + 10, static_cast<std::uint16_t>(central.size()));
+    write_u32_le(footer.data() + 12, cd_size);
+    write_u32_le(footer.data() + 16, cd_offset);
+    out.insert(out.end(), footer.begin(), footer.end());
     return out;
 }
 
