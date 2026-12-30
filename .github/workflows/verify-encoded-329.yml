@@ -1,0 +1,44 @@
+name: Verify encoded validators PR 329
+on:
+  push:
+    branches:
+      - perf/verify-encoded-329-20261230
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diagnostic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: diagnostic
+      - uses: actions/checkout@v4
+        with:
+          ref: 8b1f97c1a6a6db6764904f598e66d721407a6557
+          path: baseline
+      - uses: actions/checkout@v4
+        with:
+          ref: 2af2534ecda979656d1dcbeb0370d8da77e0a2e5
+          path: candidate
+      - name: Install compiler, emulator and tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev qemu-user
+          clang++-19 --version
+          qemu-x86_64 --version
+          lscpu
+      - name: Exact revisions and diagnostic
+        run: |
+          set -euo pipefail
+          test "$(git -C baseline rev-parse HEAD)" = "8b1f97c1a6a6db6764904f598e66d721407a6557"
+          test "$(git -C candidate rev-parse HEAD)" = "2af2534ecda979656d1dcbeb0370d8da77e0a2e5"
+          bash diagnostic/tools/verify_encoded_329.sh "$PWD"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: encoded-validator-329-diagnostic
+          path: verify-output/*.tsv
+          if-no-files-found: warn
+          retention-days: 14
