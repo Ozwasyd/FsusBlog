@@ -27,10 +27,18 @@ with isolated_stack(prefix='fsus_huffman_ab_',extra_env={'FSUSBLOG_IO_THREADS':'
             rows=[line.split() for line in result.stdout.splitlines()]
             assert len(rows)==128 and all(len(row)==5 and row[0]=='2' and row[1]=='200' and int(row[2])==sizes[row[4]] for row in rows),rows[:4]
             return [(float(row[3])*1000,row[4]) for row in rows]
-        for _ in range(3):batch()
+        # Keep the existing 400/s per-IP admission limit intact. Pace 128
+        # parallel requests at 200/s on average, with no catch-up bursts.
+        period=128/200.
+        def paced_batch():
+            begins=time.perf_counter()
+            rows=batch()
+            time.sleep(max(0.,begins+period-time.perf_counter()))
+            return rows
+        for _ in range(3):paced_batch()
         c0=cpu(s.server.proc.pid);start=time.perf_counter();samples=[]
         for _ in range(4096):
-            samples.extend(batch())
+            samples.extend(paced_batch())
             if time.perf_counter()-start>=seconds:break
         wall=time.perf_counter()-start; used=cpu(s.server.proc.pid)-c0
         assert wall>=seconds
@@ -38,4 +46,4 @@ with isolated_stack(prefix='fsus_huffman_ab_',extra_env={'FSUSBLOG_IO_THREADS':'
         def stats(rows):
             vals=sorted(v for v,_ in rows)
             return dict(ok=len(vals),p50=pctl(vals,.5),p95=pctl(vals,.95),p99=pctl(vals,.99),p999=pctl(vals,.999),max=vals[-1])
-        print(json.dumps(dict(version=version,iteration=j,mode='h2-closed-loop',seconds=wall,rps=len(samples)/wall,cpu_us_per_success=used*1e6/len(samples),ok=len(samples),errors=0,latency=stats(samples),by_url={url:stats([row for row in samples if row[1]==url]) for url in urls},parity=expected)),flush=True)
+        print(json.dumps(dict(version=version,iteration=j,mode='h2-paced-batches',target_rps=200,seconds=wall,rps=len(samples)/wall,cpu_us_per_success=used*1e6/len(samples),ok=len(samples),errors=0,latency=stats(samples),by_url={url:stats([row for row in samples if row[1]==url]) for url in urls},parity=expected)),flush=True)
