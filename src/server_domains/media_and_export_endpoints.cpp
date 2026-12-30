@@ -1306,7 +1306,6 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             image::ResumableUploadAssembler assembler{image::MaxImageBytes};
             {
                 const std::array<pg::PgParam, 2> up_params = {pg::PgParam::uuid(*uid), pg::PgParam::uuid(admin.uuid)};
-                const std::array<pg::PgParam, 1> qp = {pg::PgParam::uuid(*uid)};
                 const std::array<pg::PgPipelineItem, 2> read_pipe = {{
                     {
                         "SELECT command_id, name, format, length, digest, complete, asset_id "
@@ -1329,8 +1328,12 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                         false,
                     },
                     {
-                        "SELECT part, bytes FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC",
-                        qp,
+                        // The uncorrelated owner check keeps foreign or completed uploads'
+                        // bytea values off the wire without changing the streamed row shape.
+                        "SELECT part, bytes FROM public.private_media_upload_part WHERE upload_id = $1 "
+                        "AND EXISTS (SELECT 1 FROM public.private_media_upload "
+                        "WHERE id = $1 AND owner_id = $2 AND NOT complete) ORDER BY part ASC",
+                        up_params,
                         [&](const pg::PgRowView& pr) {
                             if (!assembler.accepting()) return;
                             const std::int32_t part_no = pr.as_i32(0);

@@ -69,7 +69,9 @@ async function fresh(layout, profile, scenario, run, { saved = false, reduced = 
       if (new URL(request.url()).pathname === editor) editorRequests.push(request.url())
     })
     page.on('pageerror', error => errors.push(error.message))
-    await run(page, { expected: job.optimized, mobile, editorRequests, scenario })
+    const guest = scenario === 'read' || scenario === 'permalink'
+    const expected = job.guestEditorComparison ? !job.optimized || !guest : job.optimized
+    await run(page, { expected, mobile, editorRequests, scenario })
     const trace = await page.evaluate(({ mark, editor }) => {
       const entries = performance.getEntriesByType('mark')
       const readingReady = entries.find(entry => entry.name === mark)?.startTime ?? null
