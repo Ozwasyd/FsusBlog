@@ -65,12 +65,12 @@ void test_event_poller_wake() {
 
     constexpr unsigned count = 2048;
     Poller checked(Poller::WakeMode::RecheckQueues);
-    LockFreeMpscQueue<unsigned> queue;
+    http::BoundedHandoffQueue<unsigned> queue(4);
     std::binary_semaphore issue(0);
     std::jthread producer([&] {
         for (unsigned i = 0; i < count; ++i) {
             if (!issue.try_acquire_for(3s)) return;
-            queue.emplace(i);
+            if (!queue.try_emplace(i)) return;
             checked.wake();
         }
     });
@@ -91,9 +91,155 @@ void test_event_poller_wake() {
             check(now - start < 1s && now < deadline, "A producer cannot miss the queue-to-sleep transition");
             checked.enter_wait_check();
         }
-        check(queue.try_drain([&](unsigned value) { check(value == i, "Queue wake order"); }) == 1,
+        check(queue.try_drain_bounded(1, [&](unsigned value) { check(value == i, "Queue wake order"); }) == 1,
               "A single publication wakes the owner exactly once");
     }
+}
+
+void test_h3_admission_and_forwarding_bounds() {
+    // The connection cap is shared across all reactors and reservations must
+    // remain charged until their move-only permits are destroyed.
+    http::ImmediateConcurrencyLimiter peers(4096);
+    std::latch acquired(4), release(1);
+    std::atomic<unsigned> accepted{0}, rejected{0};
+    std::vector<std::jthread> producers;
+    for (unsigned i = 0; i < 4; ++i) {
+        producers.emplace_back([&] {
+            std::vector<http::ImmediateConcurrencyLimiter::Permit> held;
+            held.reserve(1025);
+            for (unsigned n = 0; n < 1025; ++n) {
+                auto slot = peers.try_acquire();
+                if (slot) {
+                    held.push_back(std::move(slot));
+                    ++accepted;
+                } else {
+                    ++rejected;
+                }
+            }
+            acquired.count_down();
+            release.wait();
+        });
+    }
+    acquired.wait();
+    const auto peak = peers.active_approx();
+    const bool over_admitted = static_cast<bool>(peers.try_acquire());
+    release.count_down();
+    producers.clear();
+    require(peak == 4096 && accepted == 4096 && rejected == 4 && !over_admitted,
+            "Four reactor reservations share the process-wide 4096 peer cap");
+    check(peers.active_approx() == 0, "Every connection reservation is reclaimed");
+    { auto slot = peers.try_acquire(); check(static_cast<bool>(slot), "Released connection slot is reusable"); }
+
+    // Cold owners must preserve the exact slot through construction, vector
+    // reallocation, swap-removal and complete payload destruction.
+    struct PeerLifetime {
+        http::ImmediateConcurrencyLimiter& slots;
+        std::vector<int>& destroyed_at;
+        PeerLifetime(http::ImmediateConcurrencyLimiter& limit, std::vector<int>& log, bool fail)
+            : slots(limit), destroyed_at(log) {
+            require(slots.active_approx() > 0, "Construction must reserve its slot");
+            if (fail) throw std::runtime_error("fixture");
+        }
+        ~PeerLifetime() { destroyed_at.push_back(slots.active_approx()); }
+    };
+    {
+        http::ImmediateConcurrencyLimiter slots(2);
+        std::vector<int> destroyed_at;
+        destroyed_at.reserve(3);
+        using Owned = http::AdmittedPayload<PeerLifetime>;
+        std::vector<Owned> owners;
+        owners.reserve(1);
+        owners.emplace_back(slots.try_acquire(), slots, destroyed_at, false);
+        auto* first = owners.front().get();
+        owners.emplace_back(slots.try_acquire(), slots, destroyed_at, false);
+        auto* second = owners.back().get();
+        require(first == owners.front().get() && slots.active_approx() == 2 &&
+                destroyed_at.empty() && !slots.try_acquire(),
+                "Growing the cold owner vector preserves addresses and charged slots");
+        owners.front() = std::move(owners.back());
+        owners.pop_back();
+        require(owners.front().get() == second && slots.active_approx() == 1 &&
+                destroyed_at == std::vector<int>{2},
+                "Swap removal destroys the old peer before its permit while retaining the replacement");
+        bool failed = false;
+        try { Owned invalid(slots.try_acquire(), slots, destroyed_at, true); }
+        catch (const std::runtime_error&) { failed = true; }
+        check(failed && slots.active_approx() == 1 && destroyed_at == std::vector<int>{2},
+              "Failed peer construction releases only its own permit");
+        owners.clear();
+        check(slots.active_approx() == 0 && destroyed_at == std::vector<int>{2, 1},
+              "Final peer destruction precedes its admission release");
+    }
+
+    // A stalled producer reserves capacity before allocating/publishing, not
+    // after it becomes visible to the consumer.
+    struct Pending {
+        Pending() noexcept = default;
+        Pending(std::latch& entered, std::latch& resume) { entered.count_down(); resume.wait(); }
+    };
+    {
+        http::BoundedHandoffQueue<Pending> queue(1);
+        std::latch entered(1), resume(1);
+        std::jthread producer([&] { (void)queue.try_emplace(entered, resume); });
+        entered.wait();
+        const bool charged = queue.active_approx() == 1 && !queue.has_ready();
+        const bool refused = !queue.try_emplace();
+        resume.count_down();
+        producer.join();
+        require(charged && refused, "Unpublished forwarding admission consumes the only slot");
+        check(queue.try_drain_bounded(1, [&](Pending&) {
+            check(queue.active_approx() == 1 && !queue.try_emplace(),
+                  "Active consumer callback retains its permit");
+        }) == 1 && queue.active_approx() == 0, "Consumer completion releases forwarding capacity");
+    }
+
+    // Four simultaneous producers, deliberately no consumer until they finish:
+    // exactly the bounded prefix can be retained, even at saturation.
+    http::BoundedHandoffQueue<std::pair<unsigned, unsigned>> queue(256);
+    std::atomic<unsigned> forwarded{0}, dropped{0};
+    for (unsigned i = 0; i < 4; ++i) {
+        producers.emplace_back([&, i] {
+            for (unsigned n = 0; n < 128; ++n) {
+                if (queue.try_emplace(i, n)) ++forwarded;
+                else ++dropped;
+            }
+        });
+    }
+    producers.clear();
+    require(forwarded == 256 && dropped == 256 && queue.active_approx() == 256,
+            "Concurrent forwarding admission remains bounded and rejected items are countable");
+    std::array<int, 4> last{-1, -1, -1, -1};
+    const auto consume = [&](const auto& item) {
+        check(static_cast<int>(item.second) > last[item.first], "Forwarded producer order is preserved");
+        last[item.first] = static_cast<int>(item.second);
+    };
+    check(queue.try_drain_bounded(0, consume) == 0 && queue.active_approx() == 256,
+          "Zero work budget does not consume queued packets");
+    for (unsigned remaining = 256; remaining != 0; remaining -= 64) {
+        check(queue.has_ready() && queue.try_drain_bounded(64, consume) == 64,
+              "Exactly one fair 64-packet turn is consumed");
+        check(queue.active_approx() == static_cast<int>(remaining - 64), "Consumed capacity is released per packet");
+    }
+    check(!queue.has_ready(), "Bounded forwarding queue eventually drains");
+    check(queue.try_emplace(0u, 1000u), "Forwarding capacity is reusable after saturation");
+    check(queue.drain(consume) == 1 && queue.active_approx() == 0, "Shutdown drain reclaims forwarding permits");
+
+    struct Throws {
+        explicit Throws(bool fail) { if (fail) throw std::runtime_error("fixture"); }
+    };
+    http::BoundedHandoffQueue<Throws> failing(1);
+    bool construction_threw = false;
+    try { (void)failing.try_emplace(true); } catch (const std::runtime_error&) { construction_threw = true; }
+    check(construction_threw && failing.active_approx() == 0 && !failing.has_ready(),
+          "Failed payload construction returns admission capacity");
+    require(failing.try_emplace(false), "Queue accepts after construction unwinds");
+    bool callback_threw = false;
+    try { failing.try_drain_bounded(1, [](Throws&) { throw std::runtime_error("fixture"); }); }
+    catch (const std::runtime_error&) { callback_threw = true; }
+    check(callback_threw && failing.active_approx() == 0 && !failing.has_ready(),
+          "Failed callback returns admission capacity");
+    require(failing.try_emplace(false), "Queue accepts after callback unwinds");
+    // The final queued entry is destroyed before the permit owner at scope exit.
 }
 
 void test_http_worker_queue() {
@@ -1100,6 +1246,7 @@ void test_long_http_headers_and_websocket_masks() {
 
 const fsus::test::Registrar reg_long_http_ws{"concurrency","long_http_headers_and_websocket_masks",fsus::test::Tier::Fast,test_long_http_headers_and_websocket_masks};
 const fsus::test::Registrar reg_locality_probes{"concurrency", "reactor_locality_probes", fsus::test::Tier::Fast, test_reactor_locality_probes};
+const fsus::test::Registrar reg_h3_admission_bounds{"concurrency", "h3_admission_and_forwarding_bounds", fsus::test::Tier::Fast, test_h3_admission_and_forwarding_bounds};
 const fsus::test::Registrar reg_poller_wake{"concurrency", "event_poller_wake", fsus::test::Tier::Fast, test_event_poller_wake};
 const fsus::test::Registrar reg_mpsc_in_place{"concurrency", "mpsc_in_place_lifetimes", fsus::test::Tier::Fast, test_mpsc_in_place_lifetimes};
 const fsus::test::Registrar reg_http_queue{"concurrency", "http_worker_queue", fsus::test::Tier::Fast, test_http_worker_queue};

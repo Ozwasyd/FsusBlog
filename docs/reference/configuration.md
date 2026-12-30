@@ -53,6 +53,7 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
 | `FSUSBLOG_PG_TLS_PQ_ONLY` | `0` | bool | When `1`, `fsus.pg` client TLS handshakes fail closed if PostgreSQL does not negotiate a post-quantum ML-KEM-768 key exchange |
 | `FSUSBLOG_HTTP3` | `1` if cert+key set | bool | Explicit `1` without both TLS cert & key fails closed before DB connect |
 | `FSUSBLOG_HTTP3_PORT` | `0` (auto) | integer `0..65535` | `0` binds UDP on the TCP listener port (falls back to ephemeral UDP only if TCP port is `0`) |
+| `FSUSBLOG_HTTP3_REACTORS` | `1` | integer `1..4` | Separate opt-in Linux UDP reactor count, independent of `FSUSBLOG_IO_THREADS`. Unset or empty preserves one; invalid values fail closed before DB connect. Kernel setup failures retain one or fewer than requested; macOS retains one. Startup logs the requested and active counts for opt-in. |
 | `FSUSBLOG_ALT_SVC` | `1` | bool | Advertises `Alt-Svc: h3=":<h3_port>"; ma=86400` on H1/H2/H3 when HTTP/3 is bound |
 
 ## 4. Origins, Proxy Trust, Paths & Directories

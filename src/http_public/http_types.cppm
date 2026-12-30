@@ -978,6 +978,83 @@ private:
     alignas(kCacheLine) std::atomic<int> active_{0};
 };
 
+// Keep the admission lease in the cold owner rather than changing the layout
+// of the hot object. A charged slot survives construction, move and destruction.
+template <typename T>
+class AdmittedPayload {
+public:
+    template <typename... Args>
+    explicit AdmittedPayload(ImmediateConcurrencyLimiter::Permit permit, Args&&... args)
+        : permit_(std::move(permit)), payload_(std::make_unique<T>(std::forward<Args>(args)...)) {}
+    AdmittedPayload(const AdmittedPayload&) = delete;
+    AdmittedPayload& operator=(const AdmittedPayload&) = delete;
+    AdmittedPayload(AdmittedPayload&&) noexcept = default;
+    AdmittedPayload& operator=(AdmittedPayload&& other) noexcept {
+        if (this != &other) {
+            // Delete the old payload while its slot is still charged. Then
+            // replace that slot without releasing the incoming payload's slot.
+            payload_.reset();
+            permit_.reset();
+            if (other.permit_) permit_.emplace(std::move(*other.permit_));
+            other.permit_.reset();
+            payload_ = std::move(other.payload_);
+        }
+        return *this;
+    }
+    [[nodiscard]] T* get() const noexcept { return payload_.get(); }
+    [[nodiscard]] T* operator->() const noexcept { return get(); }
+
+private:
+    // Reverse destruction order: full payload destruction precedes release.
+    std::optional<ImmediateConcurrencyLimiter::Permit> permit_;
+    std::unique_ptr<T> payload_;
+};
+
+// An admission permit covers the entire lifetime of each pending item, including
+// construction, a producer interrupted before publication, and the consumer callback.
+template <typename T>
+class BoundedHandoffQueue {
+    struct Entry {
+        ImmediateConcurrencyLimiter::Permit permit;
+        T payload;
+
+        template <typename... Args>
+        explicit Entry(ImmediateConcurrencyLimiter::Permit slot, Args&&... args)
+            : permit(std::move(slot)), payload(std::forward<Args>(args)...) {}
+    };
+
+public:
+    explicit BoundedHandoffQueue(int capacity) : slots_(capacity) {}
+    BoundedHandoffQueue(const BoundedHandoffQueue&) = delete;
+    BoundedHandoffQueue& operator=(const BoundedHandoffQueue&) = delete;
+
+    template <typename... Args>
+    bool try_emplace(Args&&... args) {
+        auto permit = slots_.try_acquire();
+        if (!permit) return false;
+        queue_.emplace(std::move(permit), std::forward<Args>(args)...);
+        return true;
+    }
+
+    [[nodiscard]] bool has_ready() const noexcept { return queue_.has_ready(); }
+    [[nodiscard]] int active_approx() const noexcept { return slots_.active_approx(); }
+
+    template <typename Fn>
+    std::size_t try_drain_bounded(std::size_t limit, Fn&& fn) {
+        return queue_.try_drain_bounded(limit, [&](Entry& entry) { fn(entry.payload); });
+    }
+
+    template <typename Fn>
+    std::size_t drain(Fn&& fn) {
+        return queue_.drain([&](Entry& entry) { fn(entry.payload); });
+    }
+
+private:
+    // The queue is destroyed first, so all permits still have a live owner.
+    ImmediateConcurrencyLimiter slots_;
+    LockFreeMpscQueue<Entry> queue_;
+};
+
 enum class RatePolicy : std::uint8_t {
     None = 0,
     Query = 1,
@@ -1079,6 +1156,11 @@ struct HttpServerStats {
     std::uint64_t static_cache_coalesced_waits_total = 0;
     std::uint64_t static_cache_stale_drops_total = 0;
     ServerPressureLevel pressure_level = ServerPressureLevel::Normal;
+    // Native diagnostics only; no persisted or HTTP wire format changes.
+    std::uint64_t h3_udp_shards = 0;
+    std::uint64_t h3_active_peers = 0;
+    std::uint64_t h3_forwarded_packets_total = 0;
+    std::uint64_t h3_forwarding_admission_drops_total = 0;
 };
 
 struct RequestPipelineConfig {
@@ -1096,6 +1178,8 @@ struct RequestPipelineConfig {
     bool enable_tcp_tls = false;
     bool tls_pq_only = false;
     std::uint16_t http3_port = 0;
+    // Explicit Linux UDP sharding; independent of the ordinary TCP I/O thread count.
+    std::size_t http3_reactors = 1;
     std::shared_ptr<const crypto::TlsIdentity> tls_identity;
     bool advertise_alt_svc = true;
     bool adaptive_transport = true;
