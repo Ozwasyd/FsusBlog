@@ -5,9 +5,11 @@ candidate=86b17024302ec1ab218093288b45e021243773be
 diag="${GITHUB_WORKSPACE}/.github/diagnostics"
 root="${RUNNER_TEMP}/png333"
 mkdir -p "$root"
-git fetch origin "$base" "$candidate"
-git worktree add --detach "$root/base-src" "$base"
-git worktree add --detach "$root/candidate-src" "$candidate"
+if [ ! -d "$root/base-src" ]; then
+  git fetch origin "$base" "$candidate"
+  git worktree add --detach "$root/base-src" "$base"
+  git worktree add --detach "$root/candidate-src" "$candidate"
+fi
 # Reject scope drift before using independent module builds.
 [ "$(git diff --name-only "$base" "$candidate" -- src | sort | paste -sd ' ' -)" = "src/core/image.cpp src/core/zip.cpp src/core/zip.cppm" ]
 clang=clang++-19
@@ -45,11 +47,14 @@ compile() {
     "$clang" "${link[@]}" codec.o alloc.o obj/*.o -o "$root/$v-alloc"
   fi
 }
-compile base native
-compile candidate native
-for v in base candidate; do
-  "$root/$v-native" verify | tee "$root/$v-digest.txt"
-done
-cmp "$root/base-digest.txt" "$root/candidate-digest.txt"
-compile candidate sanitize
-ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 "$root/candidate-sanitize" verify
+if [ "${1:-native}" = native ]; then
+  compile base native
+  compile candidate native
+  for v in base candidate; do
+    "$root/$v-native" verify | tee "$root/$v-digest.txt"
+  done
+  cmp "$root/base-digest.txt" "$root/candidate-digest.txt"
+else
+  compile candidate sanitize
+  ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 "$root/candidate-sanitize" verify
+fi

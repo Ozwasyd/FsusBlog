@@ -3,6 +3,9 @@ on:
   push:
     branches: [perf/verify-png-333-20261230]
   workflow_dispatch:
+concurrency:
+  group: png333-isolated-diagnostic
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -13,17 +16,29 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Install Clang and sanitizer runtime
+      - name: Install Clang with bounded acquisition
+        timeout-minutes: 4
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev libclang-rt-19-dev
+          set -euo pipefail
+          timeout 100s sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update
+          timeout 120s sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev
           clang++-19 --version
           lscpu
           uname -a
       - name: Build actual exact-ref codecs
-        run: bash .github/diagnostics/png333-build.sh | tee "${RUNNER_TEMP}/png333-build.txt"
+        run: bash .github/diagnostics/png333-build.sh native | tee "${RUNNER_TEMP}/png333-build.txt"
       - name: Verify complete output, allocation work, and paired CPU timings
         run: python3 -u .github/diagnostics/png333-paired.py | tee "${RUNNER_TEMP}/png333-results.txt"
+      - name: Install sanitizer runtime only after native timing
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          rt="$(clang++-19 -print-file-name=libclang_rt.asan-x86_64.a)"
+          if [ ! -f "$rt" ]; then
+            timeout 120s sudo env DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=0 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends libclang-rt-19-dev
+          fi
+      - name: Run portable ASan and UBSan checks
+        run: bash .github/diagnostics/png333-build.sh sanitize | tee "${RUNNER_TEMP}/png333-sanitize.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -31,5 +46,6 @@ jobs:
           path: |
             ${{ runner.temp }}/png333-build.txt
             ${{ runner.temp }}/png333-results.txt
+            ${{ runner.temp }}/png333-sanitize.txt
           if-no-files-found: ignore
           retention-days: 14
