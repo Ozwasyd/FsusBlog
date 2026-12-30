@@ -258,6 +258,20 @@ const bool kKemX86HasAvx512f = []() noexcept -> bool {
 #endif
 }
 
+#if !defined(__AVX512BW__)
+const bool kKemX86HasAvx512bw = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512bw") != 0;
+}();
+#endif
+[[nodiscard]] inline bool x86_has_avx512bw() noexcept {
+#if defined(__AVX512BW__)
+    return true;
+#else
+    return kKemX86HasAvx512bw;
+#endif
+}
+
 #if !defined(__BMI__) || !defined(__BMI2__)
 const bool kKemX86HasBmi12 = []() noexcept -> bool {
     __builtin_cpu_init();
@@ -301,6 +315,24 @@ void keccak_f1600(std::uint64_t state[25]) noexcept {
 
 void keccak_f1600_x4(std::uint64_t state_x4[100]) noexcept {
 #if defined(__x86_64__)
+    if (x86_has_avx512f()) {
+        alignas(64) std::uint64_t st8[200]{};
+        for (int i = 0; i < 25; ++i) {
+            st8[8 * i + 0] = state_x4[4 * i + 0];
+            st8[8 * i + 1] = state_x4[4 * i + 1];
+            st8[8 * i + 2] = state_x4[4 * i + 2];
+            st8[8 * i + 3] = state_x4[4 * i + 3];
+        }
+        fsus_keccak_f1600_x8_avx512(st8);
+        for (int i = 0; i < 25; ++i) {
+            state_x4[4 * i + 0] = st8[8 * i + 0];
+            state_x4[4 * i + 1] = st8[8 * i + 1];
+            state_x4[4 * i + 2] = st8[8 * i + 2];
+            state_x4[4 * i + 3] = st8[8 * i + 3];
+        }
+        sec::secure_zero(st8, sizeof(st8));
+        return;
+    }
     if (x86_has_avx2()) [[likely]] {
         fsus_keccak_f1600_x4_avx2(state_x4);
         return;
@@ -853,6 +885,182 @@ constexpr KemTables kKemTbl = build_kem_tables();
     return kem_mont_reduce(static_cast<std::int32_t>(a) * b);
 }
 
+#if defined(__x86_64__)
+__attribute__((target("avx512f,avx512bw"), always_inline))
+inline __m512i kem_fqmul512(__m512i a, __m512i b, __m512i bq, __m512i q) noexcept {
+    const auto lo = _mm512_mullo_epi16(bq, a);
+    const auto hi = _mm512_mulhi_epi16(b, a);
+    return _mm512_sub_epi16(hi, _mm512_mulhi_epi16(q, lo));
+}
+
+__attribute__((target("avx512f,avx512bw")))
+void kem_basemul_avx512bw(
+    std::int16_t* r, const std::int16_t* a, const std::int16_t* b,
+    const std::int16_t* zetas, const std::int16_t* zetas_qinv, int acc) noexcept {
+    const auto q = _mm512_set1_epi16(kKemQ);
+    const auto qinv = _mm512_set1_epi16(kKemQInv);
+    alignas(64) static constexpr auto even_idx = [] {
+        std::array<std::uint16_t, 32> idx{};
+        for (int i = 0; i < 32; ++i) idx[static_cast<std::size_t>(i)] = static_cast<std::uint16_t>(2 * i);
+        return idx;
+    }();
+    alignas(64) static constexpr auto odd_idx = [] {
+        std::array<std::uint16_t, 32> idx{};
+        for (int i = 0; i < 32; ++i) idx[static_cast<std::size_t>(i)] = static_cast<std::uint16_t>(2 * i + 1);
+        return idx;
+    }();
+    alignas(64) static constexpr auto zip_lo = [] {
+        std::array<std::uint16_t, 32> idx{};
+        for (int i = 0; i < 16; ++i) {
+            idx[static_cast<std::size_t>(2 * i)] = static_cast<std::uint16_t>(i);
+            idx[static_cast<std::size_t>(2 * i + 1)] = static_cast<std::uint16_t>(32 + i);
+        }
+        return idx;
+    }();
+    alignas(64) static constexpr auto zip_hi = [] {
+        std::array<std::uint16_t, 32> idx{};
+        for (int i = 0; i < 16; ++i) {
+            idx[static_cast<std::size_t>(2 * i)] = static_cast<std::uint16_t>(16 + i);
+            idx[static_cast<std::size_t>(2 * i + 1)] = static_cast<std::uint16_t>(48 + i);
+        }
+        return idx;
+    }();
+    const auto ie = _mm512_loadu_si512(even_idx.data());
+    const auto io = _mm512_loadu_si512(odd_idx.data());
+    const auto zl = _mm512_loadu_si512(zip_lo.data());
+    const auto zh = _mm512_loadu_si512(zip_hi.data());
+    for (int off = 0; off < 256; off += 64) {
+        const auto a_lo = _mm512_loadu_si512(a + off);
+        const auto a_hi = _mm512_loadu_si512(a + off + 32);
+        const auto b_lo = _mm512_loadu_si512(b + off);
+        const auto b_hi = _mm512_loadu_si512(b + off + 32);
+        const auto a0 = _mm512_permutex2var_epi16(a_lo, ie, a_hi);
+        const auto a1 = _mm512_permutex2var_epi16(a_lo, io, a_hi);
+        const auto b0 = _mm512_permutex2var_epi16(b_lo, ie, b_hi);
+        const auto b1 = _mm512_permutex2var_epi16(b_lo, io, b_hi);
+        const auto zeta = _mm512_loadu_si512(zetas + off / 2);
+        const auto zetaq = _mm512_loadu_si512(zetas_qinv + off / 2);
+        const auto b0q = _mm512_mullo_epi16(qinv, b0);
+        const auto b1q = _mm512_mullo_epi16(qinv, b1);
+        auto t = kem_fqmul512(a1, b1, b1q, q);
+        t = kem_fqmul512(t, zeta, zetaq, q);
+        auto r0 = _mm512_add_epi16(t, kem_fqmul512(a0, b0, b0q, q));
+        auto r1 = _mm512_add_epi16(kem_fqmul512(a0, b1, b1q, q), kem_fqmul512(a1, b0, b0q, q));
+        auto out_lo = _mm512_permutex2var_epi16(r0, zl, r1);
+        auto out_hi = _mm512_permutex2var_epi16(r0, zh, r1);
+        if (acc != 0) {
+            out_lo = _mm512_add_epi16(out_lo, _mm512_loadu_si512(r + off));
+            out_hi = _mm512_add_epi16(out_hi, _mm512_loadu_si512(r + off + 32));
+        }
+        _mm512_storeu_si512(r + off, out_lo);
+        _mm512_storeu_si512(r + off + 32, out_hi);
+    }
+    _mm256_zeroupper();
+}
+
+__attribute__((target("avx512f,avx512bw"), always_inline))
+inline void kem_dot3_accum512(
+    const std::int16_t* ap, __m512i b, __m512i bs, __m512i even, __m512i odd,
+    __m512i& s0, __m512i& s1, __m512i& sx, bool first) noexcept {
+    const auto av = _mm512_loadu_si512(ap);
+    const auto p0 = _mm512_madd_epi16(b, _mm512_and_si512(av, even));
+    const auto p1 = _mm512_madd_epi16(b, _mm512_and_si512(av, odd));
+    const auto px = _mm512_madd_epi16(bs, av);
+    if (first) {
+        s0 = p0;
+        s1 = p1;
+        sx = px;
+    } else {
+        s0 = _mm512_add_epi32(s0, p0);
+        s1 = _mm512_add_epi32(s1, p1);
+        sx = _mm512_add_epi32(sx, px);
+    }
+}
+
+__attribute__((target("avx512f,avx512bw"), always_inline))
+inline void kem_dot3_chunk512(
+    std::int16_t* r, const std::int16_t* a0, const std::int16_t* a1, const std::int16_t* a2,
+    __m512i b0, __m512i b1, __m512i b2, __m512i b0s, __m512i b1s, __m512i b2s,
+    __m512i zeta32, __m512i q, __m512i qinv, __m512i even, __m512i odd) noexcept {
+    __m512i s0{}, s1{}, sx{};
+    kem_dot3_accum512(a0, b0, b0s, even, odd, s0, s1, sx, true);
+    kem_dot3_accum512(a1, b1, b1s, even, odd, s0, s1, sx, false);
+    kem_dot3_accum512(a2, b2, b2s, even, odd, s0, s1, sx, false);
+
+    auto t = _mm512_and_si512(_mm512_mullo_epi16(qinv, s1), even);
+    s1 = _mm512_srli_epi32(_mm512_sub_epi32(s1, _mm512_madd_epi16(q, t)), 16);
+    s0 = _mm512_add_epi32(s0, _mm512_madd_epi16(zeta32, s1));
+
+    t = _mm512_and_si512(_mm512_mullo_epi16(qinv, s0), even);
+    s0 = _mm512_srli_epi32(_mm512_sub_epi32(s0, _mm512_madd_epi16(q, t)), 16);
+    t = _mm512_and_si512(_mm512_mullo_epi16(qinv, sx), even);
+    sx = _mm512_sub_epi32(sx, _mm512_madd_epi16(q, t));
+    _mm512_storeu_si512(r, _mm512_mask_blend_epi16(0xAAAAAAAA, s0, sx));
+}
+
+__attribute__((target("avx512f,avx512bw")))
+void kem_dot3_avx512bw(
+    std::int16_t* r, const std::int16_t* a, const std::int16_t* b, const std::int16_t* zetas) noexcept {
+    const auto q = _mm512_set1_epi16(kKemQ);
+    const auto qinv = _mm512_set1_epi16(kKemQInv);
+    const auto even = _mm512_set1_epi32(0x0000FFFF);
+    const auto odd = _mm512_set1_epi32(static_cast<int>(0xFFFF0000));
+    alignas(64) static constexpr std::uint8_t kSwap[64] = {
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13};
+    const auto swap = _mm512_loadu_si512(kSwap);
+    for (int off = 0; off < 256; off += 32) {
+        const auto b0 = _mm512_loadu_si512(b + off);
+        const auto b1 = _mm512_loadu_si512(b + 256 + off);
+        const auto b2 = _mm512_loadu_si512(b + 512 + off);
+        const auto zeta32 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(zetas + off / 2)));
+        kem_dot3_chunk512(
+            r + off, a + off, a + 256 + off, a + 512 + off,
+            b0, b1, b2,
+            _mm512_shuffle_epi8(b0, swap), _mm512_shuffle_epi8(b1, swap), _mm512_shuffle_epi8(b2, swap),
+            zeta32, q, qinv, even, odd);
+    }
+    _mm256_zeroupper();
+}
+
+__attribute__((target("avx512f,avx512bw")))
+void kem_dot3_x3_avx512bw(
+    std::int16_t* r, const std::int16_t* a, const std::int16_t* b, const std::int16_t* zetas) noexcept {
+    const auto q = _mm512_set1_epi16(kKemQ);
+    const auto qinv = _mm512_set1_epi16(kKemQInv);
+    const auto even = _mm512_set1_epi32(0x0000FFFF);
+    const auto odd = _mm512_set1_epi32(static_cast<int>(0xFFFF0000));
+    alignas(64) static constexpr std::uint8_t kSwap[64] = {
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13};
+    const auto swap = _mm512_loadu_si512(kSwap);
+    for (int off = 0; off < 256; off += 32) {
+        const auto b0 = _mm512_loadu_si512(b + off);
+        const auto b1 = _mm512_loadu_si512(b + 256 + off);
+        const auto b2 = _mm512_loadu_si512(b + 512 + off);
+        const auto b0s = _mm512_shuffle_epi8(b0, swap);
+        const auto b1s = _mm512_shuffle_epi8(b1, swap);
+        const auto b2s = _mm512_shuffle_epi8(b2, swap);
+        const auto zeta32 = _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(zetas + off / 2)));
+        for (int row = 0; row < 3; ++row) {
+            kem_dot3_chunk512(
+                r + row * 256 + off,
+                a + row * 768 + off,
+                a + row * 768 + 256 + off,
+                a + row * 768 + 512 + off,
+                b0, b1, b2, b0s, b1s, b2s, zeta32, q, qinv, even, odd);
+        }
+    }
+    _mm256_zeroupper();
+}
+#endif
+
 [[nodiscard]] inline std::int16_t kem_barrett_reduce(std::int16_t a) noexcept {
     const std::int16_t t = static_cast<std::int16_t>((static_cast<std::int32_t>(20159) * a + (1 << 25)) >> 26);
     return static_cast<std::int16_t>(a - t * kKemQ);
@@ -881,6 +1089,14 @@ void kem_polyvec_dot3(KemPoly& r, const KemPoly a[3], const KemPoly b[3]) noexce
         kKemTbl.bm_zetas.data());
 #else
 #if defined(__x86_64__)
+    if (x86_has_avx512f() && x86_has_avx512bw()) {
+        kem_dot3_avx512bw(
+            r.c,
+            reinterpret_cast<const std::int16_t*>(a),
+            reinterpret_cast<const std::int16_t*>(b),
+            kKemTbl.bm_zetas.data());
+        return;
+    }
     if (x86_has_avx2()) [[likely]] {
         fsus_mlkem_polyvec_dot3_avx2(
             r.c,
@@ -917,6 +1133,14 @@ void kem_polyvec_dot3_x3(KemPoly r[3], const KemPoly a[3][3], const KemPoly b[3]
         kKemTbl.bm_zetas.data());
 #else
 #if defined(__x86_64__)
+    if (x86_has_avx512f() && x86_has_avx512bw()) {
+        kem_dot3_x3_avx512bw(
+            reinterpret_cast<std::int16_t*>(r),
+            reinterpret_cast<const std::int16_t*>(a),
+            reinterpret_cast<const std::int16_t*>(b),
+            kKemTbl.bm_zetas.data());
+        return;
+    }
     if (x86_has_avx2()) [[likely]] {
         fsus_mlkem_polyvec_dot3_x3_avx2(
             reinterpret_cast<std::int16_t(*)[256]>(r),
@@ -1121,6 +1345,10 @@ void kem_poly_invntt(KemPoly& p) noexcept {
     fsus_mlkem_basemul_acc_arm64(r.c, a.c, b.c, kKemTbl.bm_zetas.data(), kKemTbl.bm_zetas_qinv.data(), acc ? 1 : 0);
 #else
 #if defined(__x86_64__)
+    if (x86_has_avx512f() && x86_has_avx512bw()) {
+        kem_basemul_avx512bw(r.c, a.c, b.c, kKemTbl.bm_zetas.data(), kKemTbl.bm_zetas_qinv.data(), acc ? 1 : 0);
+        return;
+    }
     if (x86_has_avx2()) [[likely]] {
         fsus_mlkem_basemul_acc_avx2(r.c, a.c, b.c, kKemTbl.bm_zetas.data(), kKemTbl.bm_zetas_qinv.data(), acc ? 1 : 0);
         return;

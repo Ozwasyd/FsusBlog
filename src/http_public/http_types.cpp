@@ -1558,9 +1558,33 @@ static_assert([] {
     return true;
 }());
 
+#if defined(__x86_64__) && !defined(__AVX2__)
+__attribute__((target("avx2")))
+inline const char* find_last_slash_avx2(const char* p0, const char*& cur) noexcept {
+    const __m256i slash = _mm256_set1_epi8('/');
+    while (cur - p0 >= 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cur - 32));
+        const unsigned mask = static_cast<unsigned>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, slash)));
+        if (mask != 0) {
+            const char* hit = (cur - 32) + (31u - static_cast<unsigned>(std::countl_zero(mask)));
+            _mm256_zeroupper();
+            return hit;
+        }
+        cur -= 32;
+    }
+    _mm256_zeroupper();
+    return nullptr;
+}
+#endif
+
 [[nodiscard]] [[gnu::always_inline]] inline const char* find_last_slash_fast(const char* p0, std::size_t len) noexcept {
     // Caller guarantees len >= 2, p0[0] == '/', p0[len - 1] != '/'.
     const char* cur = p0 + len - 1;
+#if defined(__x86_64__) && !defined(__AVX2__)
+    if (len >= 32 && fsus::detail::has_avx2()) {
+        if (const char* hit = find_last_slash_avx2(p0, cur)) return hit;
+    }
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
     if (len >= 17) [[likely]] {
         const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(cur - 16));

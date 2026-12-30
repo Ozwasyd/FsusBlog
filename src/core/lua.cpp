@@ -719,8 +719,39 @@ struct LuaFn {
     std::uint8_t fast_leaf_call1 = 0;// 1 iff !native && proto && num_boxes==0 && !is_vararg && num_params==1
 };
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+__attribute__((target("avx2")))
+inline void ascii_lower_avx2(char* p, std::size_t n, std::size_t& i) noexcept {
+    const __m256i v_sub = _mm256_set1_epi8(static_cast<char>(128 + 'A'));
+    const __m256i v_lim = _mm256_set1_epi8(static_cast<char>(-128 + 26));
+    const __m256i v_32 = _mm256_set1_epi8(0x20);
+    for (; i + 32 <= n; i += 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const __m256i mask = _mm256_cmpgt_epi8(v_lim, _mm256_sub_epi8(v, v_sub));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + i), _mm256_or_si256(v, _mm256_and_si256(mask, v_32)));
+    }
+    _mm256_zeroupper();
+}
+
+__attribute__((target("avx2")))
+inline void ascii_upper_avx2(char* p, std::size_t n, std::size_t& i) noexcept {
+    const __m256i v_sub = _mm256_set1_epi8(static_cast<char>(128 + 'a'));
+    const __m256i v_lim = _mm256_set1_epi8(static_cast<char>(-128 + 26));
+    const __m256i v_32 = _mm256_set1_epi8(0x20);
+    for (; i + 32 <= n; i += 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const __m256i mask = _mm256_cmpgt_epi8(v_lim, _mm256_sub_epi8(v, v_sub));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + i), _mm256_andnot_si256(_mm256_and_si256(mask, v_32), v));
+    }
+    _mm256_zeroupper();
+}
+#endif
+
 inline void ascii_lower_inplace(char* p, std::size_t n) noexcept {
     std::size_t i = 0;
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+    if (n >= 32 && fsus::detail::has_avx2()) ascii_lower_avx2(p, n, i);
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
     const uint8x16_t v_A = vdupq_n_u8(static_cast<std::uint8_t>('A'));
     const uint8x16_t v_Z = vdupq_n_u8(static_cast<std::uint8_t>('Z'));
@@ -747,6 +778,9 @@ inline void ascii_lower_inplace(char* p, std::size_t n) noexcept {
 
 inline void ascii_upper_inplace(char* p, std::size_t n) noexcept {
     std::size_t i = 0;
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+    if (n >= 32 && fsus::detail::has_avx2()) ascii_upper_avx2(p, n, i);
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
     const uint8x16_t v_a = vdupq_n_u8(static_cast<std::uint8_t>('a'));
     const uint8x16_t v_z = vdupq_n_u8(static_cast<std::uint8_t>('z'));
