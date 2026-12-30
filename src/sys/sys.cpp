@@ -2680,7 +2680,14 @@ int create_nonblocking_udp_listener(std::string_view bind_host, std::uint16_t po
         set_cloexec_nonblock(fd, true);
         int one = 1;
         ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-#if defined(SO_REUSEPORT)
+#if defined(__linux__) && defined(SO_REUSEPORT)
+        // A second UDP socket with only SO_REUSEADDR may bind but would not
+        // join the reuseport group. Reject incomplete setup before binding.
+        if (reuse_port && ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) != 0) {
+            ::close(fd);
+            continue;
+        }
+#elif defined(SO_REUSEPORT)
         if (reuse_port) ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
 #else
         (void)reuse_port;

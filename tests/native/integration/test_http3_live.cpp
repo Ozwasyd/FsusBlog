@@ -113,6 +113,7 @@ void test_http3_integrated_pipeline() {
     const std::uint16_t tcp_port = server.bound_port();
     const std::uint16_t h3_port = server.bound_http3_port();
     check(tcp_port > 0 && h3_port > 0, "HttpServer binds both TCP (H1/H2) and UDP (HTTP/3) listeners");
+    require(server.stats().h3_udp_shards == 1, "HTTP/3 defaults to one UDP reactor even with multiple TCP I/O threads");
 
     // 1. Verify TCP HTTP/1.1 advertises Alt-Svc: h3=":PORT"; ma=86400
     {
@@ -688,9 +689,26 @@ void test_concurrent_pqtls_handshakes_and_h3_migration() {
     cfg.tls_pq_only = true;
     cfg.tls_identity = id;
     cfg.query_rate_per_sec = 50'000;
+    cfg.http3_reactors = 4;
 
+    bool expect_multishard = false;
+#if defined(__linux__)
+    try {
+        const sys::FileFd first(sys::create_nonblocking_udp_listener("127.0.0.1", 0, true));
+        const sys::FileFd second(sys::create_nonblocking_udp_listener("127.0.0.1", sys::socket_local_port(first.native()), true));
+        expect_multishard = first.valid() && second.valid();
+    } catch (...) {
+        // The server must preserve a single-listener fallback in this environment.
+    }
+#endif
     http::HttpServer server(router, std::move(cfg));
     server.bind_and_start("127.0.0.1", 0, 4);
+    const auto shards = server.stats().h3_udp_shards;
+    require(shards >= 1 && shards <= 4, "HTTP/3 admits at most four UDP reactors");
+    require(!expect_multishard || shards > 1, "Linux reuseport works, so H3 must start multiple reactors");
+#if !defined(__linux__)
+    require(shards == 1, "Non-Linux HTTP/3 retains one UDP reactor");
+#endif
     const std::uint16_t tcp_port = server.bound_port();
     const std::uint16_t h3_port = server.bound_http3_port();
     require(tcp_port > 0 && h3_port > 0, "Multi-shard PQ-TLS TCP + HTTP/3 server bound");
@@ -822,8 +840,24 @@ void test_concurrent_pqtls_handshakes_and_h3_migration() {
                             return r && r->complete && r->status == 200;
                         })) return;
                     const auto* r2 = cli.response(*sid2);
-                    if (!r2 || std::string_view(reinterpret_cast<const char*>(r2->body.data()), r2->body.size()) != "pq-ok:https") {
-                        return;
+                    if (!r2 || std::string_view(reinterpret_cast<const char*>(r2->body.data()), r2->body.size()) != "pq-ok:https" ||
+                        !cli.release_response(*sid2)) return;
+                    // A new port can hash to the same shard. On a real group,
+                    // confirm positive handoff telemetry rather than infer it.
+                    if (i == 0 && shards > 1) {
+                        std::vector<sys::FileFd> previous;
+                        for (unsigned attempt = 0; attempt < 24 && server.stats().h3_forwarded_packets_total == 0; ++attempt) {
+                            previous.push_back(std::move(migrated));
+                            migrated = sys::FileFd(sys::create_nonblocking_udp_client(false));
+                            const auto sid = cli.send_request("GET", "localhost", "/ping");
+                            if (!sid || !drive_on(migrated.native(), [&] {
+                                    const auto* r = cli.response(*sid);
+                                    return r && r->complete && r->status == 200;
+                                })) return;
+                            const auto* r = cli.response(*sid);
+                            if (!r || std::string_view(reinterpret_cast<const char*>(r->body.data()), r->body.size()) != "pq-ok:https" ||
+                                !cli.release_response(*sid)) return;
+                        }
                     }
                 }
                 ++h3_ok;
@@ -835,9 +869,53 @@ void test_concurrent_pqtls_handshakes_and_h3_migration() {
     require(tcp_ok.load() == 8, std::format("All 8 concurrent PQ-TLS 1.3 TCP handshakes succeeded (got {})", tcp_ok.load()));
     require(h3_ok.load() == 8, std::format("All 8 concurrent PQ-TLS 1.3 HTTP/3 handshakes + 4 live UDP migrations succeeded (got {})", h3_ok.load()));
     server.stop();
-    std::cout << "  [PASS] Concurrent Async PQ-TLS 1.3 (8 TCP + 8 H3 + 4 Multi-Shard UDP Migrations)\n";
+    const auto final = server.stats();
+    require(shards == 1 || final.h3_forwarded_packets_total > 0, "Multi-shard migration must traverse the forwarding queue");
+    check(final.h3_forwarding_admission_drops_total == 0, "Normal migration stays below forwarding admission capacity");
+    check(final.h3_active_peers == 0 && final.h3_udp_shards == 0, "Shutdown reclaims all H3 connection permits and reactors");
+    std::cout << std::format("  [PASS] Concurrent PQ-TLS 1.3 (8 TCP + 8 H3 + live migrations, shards={}, forwarded={})\n",
+                             shards, final.h3_forwarded_packets_total);
 }
 
+void test_h3_reactor_selection() {
+    http::Router router;
+    for (const auto invalid : {0uz, 5uz}) {
+        http::RequestPipelineConfig cfg{};
+        cfg.http3_reactors = invalid;
+        http::HttpServer server(router, std::move(cfg));
+        bool rejected = false;
+        try { server.bind_and_start("127.0.0.1", 0, 1); }
+        catch (const std::runtime_error& e) { rejected = std::string_view(e.what()).contains("HTTP/3 reactor count"); }
+        check(rejected && server.bound_port() == 0 && server.bound_http3_port() == 0,
+              "Invalid native H3 reactor count is rejected before allocating listeners");
+    }
+
+    bool expect_multishard = false;
+#if defined(__linux__)
+    try {
+        const sys::FileFd first(sys::create_nonblocking_udp_listener("127.0.0.1", 0, true));
+        const sys::FileFd second(sys::create_nonblocking_udp_listener("127.0.0.1", sys::socket_local_port(first.native()), true));
+        expect_multishard = first.valid() && second.valid();
+    } catch (...) {}
+#endif
+    http::RequestPipelineConfig cfg{};
+    cfg.enable_http3 = true;
+    cfg.http3_reactors = 2;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    const auto shards = server.stats().h3_udp_shards;
+    check(shards >= 1 && shards <= 2 && (!expect_multishard || shards == 2),
+          "Explicit H3 reactor count is independent of TCP I/O thread count and permits single-socket fallback");
+#if !defined(__linux__)
+    check(shards == 1, "Non-Linux HTTP/3 keeps a single UDP reactor with opt-in enabled");
+#endif
+    server.stop();
+    check(server.stats().h3_udp_shards == 0 && server.stats().h3_active_peers == 0,
+          "Opt-in reactor startup and shutdown leaves no live H3 peer or reactor");
+}
+
+const fsus::test::Registrar reg_h3_reactor_selection{"http3", "reactor_selection", fsus::test::Tier::Fast, test_h3_reactor_selection};
 const fsus::test::Registrar reg_h3_live{"http3", "integrated_pipeline", fsus::test::Tier::Fast, test_http3_integrated_pipeline};
 const fsus::test::Registrar reg_h3_pqtls_mig{"http3", "concurrent_pqtls_handshakes_and_migration", fsus::test::Tier::Fast, test_concurrent_pqtls_handshakes_and_h3_migration};
 const fsus::test::Registrar reg_h3_curl{"http3", "curl_interop", fsus::test::Tier::Fast, test_http3_curl_interop};

@@ -69,6 +69,7 @@ Two production network topologies are supported:
    - For PostgreSQL 18 transport encryption, configure `FSUSBLOG_PG_SSLMODE=verify-full` and `FSUSBLOG_PG_SSLROOTCERT=/path/to/pg-ca.pem` (enabling `SSLRequest` PQ-TLS 1.3 and `SCRAM-SHA-256-PLUS` channel binding).
    - For at-rest secret sealing and HSM custody, configure `FSUSBLOG_MASTER_KEK_FILE` (or `FSUSBLOG_MASTER_KEK_HEX`), `FSUSBLOG_SLH_SIGNING_KEY_PATH`, and optionally `FSUSBLOG_PKCS11_MODULE` / `FSUSBLOG_PKCS11_SLOT` / `FSUSBLOG_PKCS11_PIN_FILE` / `FSUSBLOG_PKCS11_KEY_LABEL`.
    - `FSUSBLOG_HTTP3` auto-enables (`1`) when both TLS paths are provided (fail-closed if explicitly `1` without certs); `FSUSBLOG_HTTP3_PORT` defaults to the TCP listener port; `FSUSBLOG_ALT_SVC=1` advertises `Alt-Svc: h3=":<port>"; ma=86400`.
+   - `FSUSBLOG_HTTP3_REACTORS=1` preserves a single UDP reactor on all hosts. Linux operators may explicitly choose `2` through `4` after measuring throughput, tail latency and CPU on the deployment workload. The requested count is independent of TCP I/O threads; unavailable reuseport groups fall back safely and macOS remains single-reactor.
    - RFC 8470 (`Early-Data: 1` on `POST`/`PUT`/`DELETE` -> `425 Too Early`) is enforced uniformly across HTTP/1.1, HTTP/2, and HTTP/3.
 
 For protocol internals, budgets, and tuning details, see:

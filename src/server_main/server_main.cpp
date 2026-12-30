@@ -89,6 +89,7 @@ int main(int argc, char** argv) {
         const bool tls_pq_only = parse_bool_env("FSUSBLOG_TLS_PQ_ONLY", false);
         const bool advertise_alt_svc = parse_bool_env("FSUSBLOG_ALT_SVC", true);
         const std::uint16_t http3_port = static_cast<std::uint16_t>(parse_size_env("FSUSBLOG_HTTP3_PORT", 0, 0, 65535));
+        const std::size_t http3_reactors = parse_size_env("FSUSBLOG_HTTP3_REACTORS", 1, 1, 4);
         std::shared_ptr<const crypto::TlsIdentity> tls_identity;
         if (enable_http3 && (!has_cert || !has_key)) {
             throw std::runtime_error(
@@ -300,6 +301,7 @@ int main(int argc, char** argv) {
         pipe_cfg.enable_tcp_tls = enable_tcp_tls;
         pipe_cfg.tls_pq_only = tls_pq_only;
         pipe_cfg.http3_port = http3_port;
+        pipe_cfg.http3_reactors = http3_reactors;
         pipe_cfg.tls_identity = tls_identity;
         pipe_cfg.advertise_alt_svc = advertise_alt_svc;
         pipe_cfg.adaptive_transport = adaptive_transport;
@@ -330,6 +332,10 @@ int main(int argc, char** argv) {
             snap ? snap->generation : 0,
             snap ? snap->articles.size() : 0,
             schema_report.table_count);
+        if (enable_http3 && http3_reactors > 1) {
+            std::cout << std::format("[fsusblog-server] HTTP/3 UDP reactors: requested={}, active={}.\n",
+                                     http3_reactors, http_server.stats().h3_udp_shards);
+        }
         std::cout.flush();
 
         std::atomic<bool> stop_flag{false};

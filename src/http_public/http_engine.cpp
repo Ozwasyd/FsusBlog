@@ -1,4 +1,7 @@
 module;
+#if defined(__linux__)
+#include <sys/socket.h>
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
 #elif defined(__SSSE3__)
@@ -684,6 +687,11 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
     ShardedGcraLimiter gcra_limiter;
 
     ShardedServerStats server_stats;
+    static constexpr int kMaxH3Connections = 4096;
+    ImmediateConcurrencyLimiter h3_connection_limit{kMaxH3Connections};
+    std::atomic<std::uint64_t> h3_udp_shards{0};
+    alignas(kCacheLine) std::atomic<std::uint64_t> h3_forwarded_packets{0};
+    alignas(kCacheLine) std::atomic<std::uint64_t> h3_forwarding_admission_drops{0};
     struct alignas(kCacheLine) StaticCacheCounters {
         std::atomic<std::uint64_t> reads{0};
         std::atomic<std::uint64_t> hashes{0};
@@ -3549,10 +3557,17 @@ HttpServerStats HttpServer::stats() const noexcept {
         .static_cache_coalesced_waits_total = impl_->static_cache_counters->coalesced_waits.load(std::memory_order_relaxed),
         .static_cache_stale_drops_total = impl_->static_cache_counters->stale_drops.load(std::memory_order_relaxed),
         .pressure_level = impl_->current_pressure(),
+        .h3_udp_shards = impl_->h3_udp_shards.load(std::memory_order_relaxed),
+        .h3_active_peers = static_cast<std::uint64_t>(impl_->h3_connection_limit.active_approx()),
+        .h3_forwarded_packets_total = impl_->h3_forwarded_packets.load(std::memory_order_relaxed),
+        .h3_forwarding_admission_drops_total = impl_->h3_forwarding_admission_drops.load(std::memory_order_relaxed),
     };
 }
 
 void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::size_t io_threads) {
+    if (impl_->cfg.http3_reactors < 1 || impl_->cfg.http3_reactors > 4) {
+        throw std::runtime_error("HTTP/3 reactor count must be an integer from 1 to 4.");
+    }
     impl_->listener_fd = sys::create_nonblocking_listener(host, port, 4096);
     impl_->local_port = sys::socket_local_port(impl_->listener_fd);
     impl_->local_h3_port = 0;
@@ -3565,32 +3580,58 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     if (impl_->cfg.enable_http3 && impl_->cfg.tls_identity) {
         const std::uint16_t req_udp_port = impl_->cfg.http3_port;
 #if defined(__linux__) && defined(SO_REUSEPORT)
-        const bool use_udp_reuseport = (io_threads > 1);
+        bool use_udp_reuseport = impl_->cfg.http3_reactors > 1;
+        const auto bind_udp = [&](std::uint16_t udp_port) {
+            if (use_udp_reuseport) {
+                try {
+                    return sys::create_nonblocking_udp_listener(host, udp_port, true);
+                } catch (...) {
+                    // Fall back to one ordinary listener if the requested group
+                    // cannot be established. Do not attempt to add group members.
+                    use_udp_reuseport = false;
+                }
+            }
+            return sys::create_nonblocking_udp_listener(host, udp_port, false);
+        };
 #else
-        const bool use_udp_reuseport = false;
+        const auto bind_udp = [&](std::uint16_t udp_port) {
+            return sys::create_nonblocking_udp_listener(host, udp_port, false);
+        };
 #endif
         if (req_udp_port == 0) {
             try {
-                impl_->udp_fd = sys::create_nonblocking_udp_listener(host, impl_->local_port, use_udp_reuseport);
+                impl_->udp_fd = bind_udp(impl_->local_port);
             } catch (...) {
                 if (port != 0) throw;
-                impl_->udp_fd = sys::create_nonblocking_udp_listener(host, 0, use_udp_reuseport);
+                impl_->udp_fd = bind_udp(0);
             }
         } else {
-            impl_->udp_fd = sys::create_nonblocking_udp_listener(host, req_udp_port, use_udp_reuseport);
+            impl_->udp_fd = bind_udp(req_udp_port);
         }
         impl_->local_h3_port = sys::socket_local_port(impl_->udp_fd);
         drbg::fill_random(impl_->h3_cid_route_key);
 #if defined(__linux__) && defined(SO_REUSEPORT)
         if (use_udp_reuseport && impl_->local_h3_port != 0) {
-            const std::size_t target_h3 = std::clamp<std::size_t>(io_threads, 1, 4);
-            impl_->extra_udp_fds.reserve(target_h3 - 1);
-            for (std::size_t i = 1; i < target_h3; ++i) {
-                try {
-                    impl_->extra_udp_fds.push_back(
-                        sys::create_nonblocking_udp_listener(host, impl_->local_h3_port, true));
-                } catch (...) {
-                    break;
+            const std::size_t target_h3 = impl_->cfg.http3_reactors;
+            struct sockaddr_storage first_address{};
+            socklen_t first_length = sizeof(first_address);
+            if (::getsockname(impl_->udp_fd, reinterpret_cast<sockaddr*>(&first_address), &first_length) == 0) {
+                impl_->extra_udp_fds.reserve(target_h3 - 1);
+                for (std::size_t i = 1; i < target_h3; ++i) {
+                    try {
+                        sys::FileFd extra(sys::create_nonblocking_udp_listener(host, impl_->local_h3_port, true));
+                        struct sockaddr_storage address{};
+                        socklen_t length = sizeof(address);
+                        // A differently resolved listener must not be treated as
+                        // another member of the original reuseport group.
+                        if (::getsockname(extra.native(), reinterpret_cast<sockaddr*>(&address), &length) != 0 ||
+                            length != first_length || length > sizeof(address) ||
+                            std::memcmp(&address, &first_address, length) != 0) break;
+                        impl_->extra_udp_fds.push_back(extra.native());
+                        (void)extra.release();
+                    } catch (...) {
+                        break;
+                    }
                 }
             }
         }
@@ -6718,7 +6759,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             LockFreeMpscQueue<CompletedH3Resp> completed;
             LockFreeMpscQueue<CompletedH3FileRead> completed_file_reads;
             LockFreeMpscQueue<CompletedH3Handshake> completed_handshakes;
-            LockFreeMpscQueue<ForwardedH3Datagram> forwarded_rx;
+            // At most 256 admitted datagrams per destination, including in-flight
+            // producers and the active consumer callback.
+            BoundedHandoffQueue<ForwardedH3Datagram> forwarded_rx{256};
         };
 
         std::vector<int> h3_fds;
@@ -6728,6 +6771,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             if (efd >= 0) h3_fds.push_back(efd);
         }
         const std::size_t h3_shards = h3_fds.size();
+        impl_->h3_udp_shards.store(h3_shards, std::memory_order_relaxed);
         auto h3_ctxs = std::make_shared<std::vector<std::shared_ptr<H3ReactorCtx>>>();
         h3_ctxs->reserve(h3_shards);
         for (std::size_t s = 0; s < h3_shards; ++s) {
@@ -6769,7 +6813,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     ? (ShardedServerStats::kMaxDedicated - 1 - h3_idx)
                     : ShardedServerStats::kMaxDedicated;
                 ShardedServerStats::DedicatedScope h3_stat_scope(&impl_->server_stats, stat_slot);
-                constexpr std::size_t kMaxQuicConnections = 4096;
                 constexpr auto kLocalCidLen = quic::ServerConnectionIdLen;
                 constexpr std::size_t kBatch = 64;
                 constexpr unsigned kRxBatchRounds = 4;
@@ -6804,6 +6847,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     std::vector<std::uint8_t> first_packet;
                 };
                 struct alignas(kCacheLine) H3PeerState {
+                    // First member, destroyed last: admission covers the entire
+                    // lifetime of the connection across every reactor.
+                    ImmediateConcurrencyLimiter::Permit connection_permit;
                     quic::ConnectionId local_scid{};
                     quic::ConnectionId orig_dcid{};
                     sys::UdpEndpoint peer_ep{};
@@ -6827,13 +6873,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     std::int64_t scheduled_deadline_ns = 0;
                     bool alive = true;
 
-                    H3PeerState(const quic::QuicConnectionConfig& qcfg,
+                    H3PeerState(ImmediateConcurrencyLimiter::Permit permit,
+                                const quic::QuicConnectionConfig& qcfg,
                                 quic::ConnectionId lscid,
                                 quic::ConnectionId odcid,
                                 quic::ConnectionId pscid,
                                 const sys::UdpEndpoint& ep,
                                 std::int64_t now_ns)
-                        : local_scid(lscid),
+                        : connection_permit(std::move(permit)),
+                          local_scid(lscid),
                           orig_dcid(odcid),
                           peer_ep(ep),
                           remote_ip(ep.to_ip_string()),
@@ -7318,7 +7366,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                     if (h3_ctx->forwarded_rx.has_ready()) {
                         did_work = true;
-                        h3_ctx->forwarded_rx.try_drain([&](ForwardedH3Datagram& fwd) {
+                        h3_ctx->forwarded_rx.try_drain_bounded(kBatch, [&](ForwardedH3Datagram& fwd) {
                             const auto dg = std::span<std::uint8_t>(fwd.data.data(), fwd.len);
                             quic::ParsedPacketHeader hdr{};
                             if (!quic::parse_packet_header(dg, kLocalCidLen, hdr)) return;
@@ -7368,6 +7416,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         std::array<H3PeerState*, kBatch> dirty_peers{};
                         std::size_t dirty_cnt = 0;
                         std::size_t batch_pkts_in = 0;
+                        std::size_t batch_forwarded = 0;
+                        std::size_t batch_forward_drops = 0;
                         auto mark_dirty = [&](H3PeerState* p) noexcept {
                             // Each datagram can touch at most one connection in this batch.
                             if (p->rx_dirty) return;
@@ -7501,8 +7551,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     fwd.len = static_cast<std::uint16_t>(dg.size());
                                     std::memcpy(fwd.data.data(), dg.data(), dg.size());
                                     auto& target = *(*h3_ctxs)[owner];
-                                    target.forwarded_rx.push(std::move(fwd));
-                                    target.poller.wake();
+                                    if (target.forwarded_rx.try_emplace(std::move(fwd))) {
+                                        ++batch_forwarded;
+                                        target.poller.wake();
+                                    } else {
+                                        // A full destination queue is ordinary UDP loss;
+                                        // never allocate or wait beyond its admission cap.
+                                        ++batch_forward_drops;
+                                    }
                                     continue;
                                 }
                             }
@@ -7519,8 +7575,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             }
 
                             if (hdr.type == quic::PacketType::Initial && hdr.dcid.len >= 8 &&
-                                dg.size() >= quic::MinInitialDatagramBytes &&
-                                peers.size() < kMaxQuicConnections) {
+                                dg.size() >= quic::MinInitialDatagramBytes) {
+                                auto permit = impl_->h3_connection_limit.try_acquire();
+                                if (!permit) continue;
                                 quic::ConnectionId lscid{};
                                 for (int tries = 0; tries < 8; ++tries) {
                                     mint_shard_cid(lscid);
@@ -7539,7 +7596,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 qcfg.adaptive_transport = impl_->cfg.adaptive_transport;
                                 qcfg.async_client_hello = true;
 
-                                auto peer_owner = std::make_unique<H3PeerState>(qcfg, lscid, hdr.dcid, hdr.scid, from_ep, now_ns);
+                                auto peer_owner = std::make_unique<H3PeerState>(std::move(permit), qcfg, lscid, hdr.dcid, hdr.scid, from_ep, now_ns);
                                 H3PeerState* peer = peer_owner.get();
                                 peer->conn.set_alt_svc(impl_->alt_svc_header);
                                 peer->conn.apply_pressure(impl_->current_pressure());
@@ -7565,6 +7622,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (batch_pkts_in > 0) {
                             impl_->server_stats.add(ServerStat::H3PacketsIn, batch_pkts_in);
                         }
+                        if (batch_forwarded) impl_->h3_forwarded_packets.fetch_add(batch_forwarded, std::memory_order_relaxed);
+                        if (batch_forward_drops) impl_->h3_forwarding_admission_drops.fetch_add(batch_forward_drops, std::memory_order_relaxed);
                         // Cross-peer TX batch coalescing across all dirty peers!
                         bool receive_again = false;
                         const bool can_receive_again = kYieldDirtyBurstToReceive && !would_block &&
@@ -7743,6 +7802,7 @@ void HttpServer::stop() noexcept {
         if (fd >= 0) sys::close_fd(fd);
     }
     impl_->extra_udp_fds.clear();
+    impl_->h3_udp_shards.store(0, std::memory_order_relaxed);
     if (impl_->udp_fd >= 0) {
         sys::close_fd(impl_->udp_fd);
         impl_->udp_fd = -1;

@@ -25,6 +25,10 @@ class SecurityAndAuthE2ETest(unittest.TestCase):
         for bad_var, bad_val in (
             ("FSUSBLOG_ADAPTIVE_TRANSPORT", "maybe"),
             ("FSUSBLOG_H2_MAX_STREAMS", "999"),
+            ("FSUSBLOG_HTTP3_REACTORS", "0"),
+            ("FSUSBLOG_HTTP3_REACTORS", "5"),
+            ("FSUSBLOG_HTTP3_REACTORS", "auto"),
+            ("FSUSBLOG_HTTP3_REACTORS", "-1"),
             ("FSUSBLOG_REACTOR_AFFINITY", "maybe"),
             ("FSUSBLOG_BUSY_POLL_US", "-1"),
             ("FSUSBLOG_KTLS_TX", "maybe"),

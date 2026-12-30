@@ -1304,8 +1304,8 @@ class LockFreeMpscQueue {
 
     // A nested drain can advance the tail again, but must not recycle a
     // live callback's node. Its guard recycles it on return or unwind.
-    template <bool WaitForLinks, typename Fn>
-    std::size_t consume(Fn& fn) {
+    template <bool WaitForLinks, bool Bounded = false, typename Fn>
+    std::size_t consume(Fn& fn, std::size_t limit = 0) {
         struct ItemGuard {
             LockFreeMpscQueue& queue;
             Node* node;
@@ -1317,6 +1317,9 @@ class LockFreeMpscQueue {
         };
         std::size_t count = 0;
         for (;;) {
+            if constexpr (Bounded) {
+                if (count == limit) return count;
+            }
             Node* previous = tail_;
             Node* next = previous->next.load(std::memory_order_acquire);
             if (!next) {
@@ -1388,6 +1391,12 @@ public:
     template <typename Fn>
     std::size_t try_drain(Fn&& fn) {
         return consume<false>(fn);
+    }
+
+    // Preserve FIFO and callback lifetimes, but leave excess work for the next turn.
+    template <typename Fn>
+    std::size_t try_drain_bounded(std::size_t limit, Fn&& fn) {
+        return consume<false, true>(fn, limit);
     }
 
     // During shutdown wait for any in-flight link to finish.

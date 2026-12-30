@@ -79,7 +79,9 @@
 ## 2. Dedicated UDP Reactor & Security Parity
 
 - Runs on a dedicated nonblocking UDP reactor thread inside `HttpServer`:
-  - Up to `kMaxQuicConnections = 4096` concurrent QUIC connections.
+  - Up to 4,096 concurrent QUIC peers across the whole process, including reservations under construction. Each peer holds an admission permit until destruction, regardless of reactor or path migration.
+  - HTTP/3 runs on one UDP reactor by default, independently of the ordinary TCP I/O thread count. On Linux, operators can opt in to up to four UDP listeners using `FSUSBLOG_HTTP3_REACTORS=2..4` with kernel `SO_REUSEPORT`. Failure to establish the first reuseport listener falls back to one ordinary listener; failure to add another group member stops expansion. macOS retains one UDP listener. The keyed server CID lets a receiving shard forward datagrams to their original owner without moving connection state. Measure the target host and workload before enabling sharding; additional throughput can cost CPU and tail latency.
+  - Cross-shard forwarding admits at most 256 queued or in-flight datagrams per destination reactor, counting producers before publication and active callbacks. Each turn drains at most 64 forwarded datagrams and then services ordinary receive, response and timer work. Queue saturation drops the datagram as normal UDP loss. Native diagnostics count accepted handoffs and admission drops; they exclude unrelated malformed packets and normal shutdown discards. The underlying queue retains at most 256 recycled nodes per destination; live admitted datagrams remain bounded independently.
   - The reactor applies completed file reads before UDP receive. The receive path or the active response sweep can send the ready file data in the same turn when pacing and flow control allow it.
   - CID routing uses a per-reactor random hash seed and a fixed-width lookup for eight-byte server IDs. A table hit still requires full connection ID equality. Header protection, authenticated packet processing and endpoint validation run on the connection.
   - The reactor owns a prepared `sys::UdpReceiveBatch`. Each turn reads up to four batches of 64 original datagrams. Each logical datagram has a 2,048-byte limit. Linux reuses `recvmmsg` descriptors and macOS uses nonblocking `recvmsg`. Both discard truncated datagrams before routing.
@@ -109,6 +111,7 @@ All TLS and HTTP/3 settings are validated **before** connecting to PostgreSQL (`
 | `FSUSBLOG_TLS_PQ_ONLY` | `0` | bool | When `1`, rejects classical-only TLS 1.3 handshakes and requires `X25519MLKEM768` (`0x11EC`) or pure `ML-KEM-768` (`0x0201`) |
 | `FSUSBLOG_HTTP3` | `1` if cert+key set, else `0` | bool | Explicitly setting `1` without both TLS paths fails closed |
 | `FSUSBLOG_HTTP3_PORT` | `0` (auto) | `0..65535` | `0` binds UDP on the TCP listener port (falling back to ephemeral UDP only when TCP port is also `0`); explicit port bind failure aborts startup |
+| `FSUSBLOG_HTTP3_REACTORS` | `1` | integer `1..4` | Opt-in Linux UDP reactor count, independent of `FSUSBLOG_IO_THREADS`. Unset or empty retains one; rejected group setup or non-Linux falls back to one or fewer than requested. Requested and active counts are logged for opt-in. |
 | `FSUSBLOG_ALT_SVC` | `1` | bool | Emits `Alt-Svc: h3=":<port>"; ma=86400` on H1/H2/H3 when HTTP/3 is bound |
 | `FSUSBLOG_H2_MAX_STREAMS` | `64` | `4..64` | Sets initial QUIC `max_concurrent_bidi_streams` ceiling |
 
