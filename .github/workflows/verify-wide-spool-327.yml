@@ -18,13 +18,13 @@ jobs:
       - name: Checkout exact baseline
         uses: actions/checkout@v4
         with:
-          ref: 8b1f97c1a6a6db6764904f598e66d721407a6557
+          ref: b151b395d9b8c13d2d813b808ee576a8dfce46ab
           path: baseline
           persist-credentials: false
       - name: Checkout exact candidate
         uses: actions/checkout@v4
         with:
-          ref: 26eb93d7d6d846e6c6241b7f9a7cbf7266efcbc4
+          ref: 30f3255ed68dd8cebacdf3f766a0eb1b486efe07
           path: candidate
           persist-credentials: false
       - name: Install existing toolchain
@@ -42,8 +42,8 @@ jobs:
           LIBCXX_DIR: /usr/lib/llvm-19/lib
         run: |
           set -euo pipefail
-          test "$(git -C baseline rev-parse HEAD)" = 8b1f97c1a6a6db6764904f598e66d721407a6557
-          test "$(git -C candidate rev-parse HEAD)" = 26eb93d7d6d846e6c6241b7f9a7cbf7266efcbc4
+          test "$(git -C baseline rev-parse HEAD)" = b151b395d9b8c13d2d813b808ee576a8dfce46ab
+          test "$(git -C candidate rev-parse HEAD)" = 30f3255ed68dd8cebacdf3f766a0eb1b486efe07
           D="$GITHUB_WORKSPACE/diagnostic/tools/diagnostics"
           for mode in baseline candidate; do
             (
