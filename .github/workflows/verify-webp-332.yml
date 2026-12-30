@@ -1,0 +1,33 @@
+name: Isolated VP8L 332 diagnostic
+on:
+  push:
+    branches: [perf/verify-webp-332-20261230]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  paired-webp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install the repository compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev
+          clang++-19 --version
+          lscpu
+          uname -a
+      - name: Build exact baseline and candidate codec binaries
+        run: bash .github/diagnostics/webp332-build.sh
+      - name: Verify stream parity and compare on the same CPU
+        run: python3 -u .github/diagnostics/webp332-paired.py | tee "${RUNNER_TEMP}/webp332-results.txt"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: webp332-paired-results
+          path: ${{ runner.temp }}/webp332-results.txt
+          if-no-files-found: ignore
+          retention-days: 14
