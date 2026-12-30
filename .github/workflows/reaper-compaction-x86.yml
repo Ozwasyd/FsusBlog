@@ -1,0 +1,77 @@
+name: Publication reaper x86 allocation probe
+
+on:
+  push:
+    branches: [diagnostics/reaper-compaction-x86]
+
+permissions:
+  contents: read
+
+jobs:
+  reaper:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CLANGXX: /usr/bin/clang++-19
+      STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+      LIBCXX_DIR: /usr/lib/llvm-19/lib
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev
+          clang++-19 --version
+          lscpu
+          uname -a
+      - name: Build candidate and run focused native regressions
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1)" = "0c2ec1b1b297e50bde1eeadb21a38b671e7ed079"
+          test "$(git rev-parse HEAD^1^2)" = "b151b395d9b8c13d2d813b808ee576a8dfce46ab"
+          python3 tools/build.py --targets native-tests -j 2
+          build/bin/fsusblog-test-native --filter 'concurrency.publication_reaper*'
+      - name: Build paired probe from shared candidate modules
+        run: |
+          set -euo pipefail
+          mkdir -p build/reaper-probe
+          git show b151b395d9b8c13d2d813b808ee576a8dfce46ab:src/http_public/capabilities_and_snapshot.cpp > build/reaper-probe/baseline-reaper.cpp
+          flags=(-std=c++23 -O3 -fomit-frame-pointer -stdlib=libc++ -pthread -fPIC -fexperimental-library -march=native -fno-plt -flto=thin -Wall -Wextra -Wpedantic -Wno-unused-parameter)
+          "$CLANGXX" "${flags[@]}" -fprebuilt-module-path=build/pcm -c build/reaper-probe/baseline-reaper.cpp -o build/reaper-probe/baseline-reaper.o
+          "$CLANGXX" "${flags[@]}" -fprebuilt-module-path=build/pcm -c .github/diagnostics/reaper_probe.cpp -o build/reaper-probe/probe.o
+          mapfile -t libobjs < <(find build/obj -name '*.o' ! -name 'http_public__capabilities_and_snapshot.cpp.o' ! -name 'server_main__server_main.cpp.o' ! -name 'cli_worker__cli_main.cpp.o' ! -name 'cli_worker__plugin_worker_main.cpp.o' | sort)
+          for variant in baseline candidate; do
+            reaper=build/obj/http_public__capabilities_and_snapshot.cpp.o
+            if [ "$variant" = baseline ]; then reaper=build/reaper-probe/baseline-reaper.o; fi
+            "$CLANGXX" -stdlib=libc++ -pthread -fexperimental-library -ldl -flto=thin -fuse-ld=/usr/bin/ld.lld-19 -Wl,--thinlto-jobs=1 -L"$LIBCXX_DIR" -Wl,-rpath,"$LIBCXX_DIR" "${libobjs[@]}" "$reaper" build/reaper-probe/probe.o -o "build/reaper-probe/$variant"
+          done
+      - name: Paired exact-head allocation samples
+        run: |
+          set -euo pipefail
+          for owners in 64 1024; do
+            for i in 1 2 3 4 5; do
+              seq='baseline candidate'; if ((i % 2 == 0)); then seq='candidate baseline'; fi
+              for variant in $seq; do
+                printf '%s,%s,' "$variant" "$i"
+                "build/reaper-probe/$variant" "$owners"
+              done
+            done
+          done | tee build/reaper-probe/results.csv
+          python3 - <<'PY'
+          import csv
+          import statistics
+          from collections import defaultdict
+          values = defaultdict(list)
+          with open('build/reaper-probe/results.csv') as f:
+              for variant, sample, owners, allocations, allocated_bytes, cpu_ticks in csv.reader(f):
+                  values[(variant, int(owners))].append((int(allocations), int(allocated_bytes), int(cpu_ticks)))
+          for owners in (64, 1024):
+              a = values['baseline', owners]
+              b = values['candidate', owners]
+              assert len(a) == len(b) == 5
+              assert all(x[0] > 0 for x in a)
+              assert all(x[0] == x[1] == 0 for x in b)
+              print(f'{owners} held owners: baseline allocation count/2s median {statistics.median(x[0] for x in a)}; candidate 0; baseline bytes/2s median {statistics.median(x[1] for x in a)}, candidate 0')
+          PY
