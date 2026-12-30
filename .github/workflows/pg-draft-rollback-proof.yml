@@ -1,0 +1,111 @@
+name: Draft rollback HTTP paired proof (temporary)
+
+on:
+  push:
+    branches: [perf/pg-draft-rollback-http-proof]
+
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 568404e6b7e943ca62e8e13d3ffcf5596050a5a2
+          fetch-depth: 0
+      - name: Install the standard CI toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
+          sudo systemctl stop postgresql || true
+          lscpu
+          clang++-19 --version
+          /usr/lib/postgresql/18/bin/postgres --version
+      - name: Build both pinned revisions with equal production flags
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+        run: |
+          set -euo pipefail
+          base=8b1f97c1a6a6db6764904f598e66d721407a6557
+          candidate=568404e6b7e943ca62e8e13d3ffcf5596050a5a2
+          path=src/server_domains/authoring_community_admin_endpoints.cpp
+          test "$(git rev-parse HEAD)" = "$candidate"
+          test "$(git diff --name-only "$base" "$candidate" -- src)" = "$path"
+          python3 tools/build.py --targets prod -j 4
+          cp build/bin/fsusblog-server "$RUNNER_TEMP/rollback-candidate"
+          git show "$base:$path" > "$path"
+          python3 tools/build.py --targets prod -j 4
+          cp build/bin/fsusblog-server "$RUNNER_TEMP/rollback-baseline"
+          git restore -- "$path"
+          sha256sum "$RUNNER_TEMP/rollback-candidate" "$RUNNER_TEMP/rollback-baseline"
+      - name: Measure real HTTP A/A and ABBA rollback blocks
+        env:
+          PG_BIN: /usr/lib/postgresql/18/bin
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, random, statistics, struct, time, uuid
+          from tests.e2e.base import isolated_stack
+          from tests.support.aeds_client import aeds_text, decode_aeds, encode_aeds
+          root = pathlib.Path(os.environ["RUNNER_TEMP"])
+          bins = {"A": root / "rollback-baseline", "B": root / "rollback-candidate"}
+          title = "Rollback proof"
+          rng = random.Random(42)
+          fixtures = {n: "".join(rng.choices("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", k=n))
+                      for n in (4096, 262144, 1048576)}
+          with isolated_stack() as s:
+              _, _, auth = s.ensure_admin()
+              print("synchronous_commit:", s.sql("SHOW synchronous_commit"), flush=True)
+              def save(aid, rev, text):
+                  pay = struct.pack("<iq", aid, rev) + uuid.uuid4().bytes + aeds_text(title) + aeds_text(text)
+                  st, _, _, reply = s.req("POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, pay), auth)
+                  assert st == 200, (st, reply[:512])
+                  return struct.unpack_from("<iq", decode_aeds(reply)[1])
+              def rollback(aid, rev, source):
+                  pay = struct.pack("<iqq", aid, rev, source) + uuid.uuid4().bytes + aeds_text("Benchmark rollback")
+                  frame = encode_aeds(32802, pay)
+                  t0 = time.perf_counter_ns()
+                  st, _, _, reply = s.req("POST", "/api/v2/authoring/rollback.aeds", frame, auth)
+                  elapsed = (time.perf_counter_ns() - t0) / 1e6
+                  assert st == 200, (st, reply[:512])
+                  return elapsed, reply
+              def block(kind, label):
+                  s.server_bin = bins[kind]
+                  s.restart_server()
+                  results = {}
+                  for n, body in fixtures.items():
+                      aid, source = save(0, 0, body)
+                      _, rev = save(aid, source, "Current draft")
+                      samples = []
+                      for i in range(10):
+                          elapsed, reply = rollback(aid, rev, source)
+                          rev += 1
+                          expected = encode_aeds(32770, struct.pack("<iq", aid, rev) + aeds_text(title) + aeds_text(body) + b"\x00")
+                          assert reply == expected, "response parity"
+                          if i >= 2:
+                              samples.append(elapsed)
+                          time.sleep(0.2)
+                      results[n] = statistics.median(samples)
+                      print(label, n, "samples ms", samples, "median", results[n], flush=True)
+                  return results
+              aa0 = block("A", "A/A first")
+              aa1 = block("A", "A/A second")
+              ab0 = block("A", "ABBA A1")
+              ab1 = block("B", "ABBA B1")
+              ab2 = block("B", "ABBA B2")
+              ab3 = block("A", "ABBA A2")
+              for n in fixtures:
+                  a = statistics.mean([ab0[n], ab3[n]])
+                  b = statistics.mean([ab1[n], ab2[n]])
+                  aa = 100 * (aa1[n] - aa0[n]) / aa0[n]
+                  print(f"ROLLBACK HTTP body={n} A/A median drift={aa:.2f}% ABBA mean-of-block-medians={a:.3f}->{b:.3f} ms improvement={100*(a-b)/a:.2f}% (8 measured calls/block)", flush=True)
+          PY
