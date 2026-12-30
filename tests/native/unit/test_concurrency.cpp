@@ -130,6 +130,47 @@ void test_h3_admission_and_forwarding_bounds() {
     check(peers.active_approx() == 0, "Every connection reservation is reclaimed");
     { auto slot = peers.try_acquire(); check(static_cast<bool>(slot), "Released connection slot is reusable"); }
 
+    // Cold owners must preserve the exact slot through construction, vector
+    // reallocation, swap-removal and complete payload destruction.
+    struct PeerLifetime {
+        http::ImmediateConcurrencyLimiter& slots;
+        std::vector<int>& destroyed_at;
+        PeerLifetime(http::ImmediateConcurrencyLimiter& limit, std::vector<int>& log, bool fail)
+            : slots(limit), destroyed_at(log) {
+            require(slots.active_approx() > 0, "Construction must reserve its slot");
+            if (fail) throw std::runtime_error("fixture");
+        }
+        ~PeerLifetime() { destroyed_at.push_back(slots.active_approx()); }
+    };
+    {
+        http::ImmediateConcurrencyLimiter slots(2);
+        std::vector<int> destroyed_at;
+        destroyed_at.reserve(3);
+        using Owned = http::AdmittedPayload<PeerLifetime>;
+        std::vector<Owned> owners;
+        owners.reserve(1);
+        owners.emplace_back(slots.try_acquire(), slots, destroyed_at, false);
+        auto* first = owners.front().get();
+        owners.emplace_back(slots.try_acquire(), slots, destroyed_at, false);
+        auto* second = owners.back().get();
+        require(first == owners.front().get() && slots.active_approx() == 2 &&
+                destroyed_at.empty() && !slots.try_acquire(),
+                "Growing the cold owner vector preserves addresses and charged slots");
+        owners.front() = std::move(owners.back());
+        owners.pop_back();
+        require(owners.front().get() == second && slots.active_approx() == 1 &&
+                destroyed_at == std::vector<int>{2},
+                "Swap removal destroys the old peer before its permit while retaining the replacement");
+        bool failed = false;
+        try { Owned invalid(slots.try_acquire(), slots, destroyed_at, true); }
+        catch (const std::runtime_error&) { failed = true; }
+        check(failed && slots.active_approx() == 1 && destroyed_at == std::vector<int>{2},
+              "Failed peer construction releases only its own permit");
+        owners.clear();
+        check(slots.active_approx() == 0 && destroyed_at == std::vector<int>{2, 1},
+              "Final peer destruction precedes its admission release");
+    }
+
     // A stalled producer reserves capacity before allocating/publishing, not
     // after it becomes visible to the consumer.
     struct Pending {

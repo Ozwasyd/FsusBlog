@@ -978,6 +978,38 @@ private:
     alignas(kCacheLine) std::atomic<int> active_{0};
 };
 
+// Keep the admission lease in the cold owner rather than changing the layout
+// of the hot object. A charged slot survives construction, move and destruction.
+template <typename T>
+class AdmittedPayload {
+public:
+    template <typename... Args>
+    explicit AdmittedPayload(ImmediateConcurrencyLimiter::Permit permit, Args&&... args)
+        : permit_(std::move(permit)), payload_(std::make_unique<T>(std::forward<Args>(args)...)) {}
+    AdmittedPayload(const AdmittedPayload&) = delete;
+    AdmittedPayload& operator=(const AdmittedPayload&) = delete;
+    AdmittedPayload(AdmittedPayload&&) noexcept = default;
+    AdmittedPayload& operator=(AdmittedPayload&& other) noexcept {
+        if (this != &other) {
+            // Delete the old payload while its slot is still charged. Then
+            // replace that slot without releasing the incoming payload's slot.
+            payload_.reset();
+            permit_.reset();
+            if (other.permit_) permit_.emplace(std::move(*other.permit_));
+            other.permit_.reset();
+            payload_ = std::move(other.payload_);
+        }
+        return *this;
+    }
+    [[nodiscard]] T* get() const noexcept { return payload_.get(); }
+    [[nodiscard]] T* operator->() const noexcept { return get(); }
+
+private:
+    // Reverse destruction order: full payload destruction precedes release.
+    std::optional<ImmediateConcurrencyLimiter::Permit> permit_;
+    std::unique_ptr<T> payload_;
+};
+
 // An admission permit covers the entire lifetime of each pending item, including
 // construction, a producer interrupted before publication, and the consumer callback.
 template <typename T>

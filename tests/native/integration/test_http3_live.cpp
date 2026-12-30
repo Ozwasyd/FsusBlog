@@ -304,8 +304,13 @@ void test_http3_integrated_pipeline() {
     check(st.h3_connections_total >= 1 && st.h3_streams_total >= 5 &&
           st.h3_packets_in_total > 0 && st.h3_packets_out_total > 0,
           "HttpServer telemetry tracks live HTTP/3 connections, streams, and UDP packets");
+    check(st.h3_udp_shards == 1 && st.h3_active_peers == 1 &&
+          st.h3_forwarded_packets_total == 0 && st.h3_forwarding_admission_drops_total == 0,
+          "Single-reactor migration preserves one admitted peer without invoking forwarding");
 
     server.stop();
+    check(server.stats().h3_active_peers == 0 && server.stats().h3_udp_shards == 0,
+          "Single-reactor shutdown releases the admitted peer");
 }
 
 void test_http3_curl_interop() {
