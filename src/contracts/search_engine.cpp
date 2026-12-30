@@ -3446,9 +3446,20 @@ void PublicSearchEngine::build_incremental(
             std::vector<char> queued(built_pages.size(), 0);
             for (const auto i : pages_to_prepare) queued[i] = 1;
             for (std::size_t i = 0; i < built_pages.size(); ++i) {
-                if ((!built_pages[i].ram_bytes || !built_pages[i].gzip_bytes) && !queued[i]) {
+                const auto& page = built_pages[i];
+                // A wide-only disk-backed page can keep its immutable slice
+                // without materializing raw bytes merely to discard them below.
+                // Local output, resident wide output, or missing profitable
+                // gzip candidates still require the raw representation.
+                const bool missing_raw = !page.ram_bytes;
+                const bool need_raw = missing_raw && (keep_local || !spool_wide || !page.spool);
+                const bool need_gzip = !page.gzip_bytes && gzip_eligible(page.byte_length);
+                if ((need_raw || need_gzip) && !queued[i]) {
                     pages_to_prepare.push_back(i);
                     queued[i] = 1;
+                    // Previously queued pages were encoded in the first batch,
+                    // so only newly queued missing-raw pages require a pread.
+                    if (missing_raw) next->stats.wide_raw_restore_bytes += page.byte_length;
                 }
             }
             sys::run_heavy_cpu_batch(pages_to_prepare.size(), analysis_workers, [&](std::size_t job) {

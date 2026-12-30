@@ -3314,6 +3314,31 @@ void test_phase47_huffman_hpack_qpack_and_tls_cert() {
         require(http2::hpack::huffman_decode(other, decoded_all, 1024) == http2::hpack::DecodeStatus::Ok &&
                 decoded_all == "www.example.com",
                 "Huffman decode reuse replaces the destination when the next literal differs");
+
+        // Verify exact output bounds across bit/word boundaries, including
+        // 30-bit codes, all final-byte padding lengths, and an empty buffer.
+        std::minstd_rand rng(16409);
+        for (std::size_t n = 0; n <= 256; ++n) {
+            for (unsigned variant = 0; variant < 8; ++variant) {
+                std::string input(n, 'a');
+                for (char& c : input) {
+                    c = variant == 0 ? '\n' : variant == 1 ? '0' :
+                        static_cast<char>(rng() % 256);
+                }
+                const auto len = http2::hpack::huffman_encoded_len(input);
+                std::vector<std::uint8_t> buffer(len + 16, 0xa5);
+                http2::hpack::huffman_encode_into(input, buffer.data() + 8);
+                require(std::ranges::all_of(std::span(buffer).first(8), [](auto b) { return b == 0xa5; }) &&
+                        std::ranges::all_of(std::span(buffer).last(8), [](auto b) { return b == 0xa5; }),
+                        "Huffman encoder leaves both output guards intact");
+                const std::span<const std::uint8_t> payload(buffer.data() + 8, len);
+                std::string decoded;
+                require(http2::hpack::huffman_decode(payload, decoded, n) == http2::hpack::DecodeStatus::Ok &&
+                        decoded == input, "Huffman word-boundary and padding round-trip");
+            }
+        }
+        http2::hpack::huffman_encode_into({}, nullptr);
+
     }
 
     // 2. HPACK ResponseEncoder Huffman compression & BREACH/CRIME never-index non-compression invariant
