@@ -748,6 +748,18 @@ inline void dsa_polyvec_dot5_sub_x2(
     return _mm256_movemask_epi8(acc) != 0;
 }
 
+[[gnu::target("avx2")]] inline void dsa_pack_w1_nibbles_avx2(__m256i h, std::uint8_t* out) noexcept {
+    const __m128i lo = _mm256_castsi256_si128(h);
+    const __m128i hi = _mm256_extracti128_si256(h, 1);
+    const __m128i words = _mm_packus_epi32(lo, hi);
+    const __m128i bytes = _mm_packus_epi16(words, words);
+    const __m128i even = _mm_and_si128(bytes, _mm_set1_epi16(0x00ff));
+    const __m128i odd = _mm_slli_epi16(_mm_srli_epi16(bytes, 8), 4);
+    const __m128i packed = _mm_packus_epi16(_mm_or_si128(even, odd), _mm_setzero_si128());
+    const std::uint32_t w4 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(packed));
+    std::memcpy(out, &w4, 4);
+}
+
 [[gnu::target("avx2")]] void dsa_freeze_decompose_pack_w1_avx2(
     const std::int32_t w[256], std::int32_t w0[256], std::uint8_t* out_w1_128) noexcept {
     const __m256i vq = _mm256_set1_epi32(kDsaQ);
@@ -758,7 +770,6 @@ inline void dsa_polyvec_dot5_sub_x2(
     const __m256i v15 = _mm256_set1_epi32(15);
     const __m256i v2g2 = _mm256_set1_epi32(2 * kDsaGamma2);
     const __m256i vqhalf = _mm256_set1_epi32((kDsaQ - 1) / 2);
-    alignas(32) std::int32_t hbuf[8];
     for (int i = 0; i < 256; i += 8) {
         const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i));
         const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
@@ -772,12 +783,9 @@ inline void dsa_polyvec_dot5_sub_x2(
         __m256i lo = _mm256_sub_epi32(r, _mm256_mullo_epi32(h, v2g2));
         lo = _mm256_sub_epi32(lo, _mm256_and_si256(_mm256_srai_epi32(_mm256_sub_epi32(vqhalf, lo), 31), vq));
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(w0 + i), lo);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(hbuf), h);
-        out_w1_128[(i >> 1) + 0] = static_cast<std::uint8_t>(hbuf[0] | (hbuf[1] << 4));
-        out_w1_128[(i >> 1) + 1] = static_cast<std::uint8_t>(hbuf[2] | (hbuf[3] << 4));
-        out_w1_128[(i >> 1) + 2] = static_cast<std::uint8_t>(hbuf[4] | (hbuf[5] << 4));
-        out_w1_128[(i >> 1) + 3] = static_cast<std::uint8_t>(hbuf[6] | (hbuf[7] << 4));
+        dsa_pack_w1_nibbles_avx2(h, out_w1_128 + (i >> 1));
     }
+    _mm256_zeroupper();
 }
 
 [[gnu::target("avx2")]] void dsa_freeze_use_hint_pack_w1_avx2(
@@ -792,7 +800,6 @@ inline void dsa_polyvec_dot5_sub_x2(
     const __m256i vzero = _mm256_setzero_si256();
     const __m256i vone = _mm256_set1_epi32(1);
     const __m256i vmone = _mm256_set1_epi32(-1);
-    alignas(32) std::int32_t hbuf[8];
     for (int i = 0; i < 256; i += 8) {
         const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + i));
         const __m256i r = _mm256_add_epi32(v, _mm256_and_si256(_mm256_srai_epi32(v, 31), vq));
@@ -806,12 +813,78 @@ inline void dsa_polyvec_dot5_sub_x2(
         const __m256i delta = _mm256_blendv_epi8(vmone, vone, _mm256_cmpgt_epi32(lo, vzero));
         const __m256i hinted = _mm256_and_si256(_mm256_add_epi32(h, delta), v15);
         const __m256i res = _mm256_blendv_epi8(h, hinted, hm);
-        _mm256_store_si256(reinterpret_cast<__m256i*>(hbuf), res);
-        out_w1_128[(i >> 1) + 0] = static_cast<std::uint8_t>(hbuf[0] | (hbuf[1] << 4));
-        out_w1_128[(i >> 1) + 1] = static_cast<std::uint8_t>(hbuf[2] | (hbuf[3] << 4));
-        out_w1_128[(i >> 1) + 2] = static_cast<std::uint8_t>(hbuf[4] | (hbuf[5] << 4));
-        out_w1_128[(i >> 1) + 3] = static_cast<std::uint8_t>(hbuf[6] | (hbuf[7] << 4));
+        dsa_pack_w1_nibbles_avx2(res, out_w1_128 + (i >> 1));
     }
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx512f")]] inline void dsa_pack_w1_nibbles_avx512(__m512i h, std::uint8_t* out) noexcept {
+    const __m128i bytes = _mm512_cvtepi32_epi8(h);
+    const __m128i even = _mm_and_si128(bytes, _mm_set1_epi16(0x00ff));
+    const __m128i odd = _mm_slli_epi16(_mm_srli_epi16(bytes, 8), 4);
+    alignas(8) std::uint8_t packed[8];
+    _mm_storel_epi64(reinterpret_cast<__m128i*>(packed),
+                     _mm_packus_epi16(_mm_or_si128(even, odd), _mm_setzero_si128()));
+    std::memcpy(out, packed, 8);
+}
+
+[[gnu::target("avx512f")]] void dsa_freeze_decompose_pack_w1_avx512(
+    const std::int32_t w[256], std::int32_t w0[256], std::uint8_t* out_w1_128) noexcept {
+    const __m512i vq = _mm512_set1_epi32(kDsaQ);
+    const __m512i vhalf = _mm512_set1_epi32(1 << 22);
+    const __m512i v127 = _mm512_set1_epi32(127);
+    const __m512i v1025 = _mm512_set1_epi32(1025);
+    const __m512i v2p21 = _mm512_set1_epi32(1 << 21);
+    const __m512i v15 = _mm512_set1_epi32(15);
+    const __m512i v2g2 = _mm512_set1_epi32(2 * kDsaGamma2);
+    const __m512i vqhalf = _mm512_set1_epi32((kDsaQ - 1) / 2);
+    for (int i = 0; i < 256; i += 16) {
+        const __m512i v = _mm512_loadu_si512(w + i);
+        const __m512i t = _mm512_srai_epi32(_mm512_add_epi32(v, vhalf), 23);
+        __m512i r = _mm512_sub_epi32(v, _mm512_mullo_epi32(t, vq));
+        r = _mm512_add_epi32(r, _mm512_and_si512(_mm512_srai_epi32(r, 31), vq));
+        r = _mm512_sub_epi32(r, vq);
+        r = _mm512_add_epi32(r, _mm512_and_si512(_mm512_srai_epi32(r, 31), vq));
+        __m512i h = _mm512_srai_epi32(_mm512_add_epi32(r, v127), 7);
+        h = _mm512_srai_epi32(_mm512_add_epi32(_mm512_mullo_epi32(h, v1025), v2p21), 22);
+        h = _mm512_and_si512(h, v15);
+        __m512i lo = _mm512_sub_epi32(r, _mm512_mullo_epi32(h, v2g2));
+        lo = _mm512_sub_epi32(lo, _mm512_and_si512(_mm512_srai_epi32(_mm512_sub_epi32(vqhalf, lo), 31), vq));
+        _mm512_storeu_si512(w0 + i, lo);
+        dsa_pack_w1_nibbles_avx512(h, out_w1_128 + (i >> 1));
+    }
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx512f")]] void dsa_freeze_use_hint_pack_w1_avx512(
+    const std::int32_t w[256], const std::uint8_t hints[256], std::uint8_t* out_w1_128) noexcept {
+    const __m512i vq = _mm512_set1_epi32(kDsaQ);
+    const __m512i v127 = _mm512_set1_epi32(127);
+    const __m512i v1025 = _mm512_set1_epi32(1025);
+    const __m512i v2p21 = _mm512_set1_epi32(1 << 21);
+    const __m512i v15 = _mm512_set1_epi32(15);
+    const __m512i v2g2 = _mm512_set1_epi32(2 * kDsaGamma2);
+    const __m512i vqhalf = _mm512_set1_epi32((kDsaQ - 1) / 2);
+    const __m512i vzero = _mm512_setzero_si512();
+    const __m512i vone = _mm512_set1_epi32(1);
+    const __m512i vmone = _mm512_set1_epi32(-1);
+    for (int i = 0; i < 256; i += 16) {
+        const __m512i v = _mm512_loadu_si512(w + i);
+        const __m512i r = _mm512_add_epi32(v, _mm512_and_si512(_mm512_srai_epi32(v, 31), vq));
+        __m512i h = _mm512_srai_epi32(_mm512_add_epi32(r, v127), 7);
+        h = _mm512_srai_epi32(_mm512_add_epi32(_mm512_mullo_epi32(h, v1025), v2p21), 22);
+        h = _mm512_and_si512(h, v15);
+        __m512i lo = _mm512_sub_epi32(r, _mm512_mullo_epi32(h, v2g2));
+        lo = _mm512_sub_epi32(lo, _mm512_and_si512(_mm512_srai_epi32(_mm512_sub_epi32(vqhalf, lo), 31), vq));
+        const __mmask16 hint_mask = _mm512_cmpgt_epi32_mask(
+            _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(hints + i))), vzero);
+        const __mmask16 pos = _mm512_cmpgt_epi32_mask(lo, vzero);
+        const __m512i delta = _mm512_mask_blend_epi32(pos, vmone, vone);
+        const __m512i hinted = _mm512_and_si512(_mm512_add_epi32(h, delta), v15);
+        const __m512i res = _mm512_mask_blend_epi32(hint_mask, h, hinted);
+        dsa_pack_w1_nibbles_avx512(res, out_w1_128 + (i >> 1));
+    }
+    _mm256_zeroupper();
 }
 
 [[gnu::target("avx2")]] void dsa_poly_add_reduce_avx2(
@@ -1126,6 +1199,10 @@ inline void dsa_decompose(std::int32_t a_canon, std::int32_t& a1, std::int32_t& 
     }
 #else
 #if defined(__x86_64__) || defined(_M_X64)
+    if (dsa_x86_has_avx512f()) {
+        dsa_freeze_decompose_pack_w1_avx512(w, w0, out_w1_128);
+        return;
+    }
     if (dsa_x86_has_avx2()) [[likely]] {
         dsa_freeze_decompose_pack_w1_avx2(w, w0, out_w1_128);
         return;
@@ -1185,6 +1262,10 @@ inline void dsa_decompose(std::int32_t a_canon, std::int32_t& a1, std::int32_t& 
     }
 #elif defined(__x86_64__) && defined(__SSE4_1__)
 #if defined(__x86_64__)
+    if (dsa_x86_has_avx512f()) {
+        dsa_freeze_use_hint_pack_w1_avx512(w, hints, out_w1_128);
+        return;
+    }
     if (dsa_x86_has_avx2()) [[likely]] {
         dsa_freeze_use_hint_pack_w1_avx2(w, hints, out_w1_128);
         return;
@@ -2440,9 +2521,9 @@ bool MlDsa65SigningContext::sign_internal(
 #elif defined(__x86_64__)
             if (dsa_has_ifma()) {
                 dsa_ntt_ifma<true>(scr.w_tmp[0], scr.w_tmp[0]);
-                dsa_freeze_decompose_pack_w1_avx2(scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128);
+                dsa_freeze_decompose_pack_w1(scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128);
                 dsa_ntt_ifma<true>(scr.w_tmp[1], scr.w_tmp[1]);
-                dsa_freeze_decompose_pack_w1_avx2(scr.w_tmp[1], scr.w0[i + 1], ch_buf + 64 + (i + 1) * 128);
+                dsa_freeze_decompose_pack_w1(scr.w_tmp[1], scr.w0[i + 1], ch_buf + 64 + (i + 1) * 128);
             } else if (dsa_x86_has_avx2()) [[likely]] {
                 fsus_mldsa_invntt_decompose_pack_w1_avx2(
                     scr.w_tmp[0], scr.w0[i], ch_buf + 64 + i * 128, kDsaTbl.inv_zetas.data());
@@ -2649,9 +2730,9 @@ bool MlDsa65SigningContext::sign_hedged(
 #elif defined(__x86_64__)
             if (dsa_has_ifma()) {
                 dsa_ntt_ifma<true>(w_acc0, w_acc0);
-                dsa_freeze_use_hint_pack_w1_avx2(w_acc0, hints[i], ch_buf + 64 + i * 128);
+                dsa_freeze_use_hint_pack_w1(w_acc0, hints[i], ch_buf + 64 + i * 128);
                 dsa_ntt_ifma<true>(w_acc1, w_acc1);
-                dsa_freeze_use_hint_pack_w1_avx2(w_acc1, hints[i + 1], ch_buf + 64 + (i + 1) * 128);
+                dsa_freeze_use_hint_pack_w1(w_acc1, hints[i + 1], ch_buf + 64 + (i + 1) * 128);
             } else {
                 dsa_poly_invntt(w_acc0);
                 dsa_freeze_use_hint_pack_w1(w_acc0, hints[i], ch_buf + 64 + i * 128);
@@ -2728,9 +2809,9 @@ bool MlDsa65VerifyContext::verify(
 #elif defined(__x86_64__)
         if (dsa_has_ifma()) {
             dsa_ntt_ifma<true>(w_acc0, w_acc0);
-            dsa_freeze_use_hint_pack_w1_avx2(w_acc0, hints[i], ch_buf + 64 + i * 128);
+            dsa_freeze_use_hint_pack_w1(w_acc0, hints[i], ch_buf + 64 + i * 128);
             dsa_ntt_ifma<true>(w_acc1, w_acc1);
-            dsa_freeze_use_hint_pack_w1_avx2(w_acc1, hints[i + 1], ch_buf + 64 + (i + 1) * 128);
+            dsa_freeze_use_hint_pack_w1(w_acc1, hints[i + 1], ch_buf + 64 + (i + 1) * 128);
         } else {
             dsa_poly_invntt(w_acc0);
             dsa_freeze_use_hint_pack_w1(w_acc0, hints[i], ch_buf + 64 + i * 128);

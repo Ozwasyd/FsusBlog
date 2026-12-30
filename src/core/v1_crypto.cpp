@@ -61,7 +61,7 @@ inline void write_le32(std::uint8_t* p, std::uint32_t v) noexcept {
 }
 
 // =============================================================================
-// BLAKE2b (RFC 7693) — SIMD Accelerated (ARM64 NEON / x86_64 SSSE3)
+// BLAKE2b (RFC 7693) — SIMD Accelerated (ARM64 NEON / x86_64 SSSE3 / AVX2)
 // =============================================================================
 constexpr std::array<std::uint64_t, 8> kBlake2bIv = {
     0x6a09e667f3bcc908ULL, 0xbb67ae8584caa73bULL, 0x3c6ef372fe94f82bULL, 0xa54ff53a5f1d36f1ULL,
@@ -205,37 +205,129 @@ inline void sse_undiagonalize(__m128i& r1l, __m128i& r1h,
     r3h = _mm_alignr_epi8(r3l, r3h, 8);
     r3l = t3;
 }
-template <int A, int B>
-[[nodiscard]] __attribute__((always_inline)) inline __m128i b2_pair_sse(const __m128i (&mv)[8]) noexcept {
-    constexpr int va = A >> 1, la = A & 1;
-    constexpr int vb = B >> 1, lb = B & 1;
-    if constexpr (va == vb && la == 0 && lb == 1) return mv[va];
-    else if constexpr (va == vb && la == 1 && lb == 0) return _mm_shuffle_epi32(mv[va], _MM_SHUFFLE(1, 0, 3, 2));
-    else if constexpr (la == 0 && lb == 0) return _mm_unpacklo_epi64(mv[va], mv[vb]);
-    else if constexpr (la == 1 && lb == 1) return _mm_unpackhi_epi64(mv[va], mv[vb]);
-    else if constexpr (la == 0 && lb == 1) {
-        return _mm_castpd_si128(_mm_shuffle_pd(_mm_castsi128_pd(mv[va]), _mm_castsi128_pd(mv[vb]), 2));
-    } else {
-        return _mm_castpd_si128(_mm_shuffle_pd(_mm_castsi128_pd(mv[va]), _mm_castsi128_pd(mv[vb]), 1));
-    }
-}
-template <int R>
-__attribute__((always_inline)) inline void blake2b_round_sse(
-    __m128i& r0l, __m128i& r0h, __m128i& r1l, __m128i& r1h,
-    __m128i& r2l, __m128i& r2h, __m128i& r3l, __m128i& r3h,
-    const __m128i (&mv)[8]) noexcept {
-    sse_blake2b_g(r0l, r1l, r2l, r3l, b2_pair_sse<kBlake2bSigma[R][0], kBlake2bSigma[R][2]>(mv),
-                  b2_pair_sse<kBlake2bSigma[R][1], kBlake2bSigma[R][3]>(mv));
-    sse_blake2b_g(r0h, r1h, r2h, r3h, b2_pair_sse<kBlake2bSigma[R][4], kBlake2bSigma[R][6]>(mv),
-                  b2_pair_sse<kBlake2bSigma[R][5], kBlake2bSigma[R][7]>(mv));
-    sse_diagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
-    sse_blake2b_g(r0l, r1l, r2l, r3l, b2_pair_sse<kBlake2bSigma[R][8], kBlake2bSigma[R][10]>(mv),
-                  b2_pair_sse<kBlake2bSigma[R][9], kBlake2bSigma[R][11]>(mv));
-    sse_blake2b_g(r0h, r1h, r2h, r3h, b2_pair_sse<kBlake2bSigma[R][12], kBlake2bSigma[R][14]>(mv),
-                  b2_pair_sse<kBlake2bSigma[R][13], kBlake2bSigma[R][15]>(mv));
-    sse_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+
+#if defined(__clang__) || defined(__GNUC__)
+[[nodiscard]] inline bool blake2b_x86_has_avx2() noexcept {
+#if defined(__AVX2__)
+    return true;
+#else
+    static const bool ok = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return ok;
+#endif
 }
 
+[[nodiscard]] __attribute__((always_inline, target("avx2")))
+inline __m256i blake2b_rotr32_avx2(__m256i x) noexcept {
+    return _mm256_shuffle_epi32(x, _MM_SHUFFLE(2, 3, 0, 1));
+}
+[[nodiscard]] __attribute__((always_inline, target("avx2")))
+inline __m256i blake2b_rotr24_avx2(__m256i x) noexcept {
+    const __m256i m = _mm256_setr_epi8(
+        3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10,
+        3, 4, 5, 6, 7, 0, 1, 2, 11, 12, 13, 14, 15, 8, 9, 10);
+    return _mm256_shuffle_epi8(x, m);
+}
+[[nodiscard]] __attribute__((always_inline, target("avx2")))
+inline __m256i blake2b_rotr16_avx2(__m256i x) noexcept {
+    const __m256i m = _mm256_setr_epi8(
+        2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9,
+        2, 3, 4, 5, 6, 7, 0, 1, 10, 11, 12, 13, 14, 15, 8, 9);
+    return _mm256_shuffle_epi8(x, m);
+}
+[[nodiscard]] __attribute__((always_inline, target("avx2")))
+inline __m256i blake2b_rotr63_avx2(__m256i x) noexcept {
+    return _mm256_xor_si256(_mm256_add_epi64(x, x), _mm256_srli_epi64(x, 63));
+}
+
+__attribute__((always_inline, target("avx2")))
+inline void blake2b_g_avx2(__m256i& a, __m256i& b, __m256i& c, __m256i& d,
+                           __m256i x, __m256i y) noexcept {
+    a = _mm256_add_epi64(_mm256_add_epi64(a, b), x);
+    d = blake2b_rotr32_avx2(_mm256_xor_si256(d, a));
+    c = _mm256_add_epi64(c, d);
+    b = blake2b_rotr24_avx2(_mm256_xor_si256(b, c));
+    a = _mm256_add_epi64(_mm256_add_epi64(a, b), y);
+    d = blake2b_rotr16_avx2(_mm256_xor_si256(d, a));
+    c = _mm256_add_epi64(c, d);
+    b = blake2b_rotr63_avx2(_mm256_xor_si256(b, c));
+}
+
+__attribute__((always_inline, target("avx2")))
+inline void blake2b_diagonalize_avx2(__m256i& r1, __m256i& r2, __m256i& r3) noexcept {
+    r1 = _mm256_permute4x64_epi64(r1, _MM_SHUFFLE(0, 3, 2, 1));
+    r2 = _mm256_permute4x64_epi64(r2, _MM_SHUFFLE(1, 0, 3, 2));
+    r3 = _mm256_permute4x64_epi64(r3, _MM_SHUFFLE(2, 1, 0, 3));
+}
+__attribute__((always_inline, target("avx2")))
+inline void blake2b_undiagonalize_avx2(__m256i& r1, __m256i& r2, __m256i& r3) noexcept {
+    r1 = _mm256_permute4x64_epi64(r1, _MM_SHUFFLE(2, 1, 0, 3));
+    r2 = _mm256_permute4x64_epi64(r2, _MM_SHUFFLE(1, 0, 3, 2));
+    r3 = _mm256_permute4x64_epi64(r3, _MM_SHUFFLE(0, 3, 2, 1));
+}
+
+template <int R, int Base>
+__attribute__((always_inline, target("avx2")))
+inline void blake2b_halfround_avx2(__m256i& r0, __m256i& r1, __m256i& r2, __m256i& r3,
+                                   const std::uint64_t m[16]) noexcept {
+    constexpr auto s = kBlake2bSigma[R];
+    blake2b_g_avx2(
+        r0, r1, r2, r3,
+        _mm256_set_epi64x(static_cast<long long>(m[s[Base + 6]]),
+                          static_cast<long long>(m[s[Base + 4]]),
+                          static_cast<long long>(m[s[Base + 2]]),
+                          static_cast<long long>(m[s[Base + 0]])),
+        _mm256_set_epi64x(static_cast<long long>(m[s[Base + 7]]),
+                          static_cast<long long>(m[s[Base + 5]]),
+                          static_cast<long long>(m[s[Base + 3]]),
+                          static_cast<long long>(m[s[Base + 1]])));
+}
+
+template <int R>
+__attribute__((always_inline, target("avx2")))
+inline void blake2b_round_avx2(__m256i& r0, __m256i& r1, __m256i& r2, __m256i& r3,
+                               const std::uint64_t m[16]) noexcept {
+    blake2b_halfround_avx2<R, 0>(r0, r1, r2, r3, m);
+    blake2b_diagonalize_avx2(r1, r2, r3);
+    blake2b_halfround_avx2<R, 8>(r0, r1, r2, r3, m);
+    blake2b_undiagonalize_avx2(r1, r2, r3);
+}
+
+__attribute__((target("avx2")))
+void blake2b_compress_avx2(std::array<std::uint64_t, 8>& h, const std::uint8_t block[128],
+                           u128 t, bool last) noexcept {
+    alignas(32) std::uint64_t m[16];
+    std::memcpy(m, block, 128);
+    __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&h[0]));
+    __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&h[4]));
+    __m256i r2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&kBlake2bIv[0]));
+    const std::uint64_t v12 = kBlake2bIv[4] ^ static_cast<std::uint64_t>(t);
+    const std::uint64_t v13 = kBlake2bIv[5] ^ static_cast<std::uint64_t>(t >> 64);
+    const std::uint64_t v14 = last ? ~kBlake2bIv[6] : kBlake2bIv[6];
+    const std::uint64_t v15 = kBlake2bIv[7];
+    __m256i r3 = _mm256_set_epi64x(static_cast<long long>(v15), static_cast<long long>(v14),
+                                   static_cast<long long>(v13), static_cast<long long>(v12));
+    blake2b_round_avx2<0>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<1>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<2>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<3>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<4>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<5>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<6>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<7>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<8>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<9>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<10>(r0, r1, r2, r3, m);
+    blake2b_round_avx2<11>(r0, r1, r2, r3, m);
+    const __m256i h0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&h[0]));
+    const __m256i h1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&h[4]));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(&h[0]), _mm256_xor_si256(h0, _mm256_xor_si256(r0, r2)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(&h[4]), _mm256_xor_si256(h1, _mm256_xor_si256(r1, r3)));
+    _mm256_zeroupper();
+}
+#endif
 #endif
 
 #if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA3)
@@ -366,6 +458,12 @@ void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[
     }
 #endif
 #endif
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+    if (blake2b_x86_has_avx2()) {
+        blake2b_compress_avx2(h, block, t, last);
+        return;
+    }
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
     std::uint64_t m[16];
     std::memcpy(m, block, 128);
@@ -398,16 +496,8 @@ void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[
     vst1q_u64(&h[4], veorq_u64(vld1q_u64(&h[4]), veorq_u64(r1l, r3l)));
     vst1q_u64(&h[6], veorq_u64(vld1q_u64(&h[6]), veorq_u64(r1h, r3h)));
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
-    const __m128i mv[8] = {
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block)),
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16)),
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 32)),
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 48)),
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 64)),
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 80)),
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 96)),
-        _mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 112)),
-    };
+    std::uint64_t m[16];
+    std::memcpy(m, block, 128);
     __m128i r0l = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[0]));
     __m128i r0h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[2]));
     __m128i r1l = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[4]));
@@ -420,18 +510,18 @@ void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[
     const std::uint64_t v15 = kBlake2bIv[7];
     __m128i r3l = _mm_set_epi64x(static_cast<long long>(v13), static_cast<long long>(v12));
     __m128i r3h = _mm_set_epi64x(static_cast<long long>(v15), static_cast<long long>(v14));
-    blake2b_round_sse<0>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<1>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<2>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<3>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<4>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<5>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<6>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<7>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<8>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<9>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<10>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
-    blake2b_round_sse<11>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    auto pair_u64 = [&](std::uint8_t i0, std::uint8_t i1) noexcept -> __m128i {
+        return _mm_set_epi64x(static_cast<long long>(m[i1]), static_cast<long long>(m[i0]));
+    };
+    for (int r = 0; r < 12; ++r) {
+        const auto* s = kBlake2bSigma[r];
+        sse_blake2b_g(r0l, r1l, r2l, r3l, pair_u64(s[0], s[2]), pair_u64(s[1], s[3]));
+        sse_blake2b_g(r0h, r1h, r2h, r3h, pair_u64(s[4], s[6]), pair_u64(s[5], s[7]));
+        sse_diagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+        sse_blake2b_g(r0l, r1l, r2l, r3l, pair_u64(s[8], s[10]), pair_u64(s[9], s[11]));
+        sse_blake2b_g(r0h, r1h, r2h, r3h, pair_u64(s[12], s[14]), pair_u64(s[13], s[15]));
+        sse_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+    }
     auto xor_store = [&](std::size_t off, __m128i a, __m128i b) noexcept {
         __m128i prev = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&h[off]));
         _mm_storeu_si128(reinterpret_cast<__m128i*>(&h[off]), _mm_xor_si128(prev, _mm_xor_si128(a, b)));

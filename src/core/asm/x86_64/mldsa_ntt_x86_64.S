@@ -596,27 +596,18 @@ L_avx2_dsa_intt_plain_ret:
     vpand   %ymm15, %ymm11, %ymm11
     vpsubd  %ymm11, %ymm10, %ymm10
     vmovdqu %ymm10, \w0mem
-    vmovdqu %ymm8, (%rsp)
-    movl    (%rsp), %eax
-    movl    4(%rsp), %ecx
-    shll    $4, %ecx
-    orl     %ecx, %eax
-    movb    %al, (\w1ptr)
-    movl    8(%rsp), %eax
-    movl    12(%rsp), %ecx
-    shll    $4, %ecx
-    orl     %ecx, %eax
-    movb    %al, 1(\w1ptr)
-    movl    16(%rsp), %eax
-    movl    20(%rsp), %ecx
-    shll    $4, %ecx
-    orl     %ecx, %eax
-    movb    %al, 2(\w1ptr)
-    movl    24(%rsp), %eax
-    movl    28(%rsp), %ecx
-    shll    $4, %ecx
-    orl     %ecx, %eax
-    movb    %al, 3(\w1ptr)
+    vextracti128 $1, %ymm8, %xmm9
+    vpackusdw %xmm9, %xmm8, %xmm8
+    vpackuswb %xmm8, %xmm8, %xmm8
+    vpsrlw  $8, %xmm8, %xmm9
+    vpsllw  $4, %xmm9, %xmm9
+    vpcmpeqw %xmm11, %xmm11, %xmm11
+    vpsrlw  $8, %xmm11, %xmm11
+    vpand   %xmm11, %xmm8, %xmm8
+    vpor    %xmm9, %xmm8, %xmm8
+    vpackuswb %xmm8, %xmm8, %xmm8
+    vmovd   %xmm8, %eax
+    movl    %eax, (\w1ptr)
 .endm
 
 .macro AVX2_DSA_CHKNORM_ACC src, acc, boundm1
