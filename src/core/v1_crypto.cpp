@@ -222,14 +222,12 @@ inline void sse_undiagonalize(__m128i& r1l, __m128i& r1h,
         unsigned family = (a >> 8) & 0xfu;
         if (family == 0xfu) family += (a >> 20) & 0xffu;
         const unsigned model = ((a >> 4) & 0xfu) | ((a >> 12) & 0xf0u);
-        // The 4-wide AVX2 compressor beat SSSE3 on Intel and AMD Zen 4, but
-        // long BLAKE2b inputs stayed slower on EPYC 7763 (family 0x19 model 1).
-        if (family < 0x19u) return false;
-        if (family == 0x19u && (model <= 0x0fu || (model >= 0x20u && model <= 0x2fu) ||
-                                (model >= 0x50u && model <= 0x5fu))) {
-            return false;
-        }
-        return true;
+        // The 4-wide AVX2 compressor beat SSSE3 on Intel and AMD Zen 4.
+        // Long BLAKE2b inputs stayed slower on EPYC 7763 (Zen 3) and
+        // EPYC 9V45 (Zen 5, family 0x1A model 2), so those AMD hosts keep SSSE3.
+        if (family != 0x19u) return false;
+        return (model >= 0x10u && model <= 0x1fu) || (model >= 0x60u && model <= 0x6fu) ||
+               (model >= 0x70u && model <= 0x7fu) || (model >= 0xa0u && model <= 0xafu);
     }();
     return ok;
 }
