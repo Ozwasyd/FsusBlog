@@ -1984,7 +1984,7 @@ struct RawInflateBuf {
         thread_local std::size_t s_cap = 0;
         thread_local std::unique_ptr<std::uint8_t[]> s_buf;
         if (!s_buf) {
-            s_cap = 131072;
+            s_cap = InflateScratchCapacity;
             s_buf = std::make_unique_for_overwrite<std::uint8_t[]>(s_cap + 64);
         }
         tls_cap = s_cap;
@@ -2438,22 +2438,60 @@ std::vector<std::uint8_t> zlib_compress(std::span<const std::uint8_t> input, int
     return out;
 }
 
+namespace {
+
+[[gnu::always_inline]] inline bool valid_zlib_header(std::span<const std::uint8_t> compressed) noexcept {
+    if (compressed.size() < 6) return false;
+    std::uint8_t cmf = compressed[0];
+    std::uint8_t flg = compressed[1];
+    if ((cmf & 0x0Fu) != 8u || ((cmf >> 4) > 7u)) return false;
+    if ((((static_cast<std::uint16_t>(cmf) << 8) | flg) % 31u) != 0u) return false;
+    return (flg & 0x20u) == 0u; // preset dictionary not allowed
+}
+
+// The caller must validate the enclosing zlib header before slicing the payload.
+[[gnu::always_inline]] inline bool checked_zlib_payload(
+    std::span<const std::uint8_t> compressed,
+    std::size_t max_output_bytes,
+    RawInflateBuf& out) {
+    if (!inflate_raw_into_buf(compressed.subspan(2, compressed.size() - 6), max_output_bytes, out)) {
+        return false;
+    }
+    const std::uint32_t expected_adler = read_u32_be(compressed.data() + compressed.size() - 4);
+    return adler32(std::span<const std::uint8_t>(out.data, out.len)) == expected_adler;
+}
+
+} // namespace
+
 std::optional<std::vector<std::uint8_t>> zlib_decompress(
     std::span<const std::uint8_t> compressed,
     std::size_t max_output_bytes) {
-    if (compressed.size() < 6) return std::nullopt;
-    std::uint8_t cmf = compressed[0];
-    std::uint8_t flg = compressed[1];
-    if ((cmf & 0x0Fu) != 8u || ((cmf >> 4) > 7u)) return std::nullopt;
-    if ((((static_cast<std::uint16_t>(cmf) << 8) | flg) % 31u) != 0u) return std::nullopt;
-    if ((flg & 0x20u) != 0u) return std::nullopt; // preset dictionary not allowed
+    if (!valid_zlib_header(compressed)) return std::nullopt;
     RawInflateBuf out;
-    if (!inflate_raw_into_buf(compressed.subspan(2, compressed.size() - 6), max_output_bytes, out)) {
-        return std::nullopt;
-    }
-    const std::uint32_t expected_adler = read_u32_be(compressed.data() + compressed.size() - 4);
-    if (adler32(std::span<const std::uint8_t>(out.data, out.len)) != expected_adler) return std::nullopt;
+    if (!checked_zlib_payload(compressed, max_output_bytes, out)) return std::nullopt;
     return std::vector<std::uint8_t>(out.data, out.data + out.len);
+}
+
+std::optional<ZlibExactOutput> zlib_decompress_exact(
+    std::span<const std::uint8_t> compressed,
+    std::size_t expected_output_bytes,
+    std::size_t max_output_bytes) {
+    if (expected_output_bytes > max_output_bytes) return std::nullopt;
+    if (expected_output_bytes <= InflateScratchCapacity) {
+        // Keep the existing vector-returning path when no heap transfer is guaranteed.
+        auto small = zlib_decompress(compressed, max_output_bytes);
+        if (!small || small->size() != expected_output_bytes) return std::nullopt;
+        return std::optional<ZlibExactOutput>(std::in_place, std::move(*small));
+    }
+    if (!valid_zlib_header(compressed)) return std::nullopt;
+    RawInflateBuf out;
+    // Retain the ordinary input-derived allocation hint and bounded growth;
+    // do not allocate the full untrusted declared size before inflating.
+    if (!checked_zlib_payload(compressed, max_output_bytes, out) ||
+        out.len != expected_output_bytes || !out.heap) return std::nullopt;
+    // Valid output larger than scratch necessarily owns heap storage.
+    return std::optional<ZlibExactOutput>(std::in_place,
+        std::unique_ptr<const std::uint8_t[]>(std::move(out.heap)), out.len);
 }
 
 namespace {
