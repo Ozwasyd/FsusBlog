@@ -1,0 +1,55 @@
+name: Framed request preparation diagnostics
+on:
+  push:
+    branches: ['diag/framed-fast-header-ab']
+permissions:
+  contents: read
+jobs:
+  x86-paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain used by production CI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev
+          clang++-19 --version
+          lscpu
+          uname -a
+      - name: Build exact baseline and candidate with one toolchain
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+          LIBCXX_DIR: /usr/lib/llvm-19/lib
+        run: |
+          set -euo pipefail
+          cp tests/bench/framed_network_probe.cpp "$RUNNER_TEMP/framed_network_probe.cpp"
+          git checkout --detach 8b1f97c1a6a6db6764904f598e66d721407a6557
+          git rev-parse HEAD
+          cp "$RUNNER_TEMP/framed_network_probe.cpp" tests/bench/native_microbench.cpp
+          python3 tools/build.py --targets bench --native -j 4
+          cp build/bin/fsusblog-bench-native "$RUNNER_TEMP/framed-A"
+          git checkout dae8b85cb60fe1ec455063e852d9cb3d361fd69a -- src/http_public/http_types.cpp
+          git diff --cached --stat
+          python3 tools/build.py --targets bench --native -j 4
+          cp build/bin/fsusblog-bench-native "$RUNNER_TEMP/framed-B"
+          sha256sum "$RUNNER_TEMP"/framed-{A,B}
+          "$RUNNER_TEMP/framed-A" 1 2
+          "$RUNNER_TEMP/framed-B" 1 2
+      - name: Run same-build controls and order-alternated pairs
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          for label in A A A B B A; do
+            echo "prep build=$label"
+            "./framed-$label" prep
+          done
+          for depth in 1 8; do
+            for label in A A A B B A; do
+              echo "loopback build=$label depth=$depth"
+              "./framed-$label" "$depth" 60
+            done
+          done
