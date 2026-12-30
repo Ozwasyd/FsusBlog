@@ -1,4 +1,4 @@
-name: Draft rollback HTTP paired proof (temporary)
+name: Draft rollback ARM64 HTTP and SQL plan proof (temporary)
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   proof:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +53,7 @@ jobs:
           PG_BIN: /usr/lib/postgresql/18/bin
         run: |
           python3 - <<'PY'
-          import os, pathlib, random, statistics, struct, time, uuid
+          import os, pathlib, random, statistics, struct, subprocess, time, uuid
           from tests.e2e.base import isolated_stack
           from tests.support.aeds_client import aeds_text, decode_aeds, encode_aeds
           root = pathlib.Path(os.environ["RUNNER_TEMP"])
@@ -108,4 +108,46 @@ jobs:
                   b = statistics.mean([ab1[n], ab2[n]])
                   aa = 100 * (aa1[n] - aa0[n]) / aa0[n]
                   print(f"ROLLBACK HTTP body={n} A/A median drift={aa:.2f}% ABBA mean-of-block-medians={a:.3f}->{b:.3f} ms improvement={100*(a-b)/a:.2f}% (8 measured calls/block)", flush=True)
+
+              # Plan-level diagnostics only: EXPLAIN runs each statement under rollback
+              # and the same PG settings; the HTTP measurements above committed normally.
+              large = fixtures[1048576]
+              aid, source = save(0, 0, large)
+              _, rev = save(aid, source, "Current draft")
+              next_rev = rev + 1
+              print("SOURCE TOAST metadata: stored bytes|raw bytes|compression:",
+                    s.sql(f"SELECT pg_column_size(body), octet_length(body), COALESCE(pg_column_compression(body), 'none') "
+                          f"FROM public.article_revision WHERE article_id={aid} AND revision={source}"), flush=True)
+              text_literal = "'" + large.replace("'", "''") + "'"
+              title_literal = "'" + title.replace("'", "''") + "'"
+              explain = "EXPLAIN (ANALYZE, BUFFERS, WAL)"
+              returning_explain = "EXPLAIN (ANALYZE, BUFFERS, WAL, SERIALIZE TEXT)"
+              def plan_variant(kind, label):
+                  prelude = "BEGIN; SET LOCAL jit=off; SET LOCAL random_page_cost=1.1; SET LOCAL work_mem='16MB'; "
+                  if kind == "A":
+                      sql = (
+                          f"{returning_explain} SELECT title, body FROM public.article_revision WHERE article_id={aid} AND revision={source}; "
+                          f"{explain} INSERT INTO public.article_revision (article_id,revision,title,body,happened_at) "
+                          f"VALUES ({aid},{next_rev},{title_literal},{text_literal},pg_catalog.clock_timestamp()); "
+                          f"{explain} UPDATE public.article SET revision={next_rev},title={title_literal},body={text_literal},"
+                          f"updated_at=pg_catalog.clock_timestamp() WHERE id={aid}; "
+                      )
+                  else:
+                      sql = (
+                          f"{returning_explain} INSERT INTO public.article_revision (article_id,revision,title,body,happened_at) "
+                          f"SELECT article_id,{next_rev},title,body,pg_catalog.clock_timestamp() FROM public.article_revision "
+                          f"WHERE article_id={aid} AND revision={source} RETURNING revision,title,body; "
+                          f"{explain} UPDATE public.article a SET revision={next_rev},title=r.title,body=r.body,"
+                          f"updated_at=pg_catalog.clock_timestamp() FROM public.article_revision r WHERE a.id={aid} "
+                          f"AND r.article_id=a.id AND r.revision={next_rev}; "
+                      )
+                  result = subprocess.run(s.psql_cmd() + ["-X", "-qAt", "-v", "ON_ERROR_STOP=1"],
+                                          env=s.pg.env, input=prelude + sql + "ROLLBACK;", check=True,
+                                          capture_output=True, text=True)
+                  print("ARM64 SQL PLAN", label, flush=True)
+                  print(result.stdout, flush=True)
+              plan_variant("A", "A/A first")
+              plan_variant("A", "A/A second")
+              for label, kind in (("ABBA A1", "A"), ("ABBA B1", "B"), ("ABBA B2", "B"), ("ABBA A2", "A")):
+                  plan_variant(kind, label)
           PY
