@@ -1038,16 +1038,22 @@ void test_low_level_primitives_and_crypto() {
         }
         check(line_ok, "SIMD find_crlf matches std::string_view::find across all boundaries and deceptive CRs");
 
-        // SIMD to_lower_hex_into parity across lengths 0..64 (including 16B trace_id and 32B SHA-256)
-        std::array<std::uint8_t, 64> raw{};
+        // SIMD to_lower_hex_into parity across lengths 0..192 (including 16B trace_id, 32B SHA-256, and 64B blocks)
+        std::array<std::uint8_t, 192> raw{};
         for (std::size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<std::uint8_t>((i * 199 + 7) & 0xFFu);
         bool hex_ok = true;
+        constexpr char digits[] = "0123456789abcdef";
         for (std::size_t len = 0; len <= raw.size() && hex_ok; ++len) {
             std::string dst(len * 2, '\0');
+            std::string expect(len * 2, '\0');
             to_lower_hex_into(dst.data(), std::span<const std::uint8_t>(raw.data(), len));
-            if (dst != to_lower_hex(std::span<const std::uint8_t>(raw.data(), len))) hex_ok = false;
+            for (std::size_t i = 0; i < len; ++i) {
+                expect[i * 2] = digits[raw[i] >> 4];
+                expect[i * 2 + 1] = digits[raw[i] & 0x0F];
+            }
+            if (dst != expect) hex_ok = false;
         }
-        check(hex_ok, "SIMD to_lower_hex_into matches to_lower_hex across lengths 0..64");
+        check(hex_ok, "SIMD to_lower_hex_into matches scalar hex across lengths 0..192");
     }
 
     // OS memory budget + unlinked temp file + mmap

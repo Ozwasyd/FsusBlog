@@ -817,6 +817,35 @@ void to_lower_hex_avx2(char* dst, const std::uint8_t* src, std::size_t n) noexce
         std::memcpy(dst + i * 2, &pair, 2);
     }
 }
+
+__attribute__((target("avx512f,avx512bw")))
+void to_lower_hex_avx512(char* dst, const std::uint8_t* src, std::size_t n) noexcept {
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kHexDigitsLut)));
+    const __m512i mask = _mm512_set1_epi8(0x0F);
+    const __m512i idx0 = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+    const __m512i idx1 = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+    std::size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        const __m512i v = _mm512_loadu_si512(src + i);
+        const __m512i hi = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(v, 4), mask));
+        const __m512i lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(v, mask));
+        const __m512i u0 = _mm512_unpacklo_epi8(hi, lo);
+        const __m512i u1 = _mm512_unpackhi_epi8(hi, lo);
+        const __m512i out0 = _mm512_permutex2var_epi64(u0, idx0, u1);
+        const __m512i out1 = _mm512_permutex2var_epi64(u0, idx1, u1);
+        _mm512_storeu_si512(dst + i * 2, out0);
+        _mm512_storeu_si512(dst + i * 2 + 64, out1);
+    }
+    _mm256_zeroupper();
+    if (n - i >= 32) {
+        to_lower_hex_avx2(dst + i * 2, src + i, n - i);
+        return;
+    }
+    for (; i < n; ++i) {
+        const std::uint16_t pair = HexPairLut[src[i]];
+        std::memcpy(dst + i * 2, &pair, 2);
+    }
+}
 #endif
 
 template <bool RejectNul>
@@ -935,10 +964,20 @@ bool validate_utf8_no_nul_simd(std::span<const std::uint8_t> data) noexcept {
 void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexcept {
 #if defined(__clang__) || defined(__GNUC__)
     if (n >= 32) {
+        static const bool has_avx512bw = []() noexcept -> bool {
+            unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+            if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) &&
+                ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u) {
+                return false;
+            }
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx512f") != 0 && __builtin_cpu_supports("avx512bw") != 0;
+        }();
         static const bool has_avx2 = []() noexcept -> bool {
             __builtin_cpu_init();
             return __builtin_cpu_supports("avx2") != 0;
         }();
+        if (n >= 128 && has_avx512bw) { to_lower_hex_avx512(dst, src, n); return; }
         if (has_avx2) { to_lower_hex_avx2(dst, src, n); return; }
     }
 #endif
