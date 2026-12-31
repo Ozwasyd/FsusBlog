@@ -4101,49 +4101,49 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
             const std::uint64_t nz_cr = fdct_quant_8x8_neon(crr[0], crr[1], crr[2], crr[3], crr[4], crr[5], crr[6], crr[7], kQ90Chr, zz_cr);
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
             __m128i yr[8], cbr[8], crr[8];
+            const __m128i shuf_r = _mm_setr_epi8(0, 4, 8, 12, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1);
+            const __m128i shuf_g = _mm_setr_epi8(1, 5, 9, 13, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1);
+            const __m128i shuf_b = _mm_setr_epi8(2, 6, 10, 14, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1);
+            const __m128i zero = _mm_setzero_si128();
+            const __m128i w77 = _mm_set1_epi16(77), w150 = _mm_set1_epi16(150), w29 = _mm_set1_epi16(29);
+            const __m128i w43 = _mm_set1_epi16(43), w85 = _mm_set1_epi16(85);
+            const __m128i w107 = _mm_set1_epi16(107), w21 = _mm_set1_epi16(21);
+            const __m128i c128 = _mm_set1_epi16(128), c127 = _mm_set1_epi16(127);
+            auto convert_row = [&](const std::uint8_t* row_p, int y) noexcept {
+                const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_p));
+                const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_p + 16));
+                const __m128i r16 = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_shuffle_epi8(p0, shuf_r), _mm_shuffle_epi8(p1, shuf_r)), zero);
+                const __m128i g16 = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_shuffle_epi8(p0, shuf_g), _mm_shuffle_epi8(p1, shuf_g)), zero);
+                const __m128i b16 = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_shuffle_epi8(p0, shuf_b), _mm_shuffle_epi8(p1, shuf_b)), zero);
+                const __m128i ysum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r16, w77), _mm_mullo_epi16(g16, w150)),
+                                                   _mm_add_epi16(_mm_mullo_epi16(b16, w29), c128));
+                yr[y] = _mm_sub_epi16(_mm_srli_epi16(ysum, 8), c128);
+                const __m128i cbs = _mm_sub_epi16(_mm_slli_epi16(b16, 7),
+                                                  _mm_add_epi16(_mm_mullo_epi16(r16, w43), _mm_mullo_epi16(g16, w85)));
+                cbr[y] = _mm_srai_epi16(_mm_add_epi16(cbs, c127), 8);
+                const __m128i crs = _mm_sub_epi16(_mm_slli_epi16(r16, 7),
+                                                  _mm_add_epi16(_mm_mullo_epi16(g16, w107), _mm_mullo_epi16(b16, w21)));
+                crr[y] = _mm_srai_epi16(_mm_add_epi16(crs, c127), 8);
+            };
             if (full_blk) [[likely]] {
-                const __m128i shuf_r = _mm_setr_epi8(0, 4, 8, 12, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1);
-                const __m128i shuf_g = _mm_setr_epi8(1, 5, 9, 13, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1);
-                const __m128i shuf_b = _mm_setr_epi8(2, 6, 10, 14, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1);
-                const __m128i zero = _mm_setzero_si128();
-                const __m128i w77 = _mm_set1_epi16(77), w150 = _mm_set1_epi16(150), w29 = _mm_set1_epi16(29);
-                const __m128i w43 = _mm_set1_epi16(43), w85 = _mm_set1_epi16(85);
-                const __m128i w107 = _mm_set1_epi16(107), w21 = _mm_set1_epi16(21);
-                const __m128i c128 = _mm_set1_epi16(128), c127 = _mm_set1_epi16(127);
                 const std::uint8_t* row_p = px_base + static_cast<std::size_t>(by) * row_stride + static_cast<std::size_t>(bx) * 4;
-                for (int y = 0; y < 8; ++y, row_p += row_stride) {
-                    const __m128i p0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_p));
-                    const __m128i p1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row_p + 16));
-                    const __m128i r16 = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_shuffle_epi8(p0, shuf_r), _mm_shuffle_epi8(p1, shuf_r)), zero);
-                    const __m128i g16 = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_shuffle_epi8(p0, shuf_g), _mm_shuffle_epi8(p1, shuf_g)), zero);
-                    const __m128i b16 = _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_shuffle_epi8(p0, shuf_b), _mm_shuffle_epi8(p1, shuf_b)), zero);
-                    const __m128i ysum = _mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(r16, w77), _mm_mullo_epi16(g16, w150)),
-                                                       _mm_add_epi16(_mm_mullo_epi16(b16, w29), c128));
-                    yr[y] = _mm_sub_epi16(_mm_srli_epi16(ysum, 8), c128);
-                    const __m128i cbs = _mm_sub_epi16(_mm_slli_epi16(b16, 7),
-                                                      _mm_add_epi16(_mm_mullo_epi16(r16, w43), _mm_mullo_epi16(g16, w85)));
-                    cbr[y] = _mm_srai_epi16(_mm_add_epi16(cbs, c127), 8);
-                    const __m128i crs = _mm_sub_epi16(_mm_slli_epi16(r16, 7),
-                                                      _mm_add_epi16(_mm_mullo_epi16(g16, w107), _mm_mullo_epi16(b16, w21)));
-                    crr[y] = _mm_srai_epi16(_mm_add_epi16(crs, c127), 8);
+                for (int y = 0; y < 8; ++y, row_p += row_stride) convert_row(row_p, y);
+            } else if (bx + 8 <= bmp.width) {
+                for (int y = 0; y < 8; ++y) {
+                    const int sy = std::min(by + y, bmp.height - 1);
+                    const std::uint8_t* row_p = px_base + static_cast<std::size_t>(sy) * row_stride + static_cast<std::size_t>(bx) * 4;
+                    convert_row(row_p, y);
                 }
             } else {
-                alignas(16) std::int16_t by_s[64], bcb_s[64], bcr_s[64];
+                alignas(16) std::uint8_t clamped[32];
                 for (int y = 0; y < 8; ++y) {
                     const int sy = std::min(by + y, bmp.height - 1);
                     const std::uint8_t* row_p = px_base + static_cast<std::size_t>(sy) * row_stride;
                     for (int x = 0; x < 8; ++x) {
                         const int sx = std::min(bx + x, bmp.width - 1);
-                        const std::uint8_t* p = row_p + static_cast<std::size_t>(sx) * 4;
-                        const int r = p[0], g = p[1], b = p[2];
-                        const std::size_t i = static_cast<std::size_t>(y * 8 + x);
-                        by_s[i]  = static_cast<std::int16_t>(((77 * r + 150 * g + 29 * b + 128) >> 8) - 128);
-                        bcb_s[i] = static_cast<std::int16_t>((128 * b - 43 * r - 85 * g + 127) >> 8);
-                        bcr_s[i] = static_cast<std::int16_t>((128 * r - 107 * g - 21 * b + 127) >> 8);
+                        std::memcpy(clamped + x * 4, row_p + static_cast<std::size_t>(sx) * 4, 4);
                     }
-                    yr[y]  = _mm_load_si128(reinterpret_cast<const __m128i*>(by_s + y * 8));
-                    cbr[y] = _mm_load_si128(reinterpret_cast<const __m128i*>(bcb_s + y * 8));
-                    crr[y] = _mm_load_si128(reinterpret_cast<const __m128i*>(bcr_s + y * 8));
+                    convert_row(clamped, y);
                 }
             }
             const std::uint64_t nz_y  = fdct_quant_8x8_sse(yr[0],  yr[1],  yr[2],  yr[3],  yr[4],  yr[5],  yr[6],  yr[7],  kQ90Lum, zz_y);
