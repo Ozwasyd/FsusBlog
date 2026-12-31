@@ -2520,6 +2520,79 @@ bool kem_validate_ek_avx512(std::span<const std::uint8_t, kMlKem768EkBytes> ek) 
     sec::secure_zero(tmp, sizeof(tmp));
     return ok;
 }
+
+[[gnu::target("avx512f,avx512bw")]]
+void kem_decode_u10_avx512(KemPoly u[3], const std::uint8_t* in960) noexcept {
+    const __m128i vidx = _mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8, 8, 9);
+    const __m128i m_lane0 = _mm_setr_epi16(0x03FF, 0, 0, 0, 0x03FF, 0, 0, 0);
+    const __m128i sh_mul = _mm_setr_epi16(0, 1 << 14, 1 << 12, 1 << 10, 0, 1 << 14, 1 << 12, 1 << 10);
+    const __m128i vmask = _mm_set1_epi16(0x03FF);
+    const __m128i vq = _mm_set1_epi16(kKemQ);
+#define KEM_UNPACK8_U10_512(out8, src8) do { \
+        const __m128i raw = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src8)), vidx); \
+        const __m128i t = _mm_or_si128(_mm_and_si128(raw, m_lane0), _mm_and_si128(_mm_mulhi_epu16(raw, sh_mul), vmask)); \
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out8), _mm_mulhrs_epi16(_mm_slli_epi16(t, 5), vq)); \
+    } while (0)
+    const std::uint8_t* src = in960;
+    for (std::size_t i = 0; i < kKemK; ++i) {
+        for (std::size_t j = 0; j < 7; ++j) {
+            alignas(64) std::int16_t tmp[32];
+            KEM_UNPACK8_U10_512(tmp, src);
+            KEM_UNPACK8_U10_512(tmp + 8, src + 10);
+            KEM_UNPACK8_U10_512(tmp + 16, src + 20);
+            KEM_UNPACK8_U10_512(tmp + 24, src + 30);
+            _mm512_storeu_si512(u[i].c + 32 * j, _mm512_loadu_si512(tmp));
+            src += 40;
+        }
+        alignas(16) std::uint8_t tail[64]{};
+        std::memcpy(tail, src, 40);
+        alignas(64) std::int16_t tmp[32];
+        KEM_UNPACK8_U10_512(tmp, tail);
+        KEM_UNPACK8_U10_512(tmp + 8, tail + 10);
+        KEM_UNPACK8_U10_512(tmp + 16, tail + 20);
+        KEM_UNPACK8_U10_512(tmp + 24, tail + 30);
+        _mm512_storeu_si512(u[i].c + 224, _mm512_loadu_si512(tmp));
+        src += 40;
+    }
+#undef KEM_UNPACK8_U10_512
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx512f,avx512bw")]]
+void kem_decode_v4_avx512(KemPoly& v, const std::uint8_t* in128) noexcept {
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i m0f = _mm512_set1_epi8(0x0F);
+    const __m512i vq = _mm512_set1_epi16(kKemQ);
+    for (std::size_t i = 0; i < 2; ++i) {
+        const __m512i raw = _mm512_loadu_si512(in128 + i * 64);
+        const __m512i t0 = _mm512_and_si512(raw, m0f);
+        const __m512i t1 = _mm512_and_si512(_mm512_srli_epi16(raw, 4), m0f);
+        const __m512i lo = _mm512_unpacklo_epi8(t0, t1);
+        const __m512i hi = _mm512_unpackhi_epi8(t0, t1);
+        const __m512i c0 = _mm512_mulhrs_epi16(_mm512_slli_epi16(_mm512_unpacklo_epi8(lo, zero), 11), vq);
+        const __m512i c1 = _mm512_mulhrs_epi16(_mm512_slli_epi16(_mm512_unpackhi_epi8(lo, zero), 11), vq);
+        const __m512i c2 = _mm512_mulhrs_epi16(_mm512_slli_epi16(_mm512_unpacklo_epi8(hi, zero), 11), vq);
+        const __m512i c3 = _mm512_mulhrs_epi16(_mm512_slli_epi16(_mm512_unpackhi_epi8(hi, zero), 11), vq);
+#define KEM_STORE_V4_LANE(lane) do { \
+            const __m128i a = _mm512_extracti32x4_epi32(c0, lane); \
+            const __m128i b = _mm512_extracti32x4_epi32(c1, lane); \
+            const __m128i c = _mm512_extracti32x4_epi32(c2, lane); \
+            const __m128i d = _mm512_extracti32x4_epi32(c3, lane); \
+            _mm256_storeu_si256( \
+                reinterpret_cast<__m256i*>(v.c + i * 128 + (lane) * 32 + 0), \
+                _mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1)); \
+            _mm256_storeu_si256( \
+                reinterpret_cast<__m256i*>(v.c + i * 128 + (lane) * 32 + 16), \
+                _mm256_inserti128_si256(_mm256_castsi128_si256(c), d, 1)); \
+        } while (0)
+        KEM_STORE_V4_LANE(0);
+        KEM_STORE_V4_LANE(1);
+        KEM_STORE_V4_LANE(2);
+        KEM_STORE_V4_LANE(3);
+#undef KEM_STORE_V4_LANE
+    }
+    _mm256_zeroupper();
+}
 #endif
 
 void kem_encode_12(std::uint8_t* out384, const KemPoly& p) noexcept {
@@ -2719,6 +2792,10 @@ void kem_encode_u10(std::uint8_t* out960, const KemPoly u[3]) noexcept {
 
 void kem_decode_u10(KemPoly u[3], const std::uint8_t* in960) noexcept {
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    if (x86_has_avx512f() && x86_has_avx512bw()) {
+        kem_decode_u10_avx512(u, in960);
+        return;
+    }
     if (x86_has_avx2()) [[likely]] {
         kem_decode_u10_avx2(u, in960);
         return;
@@ -2859,6 +2936,10 @@ void kem_encode_v4(std::uint8_t* out128, const KemPoly& v) noexcept {
 
 void kem_decode_v4(KemPoly& v, const std::uint8_t* in128) noexcept {
 #if (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    if (x86_has_avx512f() && x86_has_avx512bw()) {
+        kem_decode_v4_avx512(v, in128);
+        return;
+    }
     if (x86_has_avx2()) [[likely]] {
         kem_decode_v4_avx2(v, in128);
         return;
