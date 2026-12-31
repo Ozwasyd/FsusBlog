@@ -1038,6 +1038,40 @@ static void adler32_avx2(std::uint32_t& s1, std::uint32_t& s2, const std::uint8_
         rem -= blocks << 5;
     }
 }
+
+[[gnu::noinline]] __attribute__((target("avx512f,avx512bw")))
+static void adler32_avx512(std::uint32_t& s1, std::uint32_t& s2, const std::uint8_t*& p, std::size_t& rem) noexcept {
+    constexpr std::uint32_t Mod = 65521u;
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i weights = _mm512_set_epi8(
+        1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+        49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64);
+    const __m512i ones = _mm512_set1_epi16(1);
+    while (rem >= 64) {
+        // 512 * 64 B = 32 KiB per reduction; max weighted sum 512 * 2080 * 255 fits in signed 32-bit lanes.
+        const std::size_t blocks = std::min<std::size_t>(rem >> 6, 512);
+        __m512i run = zero;
+        __m512i prev = zero;
+        __m512i v_wsum = zero;
+        for (std::size_t b = 0; b < blocks; ++b, p += 64) {
+            prev = _mm512_add_epi64(prev, run);
+            const __m512i v = _mm512_loadu_si512(p);
+            run = _mm512_add_epi64(run, _mm512_sad_epu8(v, zero));
+            v_wsum = _mm512_add_epi32(v_wsum, _mm512_madd_epi16(_mm512_maddubs_epi16(v, weights), ones));
+        }
+        const std::uint64_t s1_run = static_cast<std::uint64_t>(_mm512_reduce_add_epi64(run));
+        const std::uint64_t sum_prev_s1 = static_cast<std::uint64_t>(_mm512_reduce_add_epi64(prev));
+        const std::uint32_t wsum = static_cast<std::uint32_t>(_mm512_reduce_add_epi32(v_wsum));
+        const std::uint64_t s2_wide = static_cast<std::uint64_t>(s2)
+            + 64ULL * (static_cast<std::uint64_t>(blocks) * s1 + sum_prev_s1) + wsum;
+        s1 = static_cast<std::uint32_t>((static_cast<std::uint64_t>(s1) + s1_run) % Mod);
+        s2 = static_cast<std::uint32_t>(s2_wide % Mod);
+        rem -= blocks << 6;
+    }
+    _mm256_zeroupper();
+}
 #endif
 
 std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
@@ -1150,11 +1184,16 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
 #if defined(__clang__) || defined(__GNUC__)
     if (rem >= 64) {
+        static const bool has_avx512bw = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx512bw") != 0;
+        }();
         static const bool has_avx2 = []() noexcept -> bool {
             __builtin_cpu_init();
             return __builtin_cpu_supports("avx2") != 0;
         }();
-        if (has_avx2) adler32_avx2(s1, s2, p, rem);
+        if (has_avx512bw) adler32_avx512(s1, s2, p, rem);
+        else if (has_avx2) adler32_avx2(s1, s2, p, rem);
     }
 #endif
 #if defined(__SSSE3__)
