@@ -1746,24 +1746,31 @@ void kem_rej_uniform_avx2(
 
 __attribute__((target("avx2"), noinline))
 void kem_cbd2_avx2(KemPoly& p, const std::uint8_t* buf) noexcept {
-    const __m128i m55 = _mm_set1_epi8(0x55);
-    const __m128i m03 = _mm_set1_epi8(0x03);
-    for (std::size_t i = 0; i < 8; ++i) {
-        const __m128i t = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + i * 16));
-        const __m128i d = _mm_add_epi8(
-            _mm_and_si128(t, m55),
-            _mm_and_si128(_mm_srli_epi16(t, 1), m55));
-        const __m128i c0 = _mm_sub_epi8(
-            _mm_and_si128(d, m03),
-            _mm_and_si128(_mm_srli_epi16(d, 2), m03));
-        const __m128i c1 = _mm_sub_epi8(
-            _mm_and_si128(_mm_srli_epi16(d, 4), m03),
-            _mm_and_si128(_mm_srli_epi16(d, 6), m03));
-        const __m128i lo8 = _mm_unpacklo_epi8(c0, c1);
-        const __m128i hi8 = _mm_unpackhi_epi8(c0, c1);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p.c + i * 32 + 0),  _mm256_cvtepi8_epi16(lo8));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p.c + i * 32 + 16), _mm256_cvtepi8_epi16(hi8));
+    const __m256i m55 = _mm256_set1_epi8(0x55);
+    const __m256i m03 = _mm256_set1_epi8(0x03);
+    for (std::size_t i = 0; i < 4; ++i) {
+        const __m256i t = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(buf + i * 32));
+        const __m256i d = _mm256_add_epi8(
+            _mm256_and_si256(t, m55),
+            _mm256_and_si256(_mm256_srli_epi16(t, 1), m55));
+        const __m256i c0 = _mm256_sub_epi8(
+            _mm256_and_si256(d, m03),
+            _mm256_and_si256(_mm256_srli_epi16(d, 2), m03));
+        const __m256i c1 = _mm256_sub_epi8(
+            _mm256_and_si256(_mm256_srli_epi16(d, 4), m03),
+            _mm256_and_si256(_mm256_srli_epi16(d, 6), m03));
+        const __m256i lo8 = _mm256_unpacklo_epi8(c0, c1);
+        const __m256i hi8 = _mm256_unpackhi_epi8(c0, c1);
+        const __m128i lo0 = _mm256_castsi256_si128(lo8);
+        const __m128i hi0 = _mm256_castsi256_si128(hi8);
+        const __m128i lo1 = _mm256_extracti128_si256(lo8, 1);
+        const __m128i hi1 = _mm256_extracti128_si256(hi8, 1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p.c + i * 64 + 0),  _mm256_cvtepi8_epi16(lo0));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p.c + i * 64 + 16), _mm256_cvtepi8_epi16(hi0));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p.c + i * 64 + 32), _mm256_cvtepi8_epi16(lo1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p.c + i * 64 + 48), _mm256_cvtepi8_epi16(hi1));
     }
+    _mm256_zeroupper();
 }
 #endif
 
