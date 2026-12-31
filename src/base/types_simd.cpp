@@ -658,6 +658,143 @@ bool validate_utf8_avx2(std::span<const std::uint8_t> data) noexcept {
     return _mm256_testz_si256(err, err) != 0;
 }
 
+__attribute__((target("avx512f,avx512bw"), always_inline))
+inline __m512i utf8_prev_avx512(__m512i prev, __m512i curr, unsigned n) noexcept {
+    __m512i pred = _mm512_castsi128_si512(_mm512_extracti32x4_epi32(prev, 3));
+    pred = _mm512_inserti32x4(pred, _mm512_extracti32x4_epi32(curr, 0), 1);
+    pred = _mm512_inserti32x4(pred, _mm512_extracti32x4_epi32(curr, 1), 2);
+    pred = _mm512_inserti32x4(pred, _mm512_extracti32x4_epi32(curr, 2), 3);
+    if (n == 1) {
+        return _mm512_mask_blend_epi8(0x0001000100010001ULL, _mm512_bslli_epi128(curr, 1),
+                                      _mm512_bsrli_epi128(pred, 15));
+    }
+    if (n == 2) {
+        return _mm512_mask_blend_epi8(0x0003000300030003ULL, _mm512_bslli_epi128(curr, 2),
+                                      _mm512_bsrli_epi128(pred, 14));
+    }
+    return _mm512_mask_blend_epi8(0x0007000700070007ULL, _mm512_bslli_epi128(curr, 3),
+                                  _mm512_bsrli_epi128(pred, 13));
+}
+
+__attribute__((target("avx512f,avx512bw"), always_inline))
+inline __m512i utf8_check64_avx512(__m512i prev, __m512i curr, __m512i t1_hi, __m512i t1_lo,
+                                   __m512i t2_hi, __m512i lo_nib, __m512i kDF, __m512i kEF,
+                                   __m512i k02) noexcept {
+    const __m512i prev1 = utf8_prev_avx512(prev, curr, 1);
+    const __m512i prev2 = utf8_prev_avx512(prev, curr, 2);
+    const __m512i prev3 = utf8_prev_avx512(prev, curr, 3);
+    const __m512i p1_hi = _mm512_and_si512(_mm512_srli_epi16(prev1, 4), lo_nib);
+    const __m512i p1_lo = _mm512_and_si512(prev1, lo_nib);
+    const __m512i c_hi = _mm512_and_si512(_mm512_srli_epi16(curr, 4), lo_nib);
+    const __m512i sc = _mm512_and_si512(
+        _mm512_and_si512(_mm512_shuffle_epi8(t1_hi, p1_hi), _mm512_shuffle_epi8(t1_lo, p1_lo)),
+        _mm512_shuffle_epi8(t2_hi, c_hi));
+    const __m512i is23 = _mm512_or_si512(_mm512_subs_epu8(prev2, kDF), _mm512_subs_epu8(prev3, kEF));
+    const __m512i must23 = _mm512_maskz_mov_epi8(_mm512_test_epi8_mask(is23, is23), k02);
+    return _mm512_xor_si512(sc, must23);
+}
+
+template <bool RejectNul>
+__attribute__((target("avx512f,avx512bw")))
+bool validate_utf8_avx512(std::span<const std::uint8_t> data) noexcept {
+    const std::uint8_t* ptr = data.data();
+    std::size_t rem = data.size();
+
+    while (rem >= 128) {
+        const __m512i a = _mm512_loadu_si512(ptr);
+        const __m512i b = _mm512_loadu_si512(ptr + 64);
+        if constexpr (RejectNul) {
+            if (_mm512_cmpeq_epi8_mask(_mm512_min_epu8(a, b), _mm512_setzero_si512()) != 0) {
+                _mm256_zeroupper();
+                return false;
+            }
+        }
+        if ((_mm512_movepi8_mask(a) | _mm512_movepi8_mask(b)) == 0) {
+            ptr += 128;
+            rem -= 128;
+            continue;
+        }
+        break;
+    }
+    if (rem < 64) {
+        _mm256_zeroupper();
+        if (try_ascii_swar_short<RejectNul>(ptr, rem)) [[likely]] return true;
+    }
+
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i t1_hi = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kUtf8T1Hi)));
+    const __m512i t1_lo = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kUtf8T1Lo)));
+    const __m512i t2_hi = _mm512_broadcast_i32x4(_mm_load_si128(reinterpret_cast<const __m128i*>(kUtf8T2Hi)));
+    __m512i inc_mask = _mm512_set1_epi8(static_cast<char>(0xFF));
+    inc_mask = _mm512_inserti32x4(inc_mask, _mm_load_si128(reinterpret_cast<const __m128i*>(kUtf8IncompleteMask)), 3);
+    const __m512i lo_nib = _mm512_set1_epi8(0x0F);
+    const __m512i kDF = _mm512_set1_epi8(static_cast<char>(0xDF));
+    const __m512i kEF = _mm512_set1_epi8(static_cast<char>(0xEF));
+    const __m512i k02 = _mm512_set1_epi8(0x02);
+
+    __m512i prev = zero;
+    __m512i err = zero;
+    bool ascii_hint = false;
+    while (rem >= 128) {
+        const __m512i v0 = _mm512_loadu_si512(ptr);
+        const __m512i v1 = _mm512_loadu_si512(ptr + 64);
+        if constexpr (RejectNul) {
+            err = _mm512_or_si512(err, _mm512_movm_epi8(_mm512_cmpeq_epi8_mask(v0, zero)));
+            err = _mm512_or_si512(err, _mm512_movm_epi8(_mm512_cmpeq_epi8_mask(v1, zero)));
+        }
+        if (ascii_hint) [[unlikely]] {
+            if ((_mm512_movepi8_mask(v0) | _mm512_movepi8_mask(v1)) == 0) {
+                err = _mm512_or_si512(err, _mm512_subs_epu8(prev, inc_mask));
+                prev = v1;
+                ptr += 128;
+                rem -= 128;
+                continue;
+            }
+            ascii_hint = false;
+        }
+        err = _mm512_or_si512(err, utf8_check64_avx512(prev, v0, t1_hi, t1_lo, t2_hi, lo_nib, kDF, kEF, k02));
+        err = _mm512_or_si512(err, utf8_check64_avx512(v0, v1, t1_hi, t1_lo, t2_hi, lo_nib, kDF, kEF, k02));
+        prev = v1;
+        ptr += 128;
+        rem -= 128;
+        if (((rem & 3968uz) == 0uz) && _mm512_movepi8_mask(v1) == 0) [[unlikely]] {
+            ascii_hint = true;
+        }
+    }
+
+    while (rem >= 64) {
+        const __m512i v0 = _mm512_loadu_si512(ptr);
+        if constexpr (RejectNul) {
+            err = _mm512_or_si512(err, _mm512_movm_epi8(_mm512_cmpeq_epi8_mask(v0, zero)));
+        }
+        if (_mm512_movepi8_mask(v0) == 0) {
+            err = _mm512_or_si512(err, _mm512_subs_epu8(prev, inc_mask));
+        } else {
+            err = _mm512_or_si512(err, utf8_check64_avx512(prev, v0, t1_hi, t1_lo, t2_hi, lo_nib, kDF, kEF, k02));
+        }
+        prev = v0;
+        ptr += 64;
+        rem -= 64;
+    }
+
+    if (rem > 0) {
+        alignas(64) std::uint8_t tail[64];
+        std::memset(tail, RejectNul ? 0x20 : 0x00, 64);
+        std::memcpy(tail, ptr, rem);
+        const __m512i v0 = _mm512_load_si512(tail);
+        if constexpr (RejectNul) {
+            err = _mm512_or_si512(err, _mm512_movm_epi8(_mm512_cmpeq_epi8_mask(v0, zero)));
+        }
+        err = _mm512_or_si512(err, utf8_check64_avx512(prev, v0, t1_hi, t1_lo, t2_hi, lo_nib, kDF, kEF, k02));
+        prev = v0;
+    }
+
+    err = _mm512_or_si512(err, _mm512_subs_epu8(prev, inc_mask));
+    const bool ok = _mm512_test_epi8_mask(err, err) == 0;
+    _mm256_zeroupper();
+    return ok;
+}
+
 __attribute__((target("avx2")))
 void to_lower_hex_avx2(char* dst, const std::uint8_t* src, std::size_t n) noexcept {
     const __m256i lut = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kHexDigitsLut)));
@@ -685,10 +822,15 @@ template <bool RejectNul>
 bool validate_utf8_x86(std::span<const std::uint8_t> data) noexcept {
 #if defined(__clang__) || defined(__GNUC__)
     if (data.size() >= 64) {
+        static const bool has_avx512bw = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx512f") != 0 && __builtin_cpu_supports("avx512bw") != 0;
+        }();
         static const bool has_avx2 = []() noexcept -> bool {
             __builtin_cpu_init();
             return __builtin_cpu_supports("avx2") != 0;
         }();
+        if (has_avx512bw) return validate_utf8_avx512<RejectNul>(data);
         if (has_avx2) return validate_utf8_avx2<RejectNul>(data);
     }
 #endif

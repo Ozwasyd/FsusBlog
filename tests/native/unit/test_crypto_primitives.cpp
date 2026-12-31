@@ -794,6 +794,67 @@ void test_low_level_primitives_and_crypto() {
     check(utf16_length(mixed) == 17 + 4 + 1 + 2 + 5, "SWAR utf16_length surrogate pair");
     std::string bad_utf8 = "abcdefg\xFFhijkl";
     check(!is_valid_utf8(bad_utf8), "SWAR UTF-8 invalid byte rejection");
+    {
+        std::string wide;
+        while (wide.size() < 192) wide += "FsusBlogV3 中文🚀 ";
+        check(is_valid_utf8(wide) && is_valid_utf8_no_nul(wide), "UTF-8 accepts mixed runs across 64-byte blocks");
+        for (std::size_t pos : {std::size_t{63}, std::size_t{64}, std::size_t{65}, std::size_t{127}, std::size_t{128}}) {
+            std::string bad = wide;
+            bad[pos] = static_cast<char>(0xFF);
+            check(!is_valid_utf8(bad) && !is_valid_utf8_no_nul(bad), "UTF-8 rejects invalid bytes at 64-byte boundaries");
+            std::string with_nul(192, 'A');
+            with_nul[pos] = '\0';
+            check(is_valid_utf8(with_nul) && !is_valid_utf8_no_nul(with_nul), "UTF-8 NUL policy holds at 64-byte boundaries");
+        }
+        check(!is_valid_utf8(wide + "\xE4\xB8") && !is_valid_utf8(std::string(62, 'A') + "\xE4\xB8"),
+              "UTF-8 rejects truncated sequences at block ends");
+        check(!is_valid_utf8(std::string(64, 'A') + "\xC0\x80") && !is_valid_utf8(std::string(64, 'A') + "\xED\xA0\x80"),
+              "UTF-8 rejects overlong encodings and UTF-16 surrogates");
+        check(is_valid_utf8(std::string(63, 'A') + "\xE4\xB8\xAD") && is_valid_utf8(std::string(64, 'A') + "\xF0\x9F\x9A\x80"),
+              "UTF-8 accepts multibyte sequences that cross 64-byte boundaries");
+        auto scalar_utf8 = [](std::string_view s, bool reject_nul) {
+            const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
+            std::size_t i = 0;
+            while (i < s.size()) {
+                const std::uint8_t b = p[i];
+                if (b == 0) {
+                    if (reject_nul) return false;
+                    ++i;
+                    continue;
+                }
+                if (b < 0x80) { ++i; continue; }
+                std::size_t need = 0;
+                std::uint32_t cp = 0;
+                if ((b & 0xE0) == 0xC0) { need = 1; cp = b & 0x1F; if (b < 0xC2) return false; }
+                else if ((b & 0xF0) == 0xE0) { need = 2; cp = b & 0x0F; }
+                else if ((b & 0xF8) == 0xF0) { need = 3; cp = b & 0x07; if (b > 0xF4) return false; }
+                else return false;
+                if (i + need >= s.size()) return false;
+                for (std::size_t k = 1; k <= need; ++k) {
+                    if ((p[i + k] & 0xC0) != 0x80) return false;
+                    cp = (cp << 6) | (p[i + k] & 0x3F);
+                }
+                if ((need == 2 && cp < 0x800) || (need == 3 && cp < 0x10000) || cp > 0x10FFFF ||
+                    (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+                i += need + 1;
+            }
+            return true;
+        };
+        std::string sample = wide;
+        for (std::size_t len = 64; len <= sample.size(); len += 17) {
+            std::string_view view(sample.data(), len);
+            check(is_valid_utf8(view) == scalar_utf8(view, false), "UTF-8 SIMD matches scalar on mixed prefixes");
+        }
+        for (std::size_t pos = 0; pos < sample.size(); pos += 3) {
+            for (unsigned value : {0x00u, 0x7Fu, 0x80u, 0xC0u, 0xE0u, 0xF0u, 0xFFu}) {
+                std::string mutated = sample;
+                mutated[pos] = static_cast<char>(value);
+                check(is_valid_utf8(mutated) == scalar_utf8(mutated, false) &&
+                      is_valid_utf8_no_nul(mutated) == scalar_utf8(mutated, true),
+                      "UTF-8 SIMD matches scalar after boundary mutations");
+            }
+        }
+    }
 
     // StripedCounter concurrent stress (8 threads x 50,000 increments)
     StripedCounter sc;
