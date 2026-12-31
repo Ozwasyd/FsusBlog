@@ -1716,12 +1716,12 @@ constexpr KemRejTable kKemRejTbl = build_kem_rej_table();
 #if defined(__x86_64__) || defined(_M_X64)
 __attribute__((target("avx2"), always_inline))
 inline void kem_rej_uniform_sample8_avx2(
-    std::int16_t* dst, std::size_t& filled, const std::uint8_t* buf, std::size_t at) noexcept {
-    const __m128i vunpack = _mm_setr_epi8(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
+    std::int16_t* dst, std::size_t& filled, const std::uint8_t* buf, std::size_t at,
+    __m128i vunpack, __m128i vmask12, __m128i vq) noexcept {
     const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + at));
     const __m128i u = _mm_shuffle_epi8(raw, vunpack);
-    const __m128i c = _mm_and_si128(_mm_blend_epi16(u, _mm_srli_epi16(u, 4), 0xAA), _mm_set1_epi16(0x0FFF));
-    const __m128i ok = _mm_cmpgt_epi16(_mm_set1_epi16(kKemQ), c);
+    const __m128i c = _mm_and_si128(_mm_blend_epi16(u, _mm_srli_epi16(u, 4), 0xAA), vmask12);
+    const __m128i ok = _mm_cmpgt_epi16(vq, c);
     const std::uint8_t m = static_cast<std::uint8_t>(_mm_movemask_epi8(_mm_packs_epi16(ok, ok)) & 0xFF);
     const std::size_t cnt = kKemRejTbl.cnt[m];
     const __m128i compacted = _mm_shuffle_epi8(
@@ -1742,15 +1742,18 @@ __attribute__((target("avx2"), noinline))
 void kem_rej_uniform_avx2(
     std::int16_t* dst, std::size_t& filled,
     const std::uint8_t* buf, std::size_t buflen, std::size_t& pos) noexcept {
+    const __m128i vunpack = _mm_setr_epi8(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
+    const __m128i vmask12 = _mm_set1_epi16(0x0FFF);
+    const __m128i vq = _mm_set1_epi16(kKemQ);
     while (filled < 256 && pos + 28 <= buflen) {
-        kem_rej_uniform_sample8_avx2(dst, filled, buf, pos);
+        kem_rej_uniform_sample8_avx2(dst, filled, buf, pos, vunpack, vmask12, vq);
         pos += 12;
         if (filled >= 256) break;
-        kem_rej_uniform_sample8_avx2(dst, filled, buf, pos);
+        kem_rej_uniform_sample8_avx2(dst, filled, buf, pos, vunpack, vmask12, vq);
         pos += 12;
     }
     while (filled < 256 && pos + 16 <= buflen) {
-        kem_rej_uniform_sample8_avx2(dst, filled, buf, pos);
+        kem_rej_uniform_sample8_avx2(dst, filled, buf, pos, vunpack, vmask12, vq);
         pos += 12;
     }
 }
