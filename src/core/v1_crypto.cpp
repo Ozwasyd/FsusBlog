@@ -233,11 +233,6 @@ inline void sse_undiagonalize(__m128i& r1l, __m128i& r1h,
 }
 
 
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-__attribute__((target("avx2")))
-void blake2b_compress_avx2(std::array<std::uint64_t, 8>& h, const std::uint8_t block[128],
-                           u128 t, bool last) noexcept;
-#endif
 #endif
 #endif
 
@@ -368,12 +363,6 @@ void blake2b_compress(std::array<std::uint64_t, 8>& h, const std::uint8_t block[
         return;
     }
 #endif
-#endif
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-    if (blake2b_x86_has_avx2()) {
-        blake2b_compress_avx2(h, block, t, last);
-        return;
-    }
 #endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
     std::uint64_t m[16];
@@ -604,12 +593,6 @@ inline void blake2b_compress_avx2_inline(std::array<std::uint64_t, 8>& h, const 
     const __m256i h1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&h[4]));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(&h[0]), _mm256_xor_si256(h0, _mm256_xor_si256(r0, r2)));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(&h[4]), _mm256_xor_si256(h1, _mm256_xor_si256(r1, r3)));
-}
-
-__attribute__((target("avx2")))
-void blake2b_compress_avx2(std::array<std::uint64_t, 8>& h, const std::uint8_t block[128],
-                           u128 t, bool last) noexcept {
-    blake2b_compress_avx2_inline(h, block, t, last);
 }
 #endif
 
