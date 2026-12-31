@@ -1139,16 +1139,73 @@ static void base64_encode_blocks_avx2(char* dst, const std::uint8_t* src, std::s
     }
 }
 
+__attribute__((target("avx512f,avx512bw,avx512vbmi")))
+static void base64_encode_blocks_avx512(char* dst, const std::uint8_t* src, std::size_t triplets, bool url_safe) noexcept {
+    // 48 input bytes expand to 64 six-bit indices. The masked load never
+    // reads past the exact 48-byte block, including at a guard-page edge.
+    alignas(64) static constexpr std::uint8_t expand_bytes[64] = {
+        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10,
+        13, 12, 14, 13, 16, 15, 17, 16, 19, 18, 20, 19, 22, 21, 23, 22,
+        25, 24, 26, 25, 28, 27, 29, 28, 31, 30, 32, 31, 34, 33, 35, 34,
+        37, 36, 38, 37, 40, 39, 41, 40, 43, 42, 44, 43, 46, 45, 47, 46};
+    const auto expand = _mm512_load_si512(expand_bytes);
+    const auto mask0 = _mm512_set1_epi32(0x0FC0FC00);
+    const auto mul0 = _mm512_set1_epi32(0x04000040);
+    const auto mask1 = _mm512_set1_epi32(0x003F03F0);
+    const auto mul1 = _mm512_set1_epi32(0x01000010);
+    const auto k51 = _mm512_set1_epi8(51);
+    const auto k26 = _mm512_set1_epi8(26);
+    const auto k13 = _mm512_set1_epi8(13);
+    const auto lut = _mm512_broadcast_i32x4(url_safe
+        ? _mm_setr_epi8(71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -17, 32, 65, 0, 0)
+        : _mm_setr_epi8(71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0));
+    for (std::size_t q = 0; q < triplets; q += 16) {
+        const auto raw = _mm512_maskz_loadu_epi8(0x0000FFFFFFFFFFFFULL, src);
+        const auto in = _mm512_permutexvar_epi8(expand, raw);
+        const auto t0 = _mm512_mulhi_epu16(_mm512_and_si512(in, mask0), mul0);
+        const auto t1 = _mm512_mullo_epi16(_mm512_and_si512(in, mask1), mul1);
+        const auto idx = _mm512_or_si512(t0, t1);
+        const auto res = _mm512_subs_epu8(idx, k51);
+        const auto less = _mm512_cmpgt_epi8_mask(k26, idx);
+        const auto lut_idx = _mm512_or_si512(res, _mm512_maskz_mov_epi8(less, k13));
+        _mm512_storeu_si512(dst, _mm512_add_epi8(idx, _mm512_shuffle_epi8(lut, lut_idx)));
+        src += 48;
+        dst += 64;
+    }
+    _mm256_zeroupper();
+}
+
 void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_triplets, bool url_safe) noexcept {
     std::size_t i = 0;
     // The wide helper consumes exactly 24 bytes per iteration, so an
     // eight-triplet block can bypass the SSE setup and scalar tail entirely.
-    if (full_triplets >= 8 && has_avx2()) {
-        i = full_triplets & ~std::size_t{7};
-        base64_encode_blocks_avx2(dst, src, i, url_safe);
+    if (full_triplets >= 48) {
+        static const bool has_avx512vbmi = []() noexcept -> bool {
+            unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+            if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) &&
+                ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u) {
+                return false;
+            }
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx512f") != 0 &&
+                   __builtin_cpu_supports("avx512bw") != 0 &&
+                   __builtin_cpu_supports("avx512vbmi") != 0;
+        }();
+        if (has_avx512vbmi) {
+            i = full_triplets & ~std::size_t{15};
+            base64_encode_blocks_avx512(dst, src, i, url_safe);
+            if (i == full_triplets) return;
+            src += i * 3;
+            dst += i * 4;
+        }
+    }
+    if (full_triplets - i >= 8 && has_avx2()) {
+        const std::size_t n = (full_triplets - i) & ~std::size_t{7};
+        base64_encode_blocks_avx2(dst, src, n, url_safe);
+        i += n;
         if (i == full_triplets) return;
-        src += i * 3;
-        dst += i * 4;
+        src += n * 3;
+        dst += n * 4;
     }
     const __m128i shuf = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
     const __m128i mask0 = _mm_set1_epi32(0x0FC0FC00);

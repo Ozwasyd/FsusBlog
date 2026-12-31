@@ -578,7 +578,7 @@ void test_low_level_primitives_and_crypto() {
         }
         // Exact-size guarded input and independent scalar alphabet reference
         // across each encoder threshold, with both padding policies.
-        for (std::size_t len = 1; len <= 144; ++len) {
+        for (std::size_t len = 1; len <= 240; ++len) {
             for (bool at_end : {false, true}) {
                 auto* p = middle + (at_end ? page - len : 0);
                 for (std::size_t k = 0; k < len; ++k)
