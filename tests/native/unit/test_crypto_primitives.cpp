@@ -609,7 +609,7 @@ void test_low_level_primitives_and_crypto() {
         }
         // Exercise exact input and output bounds across SIMD block transitions.
         require(page > 128, "Base64 guard page size");
-        for (std::size_t quads = 1; quads <= 32; ++quads) {
+        for (std::size_t quads = 1; quads <= 80; ++quads) {
             const std::size_t in_size = quads * 4;
             const std::size_t out_size = quads * 3;
             const std::string input(in_size, 'A');
@@ -667,6 +667,15 @@ void test_low_level_primitives_and_crypto() {
         auto b64ud = base64url_decode(b64u);
         check(b64ud.has_value() && crypto::fixed_time_equals(*b64ud, sub), "LUT base64url roundtrip");
     }
+    for (std::size_t blen : {192uz, 193uz, 240uz, 255uz, 256uz, 768uz}) {
+        auto sub = std::span<const std::uint8_t>(big.data() + 17, blen);
+        auto b64 = base64_encode(sub, false, true);
+        auto b64d = base64_decode(b64, false, true);
+        check(b64d.has_value() && crypto::fixed_time_equals(*b64d, sub), "AVX-512 Base64 std roundtrip");
+        auto b64u = base64url_encode(sub);
+        auto b64ud = base64url_decode(b64u);
+        check(b64ud.has_value() && crypto::fixed_time_equals(*b64ud, sub), "AVX-512 Base64url roundtrip");
+    }
     // In both 128-bit halves of a wide load, reject the wrong alphabet,
     // embedded padding, high bytes and uppercase in canonical lowercase hex.
     for (std::size_t lane = 0; lane < 65; ++lane) {
@@ -681,6 +690,18 @@ void test_low_level_primitives_and_crypto() {
             value[lane] = c;
             check(!base64_decode(value) && !base64url_decode(value) && !from_hex(value),
                   "Reject invalid Base64 and hex bytes at any offset");
+        }
+    }
+    for (std::size_t lane : {0uz, 63uz, 64uz, 127uz, 128uz, 255uz, 256uz, 319uz}) {
+        std::string value(320, 'a');
+        value[lane] = '+';
+        check(base64_decode(value) && !base64url_decode(value), "Reject standard alphabet in long Base64url");
+        value[lane] = '_';
+        check(base64url_decode(value) && !base64_decode(value), "Reject URL alphabet in long standard Base64");
+        for (char c : {'=', '\x7f', static_cast<char>(0x80), static_cast<char>(0xff)}) {
+            value[lane] = c;
+            check(!base64_decode(value) && !base64url_decode(value),
+                  "Reject invalid Base64 bytes across 64-byte blocks");
         }
     }
     check(!from_hex("zz", false).has_value() && !from_hex("AB", true).has_value(), "LUT from_hex rejects invalid");
@@ -1508,6 +1529,21 @@ void test_phase4_fast_paths_parity() {
             check(base64_decode_into(enc_std, stack_dst, out_len, false, true) &&
                       out_len == n && std::memcmp(stack_dst.data(), sub.data(), n) == 0,
                   "base64_decode_into standard padded parity");
+        }
+        std::vector<std::uint8_t> wide_dst(800);
+        for (std::size_t n : {192uz, 193uz, 240uz, 255uz, 256uz, 768uz}) {
+            std::vector<std::uint8_t> raw(n);
+            for (std::size_t i = 0; i < n; ++i) raw[i] = static_cast<std::uint8_t>(i * 37 + 11);
+            const auto sub = std::span<const std::uint8_t>(raw);
+            const auto enc = base64url_encode(sub);
+            std::size_t out_len = 0;
+            check(base64_decode_into(enc, wide_dst, out_len, true, false) &&
+                      out_len == n && std::memcmp(wide_dst.data(), sub.data(), n) == 0,
+                  "base64_decode_into long url-safe parity");
+            const auto enc_std = base64_encode(sub, false, true);
+            check(base64_decode_into(enc_std, wide_dst, out_len, false, true) &&
+                      out_len == n && std::memcmp(wide_dst.data(), sub.data(), n) == 0,
+                  "base64_decode_into long standard padded parity");
         }
         std::size_t out_len = 999;
         check(!base64_decode_into("AAAA", std::span<std::uint8_t>(stack_dst.data(), 2), out_len, false, true),
