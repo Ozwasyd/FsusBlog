@@ -675,6 +675,9 @@ void test_low_level_primitives_and_crypto() {
         auto b64u = base64url_encode(sub);
         auto b64ud = base64url_decode(b64u);
         check(b64ud.has_value() && crypto::fixed_time_equals(*b64ud, sub), "AVX-512 Base64url roundtrip");
+        auto hx = to_lower_hex(sub);
+        auto hdec = from_hex(hx, true);
+        check(hdec.has_value() && crypto::fixed_time_equals(*hdec, sub), "AVX-512 hex roundtrip");
     }
     // In both 128-bit halves of a wide load, reject the wrong alphabet,
     // embedded padding, high bytes and uppercase in canonical lowercase hex.
@@ -703,6 +706,11 @@ void test_low_level_primitives_and_crypto() {
             check(!base64_decode(value) && !base64url_decode(value),
                   "Reject invalid Base64 bytes across 64-byte blocks");
         }
+        std::string hex(320, 'a');
+        hex[lane] = 'F';
+        check(!from_hex(hex, true) && from_hex(hex, false), "Hex case policy across 64-byte blocks");
+        hex[lane] = 'g';
+        check(!from_hex(hex, false), "Reject invalid hex bytes across 64-byte blocks");
     }
     check(!from_hex("zz", false).has_value() && !from_hex("AB", true).has_value(), "LUT from_hex rejects invalid");
     check(!base64_decode("@@@@").has_value() && !base64url_decode("abc+").has_value(), "LUT base64_decode rejects invalid");

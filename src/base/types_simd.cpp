@@ -1016,6 +1016,33 @@ static bool hex_blocks_avx2(std::uint8_t* dst, const std::uint8_t* src, std::siz
     return true;
 }
 
+__attribute__((target("avx512f,avx512bw")))
+static bool hex_blocks_avx512(std::uint8_t* dst, const std::uint8_t* src, std::size_t n, bool lower_only) noexcept {
+    const auto k0 = _mm512_set1_epi8('0');
+    const auto ka = _mm512_set1_epi8('a');
+    const auto k9 = _mm512_set1_epi8(9);
+    const auto k5 = _mm512_set1_epi8(5);
+    const auto k32 = _mm512_set1_epi8(32);
+    const auto k10 = _mm512_set1_epi8(10);
+    const auto kPack = _mm512_set1_epi16(0x0110);
+    for (std::size_t i = 0; i < n; i += 32) {
+        const auto v = _mm512_loadu_si512(src + 2 * i);
+        const auto d = _mm512_sub_epi8(v, k0);
+        const auto f = _mm512_sub_epi8(lower_only ? v : _mm512_or_si512(v, k32), ka);
+        const auto digit = _mm512_cmpeq_epi8_mask(_mm512_min_epu8(d, k9), d);
+        const auto alpha = _mm512_cmpeq_epi8_mask(_mm512_min_epu8(f, k5), f);
+        if ((digit | alpha) != ~__mmask64{0}) {
+            _mm256_zeroupper();
+            return false;
+        }
+        const auto nib = _mm512_mask_blend_epi8(alpha, d, _mm512_add_epi8(f, k10));
+        const auto words = _mm512_maddubs_epi16(nib, kPack);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm512_cvtepi16_epi8(words));
+    }
+    _mm256_zeroupper();
+    return true;
+}
+
 bool from_hex_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t out_len, bool lower_only) noexcept {
     const __m128i kOff0 = _mm_set1_epi8(static_cast<char>('0' + 128));
     const __m128i kOffa = _mm_set1_epi8(static_cast<char>('a' + 128));
@@ -1028,9 +1055,25 @@ bool from_hex_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t out_l
     const __m128i kPackNib = _mm_set1_epi16(0x0110);
 
     std::size_t i = 0;
-    if (out_len >= 16 && has_avx2()) {
-        i = out_len & ~std::size_t{15};
-        if (!hex_blocks_avx2(dst, src, i, lower_only)) return false;
+    if (out_len >= 32) {
+        static const bool has_avx512bw = []() noexcept -> bool {
+            unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+            if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) &&
+                ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u) {
+                return false;
+            }
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx512f") != 0 && __builtin_cpu_supports("avx512bw") != 0;
+        }();
+        if (has_avx512bw) {
+            i = out_len & ~std::size_t{31};
+            if (!hex_blocks_avx512(dst, src, i, lower_only)) return false;
+        }
+    }
+    if (out_len - i >= 16 && has_avx2()) {
+        const std::size_t n = (out_len - i) & ~std::size_t{15};
+        if (!hex_blocks_avx2(dst + i, src + 2 * i, n, lower_only)) return false;
+        i += n;
     }
     for (; i + 8 <= out_len; i += 8) {
         const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 2));
