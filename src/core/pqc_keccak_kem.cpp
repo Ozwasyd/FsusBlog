@@ -1758,6 +1758,63 @@ void kem_rej_uniform_avx2(
     }
 }
 
+__attribute__((target("avx512f"), always_inline))
+inline __m128i kem_rej_uniform_unpack8_avx512(
+    const std::uint8_t* buf, std::size_t at, __m128i vunpack, __m128i vmask12) noexcept {
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + at));
+    const __m128i u = _mm_shuffle_epi8(raw, vunpack);
+    return _mm_and_si128(_mm_blend_epi16(u, _mm_srli_epi16(u, 4), 0xAA), vmask12);
+}
+
+__attribute__((target("avx512f"), always_inline))
+inline void kem_rej_uniform_sample16_avx512(
+    std::int16_t* dst, std::size_t& filled, const std::uint8_t* buf, std::size_t at,
+    __m128i vunpack, __m128i vmask12, __m512i vq) noexcept {
+    const __m128i c0 = kem_rej_uniform_unpack8_avx512(buf, at, vunpack, vmask12);
+    const __m128i c1 = kem_rej_uniform_unpack8_avx512(buf, at + 12, vunpack, vmask12);
+    const __m256i c16 = _mm256_inserti128_si256(_mm256_castsi128_si256(c0), c1, 1);
+    const __m512i c32 = _mm512_cvtepi16_epi32(c16);
+    const __mmask16 ok = _mm512_cmpgt_epi32_mask(vq, c32);
+    const __m256i packed = _mm512_cvtepi32_epi16(_mm512_maskz_compress_epi32(ok, c32));
+    const std::size_t cnt = static_cast<std::size_t>(std::popcount(static_cast<unsigned>(ok)));
+    if (filled + 16 <= 256) [[likely]] {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + filled), packed);
+        filled += cnt;
+    } else {
+        alignas(32) std::int16_t tmp[16];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), packed);
+        const std::size_t take = std::min(cnt, 256 - filled);
+        for (std::size_t k = 0; k < take; ++k) dst[filled + k] = tmp[k];
+        filled += take;
+    }
+}
+
+__attribute__((target("avx512f"), noinline))
+void kem_rej_uniform_avx512(
+    std::int16_t* dst, std::size_t& filled,
+    const std::uint8_t* buf, std::size_t buflen, std::size_t& pos) noexcept {
+    const __m128i vunpack = _mm_setr_epi8(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
+    const __m128i vmask12 = _mm_set1_epi16(0x0FFF);
+    const __m512i vq = _mm512_set1_epi32(kKemQ);
+    while (filled + 32 <= 256 && pos + 52 <= buflen) {
+        kem_rej_uniform_sample16_avx512(dst, filled, buf, pos, vunpack, vmask12, vq);
+        pos += 24;
+        if (filled + 16 > 256) break;
+        kem_rej_uniform_sample16_avx512(dst, filled, buf, pos, vunpack, vmask12, vq);
+        pos += 24;
+    }
+    while (filled + 16 <= 256 && pos + 28 <= buflen) {
+        kem_rej_uniform_sample16_avx512(dst, filled, buf, pos, vunpack, vmask12, vq);
+        pos += 24;
+    }
+    const __m128i vq8 = _mm_set1_epi16(kKemQ);
+    while (filled < 256 && pos + 16 <= buflen) {
+        kem_rej_uniform_sample8_avx2(dst, filled, buf, pos, vunpack, vmask12, vq8);
+        pos += 12;
+    }
+    _mm256_zeroupper();
+}
+
 __attribute__((target("avx2"), noinline))
 void kem_cbd2_avx2(KemPoly& p, const std::uint8_t* buf) noexcept {
     const __m256i m55 = _mm256_set1_epi8(0x55);
@@ -1823,7 +1880,9 @@ std::size_t kem_rej_uniform(std::int16_t* dst, std::size_t filled, const std::ui
         pos += 12;
     }
 #elif defined(__x86_64__) || defined(_M_X64)
-    if (x86_has_avx2()) [[likely]] {
+    if (x86_has_avx512f()) {
+        kem_rej_uniform_avx512(dst, filled, buf, buflen, pos);
+    } else if (x86_has_avx2()) [[likely]] {
         kem_rej_uniform_avx2(dst, filled, buf, buflen, pos);
     }
 #endif
