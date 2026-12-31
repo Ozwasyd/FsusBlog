@@ -389,6 +389,59 @@ void KeccakSponge::wipe() noexcept {
     finalized_ = false;
 }
 
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+inline void keccak_xor_bytes_sse2(std::uint8_t* dst, const std::uint8_t* src, std::size_t n) noexcept {
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(dst + i));
+        const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), _mm_xor_si128(a, b));
+    }
+    for (; i + 8 <= n; i += 8) {
+        std::uint64_t x = 0, y = 0;
+        std::memcpy(&x, dst + i, 8);
+        std::memcpy(&y, src + i, 8);
+        x ^= y;
+        std::memcpy(dst + i, &x, 8);
+    }
+}
+
+inline void keccak_copy_bytes_sse2(std::uint8_t* dst, const std::uint8_t* src, std::size_t n) noexcept {
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i),
+                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i)));
+    }
+    if (i < n) std::memcpy(dst + i, src + i, n - i);
+}
+
+[[gnu::noinline]] __attribute__((target("avx2")))
+void keccak_xor_bytes_avx2(std::uint8_t* dst, const std::uint8_t* src, std::size_t n) noexcept {
+    std::size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(dst + i));
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_xor_si256(a, b));
+    }
+    if (i < n) keccak_xor_bytes_sse2(dst + i, src + i, n - i);
+}
+
+[[gnu::noinline]] __attribute__((target("avx2")))
+void keccak_copy_bytes_avx2(std::uint8_t* dst, const std::uint8_t* src, std::size_t n) noexcept {
+    std::size_t i = 0;
+    for (; i + 32 <= n; i += 32) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i),
+                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + i)));
+    }
+    if (i < n) keccak_copy_bytes_sse2(dst + i, src + i, n - i);
+}
+
+__attribute__((target("avx2")))
+void keccak_avx2_zeroupper() noexcept {
+    _mm256_zeroupper();
+}
+#endif
+
 void KeccakSponge::absorb(std::span<const std::uint8_t> data) noexcept {
     std::size_t off = 0;
     auto* sb = reinterpret_cast<std::uint8_t*>(state_);
@@ -405,8 +458,8 @@ void KeccakSponge::absorb(std::span<const std::uint8_t> data) noexcept {
     const std::size_t rem_bytes = data.size() - off;
     if (pos_ == 0 && rem_bytes >= rate_) {
         const std::size_t nblocks = rem_bytes / rate_;
-        const std::size_t rate_words = rate_ / 8;
 #if defined(__aarch64__)
+        const std::size_t rate_words = rate_ / 8;
 #if !defined(__ARM_FEATURE_SHA3)
         if (arm64_has_sha3() && (rate_words == 9 || rate_words == 13 || rate_words == 17 || rate_words == 21))
 #else
@@ -418,6 +471,20 @@ void KeccakSponge::absorb(std::span<const std::uint8_t> data) noexcept {
         } else
 #endif
         {
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+            const bool avx2 = x86_has_avx2();
+            for (std::size_t b = 0; b < nblocks; ++b) {
+                if (avx2) {
+                    keccak_xor_bytes_avx2(sb, data.data() + off, rate_);
+                } else {
+                    keccak_xor_bytes_sse2(sb, data.data() + off, rate_);
+                }
+                keccak_f1600(state_);
+                off += rate_;
+            }
+            if (avx2) keccak_avx2_zeroupper();
+#else
+            const std::size_t rate_words = rate_ / 8;
             for (std::size_t b = 0; b < nblocks; ++b) {
                 for (std::size_t w = 0; w < rate_words; ++w) {
                     state_[w] ^= read_u64_le(data.data() + off + w * 8);
@@ -425,6 +492,7 @@ void KeccakSponge::absorb(std::span<const std::uint8_t> data) noexcept {
                 keccak_f1600(state_);
                 off += rate_;
             }
+#endif
         }
     }
     if (off < data.size()) {
@@ -474,16 +542,32 @@ void KeccakSponge::squeeze(std::span<std::uint8_t> out) noexcept {
         }
     }
 #endif
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    const bool avx2 = x86_has_avx2();
+#endif
     while (off < out.size()) {
         if (pos_ == rate_) {
             keccak_f1600(state_);
             pos_ = 0;
         }
         const std::size_t take = std::min(rate_ - pos_, out.size() - off);
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        if (take >= 16 && avx2) {
+            keccak_copy_bytes_avx2(out.data() + off, sb + pos_, take);
+        } else if (take >= 16) {
+            keccak_copy_bytes_sse2(out.data() + off, sb + pos_, take);
+        } else {
+            std::memcpy(out.data() + off, sb + pos_, take);
+        }
+#else
         std::memcpy(out.data() + off, sb + pos_, take);
+#endif
         pos_ += take;
         off += take;
     }
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if (avx2) keccak_avx2_zeroupper();
+#endif
 }
 
 void KeccakSponge::squeeze_blocks(std::uint8_t* out, std::size_t nblocks) noexcept {
@@ -504,14 +588,28 @@ void KeccakSponge::squeeze_blocks(std::uint8_t* out, std::size_t nblocks) noexce
         return;
     }
 #endif
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    const bool avx2 = x86_has_avx2();
+#endif
     for (std::size_t b = 0; b < nblocks; ++b) {
         if (pos_ == rate_) {
             keccak_f1600(state_);
             pos_ = 0;
         }
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        if (avx2) {
+            keccak_copy_bytes_avx2(out + b * rate_, reinterpret_cast<const std::uint8_t*>(state_), rate_);
+        } else {
+            keccak_copy_bytes_sse2(out + b * rate_, reinterpret_cast<const std::uint8_t*>(state_), rate_);
+        }
+#else
         std::memcpy(out + b * rate_, reinterpret_cast<const std::uint8_t*>(state_), rate_);
+#endif
         pos_ = rate_;
     }
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if (avx2) keccak_avx2_zeroupper();
+#endif
 }
 
 namespace {
@@ -789,7 +887,48 @@ void shake128(std::span<const std::uint8_t> data, std::span<std::uint8_t> out) n
     sp.squeeze(out);
 }
 
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+void shake256_fixed_x86(
+    const std::uint8_t* data, std::size_t data_len, std::uint8_t* out, std::size_t out_len) noexcept {
+    alignas(64) std::uint64_t st[25]{};
+    auto* sb = reinterpret_cast<std::uint8_t*>(st);
+    const bool avx2 = x86_has_avx2();
+    std::size_t off = 0;
+    while (off + 136 <= data_len) {
+        if (avx2) keccak_xor_bytes_avx2(sb, data + off, 136);
+        else keccak_xor_bytes_sse2(sb, data + off, 136);
+        keccak_f1600(st);
+        off += 136;
+    }
+    const std::size_t tail = data_len - off;
+    for (std::size_t i = 0; i < tail; ++i) sb[i] ^= data[off + i];
+    sb[tail] ^= 0x1Fu;
+    sb[135] ^= 0x80u;
+    keccak_f1600(st);
+    std::size_t produced = 0;
+    while (produced < out_len) {
+        const std::size_t take = std::min<std::size_t>(136, out_len - produced);
+        if (take >= 16 && avx2) keccak_copy_bytes_avx2(out + produced, sb, take);
+        else if (take >= 16) keccak_copy_bytes_sse2(out + produced, sb, take);
+        else std::memcpy(out + produced, sb, take);
+        produced += take;
+        if (produced < out_len) keccak_f1600(st);
+    }
+    if (avx2) keccak_avx2_zeroupper();
+    sec::secure_zero(st, sizeof(st));
+}
+#endif
+
 void shake256(std::span<const std::uint8_t> data, std::span<std::uint8_t> out) noexcept {
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    // ML-DSA-65 hot sizes: c_tilde, SampleInBall first block, ExpandMask remainder.
+    if ((data.size() == 832 && out.size() == 48) ||
+        (data.size() == 48 && out.size() == 136) ||
+        (data.size() == 66 && out.size() == 640)) {
+        shake256_fixed_x86(data.data(), data.size(), out.data(), out.size());
+        return;
+    }
+#endif
     KeccakSponge sp(136, 0x1Fu);
     sp.absorb(data);
     sp.squeeze(out);
