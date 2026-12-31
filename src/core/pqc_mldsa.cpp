@@ -1438,6 +1438,120 @@ inline void dsa_power2round(std::int32_t a_canon, std::int32_t& a1, std::int32_t
     a0 = a_canon - (a1 << 13);
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+[[gnu::target("avx2")]] inline __m256i dsa_freeze_avx2(__m256i a) noexcept {
+    const __m256i vq = _mm256_set1_epi32(kDsaQ);
+    __m256i r = dsa_reduce32_avx2(a);
+    r = _mm256_add_epi32(r, _mm256_and_si256(_mm256_srai_epi32(r, 31), vq));
+    r = _mm256_sub_epi32(r, vq);
+    return _mm256_add_epi32(r, _mm256_and_si256(_mm256_srai_epi32(r, 31), vq));
+}
+
+[[gnu::target("avx2")]] inline void dsa_power2round8_avx2(__m256i canon, __m256i& a1, __m256i& a0) noexcept {
+    a1 = _mm256_srai_epi32(_mm256_add_epi32(canon, _mm256_set1_epi32((1 << 12) - 1)), 13);
+    a0 = _mm256_sub_epi32(canon, _mm256_slli_epi32(a1, 13));
+}
+
+[[gnu::target("avx2")]] void dsa_poly_add_freeze_power2round_avx2(
+    const std::int32_t t[256], const std::int32_t s2[256],
+    std::int32_t t1[256], std::int32_t t0[256]) noexcept {
+    for (int n = 0; n < 256; n += 16) {
+        __m256i a1_0, a0_0, a1_1, a0_1;
+        dsa_power2round8_avx2(dsa_freeze_avx2(_mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + n)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + n)))), a1_0, a0_0);
+        dsa_power2round8_avx2(dsa_freeze_avx2(_mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + n + 8)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + n + 8)))), a1_1, a0_1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(t1 + n), a1_0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(t0 + n), a0_0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(t1 + n + 8), a1_1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(t0 + n + 8), a0_1);
+    }
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx2")]] [[nodiscard]] bool dsa_poly_add_freeze_power2round_check_avx2(
+    const std::int32_t t[256], const std::int32_t s2[256],
+    std::int32_t t1[256], std::int32_t t1_shifted[256], const std::int32_t t0_expected[256]) noexcept {
+    __m256i bad = _mm256_setzero_si256();
+    for (int n = 0; n < 256; n += 16) {
+        __m256i a1_0, a0_0, a1_1, a0_1;
+        dsa_power2round8_avx2(dsa_freeze_avx2(_mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + n)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + n)))), a1_0, a0_0);
+        dsa_power2round8_avx2(dsa_freeze_avx2(_mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t + n + 8)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(s2 + n + 8)))), a1_1, a0_1);
+        bad = _mm256_or_si256(bad, _mm256_xor_si256(a0_0,
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t0_expected + n))));
+        bad = _mm256_or_si256(bad, _mm256_xor_si256(a0_1,
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t0_expected + n + 8))));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(t1 + n), a1_0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(t1 + n + 8), a1_1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(t1_shifted + n), _mm256_slli_epi32(a1_0, 13));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(t1_shifted + n + 8), _mm256_slli_epi32(a1_1, 13));
+    }
+    const bool mismatch = _mm256_movemask_epi8(bad) != 0;
+    _mm256_zeroupper();
+    return mismatch;
+}
+
+[[gnu::target("avx2")]] void dsa_poly_shl13_avx2(std::int32_t p[256]) noexcept {
+    for (int n = 0; n < 256; n += 16) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + n),
+            _mm256_slli_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + n)), 13));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + n + 8),
+            _mm256_slli_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + n + 8)), 13));
+    }
+    _mm256_zeroupper();
+}
+#endif
+
+void dsa_poly_add_freeze_power2round(
+    const std::int32_t t[256], const std::int32_t s2[256],
+    std::int32_t t1[256], std::int32_t t0[256]) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_poly_add_freeze_power2round_avx2(t, s2, t1, t0);
+        return;
+    }
+#endif
+    for (int n = 0; n < 256; ++n) {
+        const std::int32_t canon = dsa_freeze(t[n] + s2[n]);
+        dsa_power2round(canon, t1[n], t0[n]);
+    }
+}
+
+[[nodiscard]] bool dsa_poly_add_freeze_power2round_check(
+    const std::int32_t t[256], const std::int32_t s2[256],
+    std::int32_t t1[256], std::int32_t t1_shifted[256], const std::int32_t t0_expected[256]) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        return dsa_poly_add_freeze_power2round_check_avx2(t, s2, t1, t1_shifted, t0_expected);
+    }
+#endif
+    bool mismatch = false;
+    for (int n = 0; n < 256; ++n) {
+        const std::int32_t canon = dsa_freeze(t[n] + s2[n]);
+        std::int32_t t0_chk = 0;
+        dsa_power2round(canon, t1[n], t0_chk);
+        mismatch = mismatch || (t0_chk != t0_expected[n]);
+        t1_shifted[n] = t1[n] << 13;
+    }
+    return mismatch;
+}
+
+void dsa_poly_shl13(std::int32_t p[256]) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_poly_shl13_avx2(p);
+        return;
+    }
+#endif
+    for (int n = 0; n < 256; ++n) p[n] <<= 13;
+}
+
 // Constant-time Decompose (FIPS 204 Alg 36, gamma2 = (q-1)/32 = 261888)
 inline void dsa_decompose(std::int32_t a_canon, std::int32_t& a1, std::int32_t& a0) noexcept {
     std::int32_t h = (a_canon + 127) >> 7;
@@ -2920,10 +3034,7 @@ MlDsa65KeyPair ml_dsa_65_keygen_internal(std::span<const std::uint8_t, 32> xi) n
     for (std::size_t i = 0; i < kDsaK; ++i) {
         dsa_polyvec_dot5(t[i], a_hat[i], s1_hat);
         dsa_poly_invntt(t[i]);
-        for (int n = 0; n < 256; ++n) {
-            const std::int32_t canon = dsa_freeze(t[i][n] + s2[i][n]);
-            dsa_power2round(canon, t1[i][n], t0[i][n]);
-        }
+        dsa_poly_add_freeze_power2round(t[i], s2[i], t1[i], t0[i]);
     }
 
     // pk = rho (32) || pack_t1(t1) (6 * 320 = 1920) = 1952 B
@@ -3022,16 +3133,10 @@ bool MlDsa65SigningContext::init_from_sk(std::span<const std::uint8_t, kMlDsa65S
     for (std::size_t i = 0; i < kDsaK; ++i) {
         dsa_polyvec_dot5(t_poly, a_hat_[i], s1_hat_);
         dsa_poly_invntt(t_poly);
-        for (int n = 0; n < 256; ++n) {
-            const std::int32_t canon = dsa_freeze(t_poly[n] + s2_hat_[i][n]);
-            std::int32_t t0_chk = 0;
-            dsa_power2round(canon, t1_poly[n], t0_chk);
-            if (t0_chk != t0_hat_[i][n]) {
-                sec::secure_zero(t_poly, sizeof(t_poly));
-                wipe();
-                return false; // sk consistency failure
-            }
-            t1_2d_hat_[i][n] = t1_poly[n] << 13;
+        if (dsa_poly_add_freeze_power2round_check(t_poly, s2_hat_[i], t1_poly, t1_2d_hat_[i], t0_hat_[i])) {
+            sec::secure_zero(t_poly, sizeof(t_poly));
+            wipe();
+            return false; // sk consistency failure
         }
         dsa_pack_t1(pk_.data() + 32 + i * 320, t1_poly);
         dsa_poly_ntt(t1_2d_hat_[i]);
@@ -3426,7 +3531,7 @@ bool MlDsa65VerifyContext::init_from_pk(std::span<const std::uint8_t, kMlDsa65Pk
     dsa_expand_matrix_a(rho, a_hat_);
     for (std::size_t i = 0; i < kDsaK; ++i) {
         dsa_unpack_t1(t1_2d_hat_[i], pk.data() + 32 + i * 320);
-        for (int n = 0; n < 256; ++n) t1_2d_hat_[i][n] <<= 13;
+        dsa_poly_shl13(t1_2d_hat_[i]);
         dsa_poly_ntt(t1_2d_hat_[i]);
     }
     initialized_ = true;
