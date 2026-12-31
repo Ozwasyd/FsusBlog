@@ -1274,7 +1274,8 @@ inline void dsa_polyvec_dot5_sub_x2(
         const __mmask16 eq_neg = _mm512_cmpeq_epi32_mask(v, vng2);
         const __mmask16 w1_nz = _mm512_cmpneq_epi32_mask(w1, vzero);
         const __mmask16 hb = static_cast<__mmask16>(hi_out | lo_out | (eq_neg & w1_nz));
-        for (int k = 0; k < 16; ++k) out_hints[n + k] = static_cast<std::uint8_t>((hb >> k) & 1u);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out_hints + n),
+                         _mm512_cvtepi32_epi8(_mm512_maskz_mov_epi32(hb, _mm512_set1_epi32(1))));
         weight += static_cast<std::size_t>(std::popcount(static_cast<unsigned>(hb)));
     }
     _mm256_zeroupper();
@@ -1877,8 +1878,88 @@ void dsa_expand_matrix_a(std::span<const std::uint8_t, 32> rho, std::int32_t a_h
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+struct DsaEta4RejTable {
+    alignas(64) std::array<std::array<std::uint8_t, 8>, 256> shuf{};
+    alignas(64) std::array<std::uint8_t, 256> cnt{};
+};
+
+consteval DsaEta4RejTable build_dsa_eta4_rej_table() noexcept {
+    DsaEta4RejTable t{};
+    for (std::size_t m = 0; m < 256; ++m) {
+        std::size_t out_pos = 0;
+        for (std::size_t k = 0; k < 8; ++k) {
+            if ((m >> k) & 1u) t.shuf[m][out_pos++] = static_cast<std::uint8_t>(k);
+        }
+        t.cnt[m] = static_cast<std::uint8_t>(out_pos);
+        for (std::size_t k = out_pos; k < 8; ++k) t.shuf[m][k] = 255u;
+    }
+    return t;
+}
+
+constexpr DsaEta4RejTable kDsaEta4RejTbl = build_dsa_eta4_rej_table();
+
+[[gnu::target("avx2"), gnu::always_inline]] inline void dsa_rej_eta4_sample8_avx2(
+    std::int32_t* dst, std::size_t& filled, __m128i nibbles) noexcept {
+    const __m128i ok = _mm_cmpgt_epi8(_mm_set1_epi8(9), nibbles);
+    const std::uint8_t m = static_cast<std::uint8_t>(_mm_movemask_epi8(ok) & 0xFF);
+    const std::size_t cnt = kDsaEta4RejTbl.cnt[m];
+    const __m128i compacted = _mm_shuffle_epi8(
+        nibbles, _mm_loadl_epi64(reinterpret_cast<const __m128i*>(kDsaEta4RejTbl.shuf[m].data())));
+    const __m128i veta = _mm_set1_epi32(kDsaEta);
+    const __m128i c0 = _mm_sub_epi32(veta, _mm_cvtepu8_epi32(compacted));
+    const __m128i c1 = _mm_sub_epi32(veta, _mm_cvtepu8_epi32(_mm_srli_si128(compacted, 4)));
+    if (filled + 8 <= 256) [[likely]] {
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + filled), c0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + filled + 4), c1);
+        filled += cnt;
+    } else {
+        alignas(16) std::int32_t tmp[8];
+        _mm_store_si128(reinterpret_cast<__m128i*>(tmp), c0);
+        _mm_store_si128(reinterpret_cast<__m128i*>(tmp + 4), c1);
+        const std::size_t take = std::min(cnt, 256 - filled);
+        for (std::size_t k = 0; k < take; ++k) dst[filled + k] = tmp[k];
+        filled += take;
+    }
+}
+
+[[gnu::target("avx2")]] std::size_t dsa_rej_eta4_avx2(
+    std::int32_t* dst, std::size_t filled, const std::uint8_t* buf, std::size_t len) noexcept {
+    std::size_t pos = 0;
+    const __m128i v0f = _mm_set1_epi8(0x0f);
+    while (filled < 256 && pos + 16 <= len) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + pos));
+        const __m128i lo = _mm_and_si128(raw, v0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), v0f);
+        const __m128i n0 = _mm_unpacklo_epi8(lo, hi);
+        const __m128i n1 = _mm_unpackhi_epi8(lo, hi);
+        dsa_rej_eta4_sample8_avx2(dst, filled, n0);
+        if (filled >= 256) break;
+        dsa_rej_eta4_sample8_avx2(dst, filled, _mm_srli_si128(n0, 8));
+        if (filled >= 256) break;
+        dsa_rej_eta4_sample8_avx2(dst, filled, n1);
+        if (filled >= 256) break;
+        dsa_rej_eta4_sample8_avx2(dst, filled, _mm_srli_si128(n1, 8));
+        pos += 16;
+    }
+    _mm256_zeroupper();
+    for (; pos < len && filled < 256; ++pos) {
+        const std::uint32_t t0 = buf[pos] & 0x0Fu;
+        const std::uint32_t t1 = buf[pos] >> 4;
+        if (t0 < 9u) dst[filled++] = 4 - static_cast<std::int32_t>(t0);
+        if (filled < 256 && t1 < 9u) dst[filled++] = 4 - static_cast<std::int32_t>(t1);
+    }
+    return filled;
+}
+#endif
+
 // FIPS 204 Alg 31 RejBoundedPoly for eta = 4 (SHAKE256, nibbles < 9 -> 4 - nibble)
 std::size_t dsa_rej_eta4(std::int32_t* dst, std::size_t filled, const std::uint8_t* buf, std::size_t len) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        return dsa_rej_eta4_avx2(dst, filled, buf, len);
+    }
+#endif
     for (std::size_t pos = 0; pos < len && filled < 256; ++pos) {
         const std::uint32_t t0 = buf[pos] & 0x0Fu;
         const std::uint32_t t1 = buf[pos] >> 4;
@@ -2013,7 +2094,62 @@ void dsa_unpack_t1(std::int32_t p[256], const std::uint8_t* in320) noexcept {
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+[[gnu::target("avx2")]] inline void dsa_pack8_t0_avx2(__m256i p, std::uint8_t* out13) noexcept {
+    const __m256i t = _mm256_and_si256(
+        _mm256_sub_epi32(_mm256_set1_epi32(1 << 12), p), _mm256_set1_epi32(0x1FFF));
+    const __m256i v64_lo = _mm256_set_epi32(0, -1, 0, -1, 0, -1, 0, -1);
+    const __m256i even = _mm256_and_si256(t, v64_lo);
+    const __m256i odd = _mm256_srli_epi64(t, 32);
+    const __m256i p26 = _mm256_or_si256(even, _mm256_slli_epi64(odd, 13));
+    const std::uint64_t a = static_cast<std::uint64_t>(_mm256_extract_epi64(p26, 0));
+    const std::uint64_t b = static_cast<std::uint64_t>(_mm256_extract_epi64(p26, 1));
+    const std::uint64_t c = static_cast<std::uint64_t>(_mm256_extract_epi64(p26, 2));
+    const std::uint64_t d = static_cast<std::uint64_t>(_mm256_extract_epi64(p26, 3));
+    const std::uint64_t lo = a | (b << 26) | (c << 52);
+    const std::uint64_t hi = (c >> 12) | (d << 14);
+    std::memcpy(out13, &lo, 8);
+    const std::uint32_t hi4 = static_cast<std::uint32_t>(hi);
+    std::memcpy(out13 + 8, &hi4, 4);
+    out13[12] = static_cast<std::uint8_t>(hi >> 32);
+}
+
+[[gnu::target("avx2")]] inline __m256i dsa_unpack8_t0_avx2(const std::uint8_t* in13) noexcept {
+    const __m256i vidx = _mm256_setr_epi8(
+        0, 1, 2, 3, 1, 2, 3, 4, 3, 4, 5, 6, 4, 5, 6, 7,
+        6, 7, 8, 9, 8, 9, 10, 11, 9, 10, 11, 12, 11, 12, 13, 14);
+    const __m256i vshift = _mm256_setr_epi32(0, 5, 2, 7, 4, 1, 6, 3);
+    const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in13));
+    const __m256i shuf = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(raw), vidx);
+    const __m256i u = _mm256_and_si256(_mm256_srlv_epi32(shuf, vshift), _mm256_set1_epi32(0x1FFF));
+    return _mm256_sub_epi32(_mm256_set1_epi32(1 << 12), u);
+}
+
+[[gnu::target("avx2")]] void dsa_pack_t0_avx2(std::uint8_t* out416, const std::int32_t p[256]) noexcept {
+    for (std::size_t i = 0; i < 32; ++i) {
+        dsa_pack8_t0_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 8 * i)), out416 + 13 * i);
+    }
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx2")]] void dsa_unpack_t0_avx2(std::int32_t p[256], const std::uint8_t* in416) noexcept {
+    for (std::size_t i = 0; i < 31; ++i) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + 8 * i), dsa_unpack8_t0_avx2(in416 + 13 * i));
+    }
+    alignas(16) std::uint8_t tail[16]{};
+    std::memcpy(tail, in416 + 403, 13);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + 248), dsa_unpack8_t0_avx2(tail));
+    _mm256_zeroupper();
+}
+#endif
+
 void dsa_pack_t0(std::uint8_t* out416, const std::int32_t p[256]) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_pack_t0_avx2(out416, p);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < 32; ++i) {
         std::uint32_t t[8];
         for (std::size_t j = 0; j < 8; ++j) t[j] = static_cast<std::uint32_t>((1 << 12) - p[8 * i + j]);
@@ -2034,6 +2170,12 @@ void dsa_pack_t0(std::uint8_t* out416, const std::int32_t p[256]) noexcept {
 }
 
 void dsa_unpack_t0(std::int32_t p[256], const std::uint8_t* in416) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_unpack_t0_avx2(p, in416);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < 32; ++i) {
         const std::uint8_t* s = in416 + 13 * i;
         std::uint32_t t[8];
