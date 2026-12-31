@@ -159,6 +159,20 @@ void test_low_level_primitives_and_crypto() {
     // Hardware SHA-256 (NIST short + multi-KB streaming)
     auto h = crypto::Sha256::hash("abc");
     check(to_lower_hex(h) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 NIST vector");
+    check(to_lower_hex(crypto::sha1(as_bytes("abc"))) == "a9993e364706816aba3e25717850c26c9cd0d89d",
+          "SHA-1 NIST vector");
+    check(to_lower_hex(crypto::sha1(as_bytes(
+              "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) ==
+              "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+          "SHA-1 NIST 56-byte vector");
+    {
+        const std::string chunk(1000, 'a');
+        std::vector<std::uint8_t> million;
+        million.reserve(1'000'000);
+        for (int i = 0; i < 1000; ++i) million.insert(million.end(), chunk.begin(), chunk.end());
+        check(to_lower_hex(crypto::sha1(million)) == "34aa973cd4c4daa4f61eeb2bdbad27316534016f",
+              "SHA-1 million-'a' NIST vector");
+    }
     std::vector<std::uint8_t> big(8197);
     for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<std::uint8_t>((i * 73 + 19) & 0xFFu);
     crypto::Sha256 st_sha;
