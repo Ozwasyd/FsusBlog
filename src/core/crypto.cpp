@@ -1151,151 +1151,153 @@ namespace {
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
 __attribute__((target("sha,sse4.1")))
-void sha1_compress_shani(std::uint32_t state[5], const std::uint8_t* blk) noexcept {
+void sha1_compress_shani(std::uint32_t state[5], const std::uint8_t* blk, std::size_t nblocks) noexcept {
     const __m128i shuf_mask = _mm_set_epi64x(0x0001020304050607LL, 0x08090a0b0c0d0e0fLL);
     __m128i abcd = _mm_loadu_si128(reinterpret_cast<const __m128i*>(state));
     __m128i e0 = _mm_set_epi32(static_cast<int>(state[4]), 0, 0, 0);
     abcd = _mm_shuffle_epi32(abcd, 0x1B);
 
-    const __m128i abcd_save = abcd;
-    const __m128i e0_save = e0;
+    for (std::size_t b = 0; b < nblocks; ++b, blk += 64) {
+        const __m128i abcd_save = abcd;
+        const __m128i e0_save = e0;
 
-    __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 0)), shuf_mask);
-    __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 16)), shuf_mask);
-    __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 32)), shuf_mask);
-    __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 48)), shuf_mask);
-    __m128i e1;
+        __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 0)), shuf_mask);
+        __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 16)), shuf_mask);
+        __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 32)), shuf_mask);
+        __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(blk + 48)), shuf_mask);
+        __m128i e1;
 
-    e0 = _mm_add_epi32(e0, msg0);
-    e1 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e0, 0);
+        e0 = _mm_add_epi32(e0, msg0);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e0, 0);
 
-    e1 = _mm_sha1nexte_epu32(e1, msg1);
-    e0 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e1, 0);
-    msg0 = _mm_sha1msg1_epu32(msg0, msg1);
+        e1 = _mm_sha1nexte_epu32(e1, msg1);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e1, 0);
+        msg0 = _mm_sha1msg1_epu32(msg0, msg1);
 
-    e0 = _mm_sha1nexte_epu32(e0, msg2);
-    e1 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e0, 0);
-    msg1 = _mm_sha1msg1_epu32(msg1, msg2);
-    msg0 = _mm_xor_si128(msg0, msg2);
+        e0 = _mm_sha1nexte_epu32(e0, msg2);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e0, 0);
+        msg1 = _mm_sha1msg1_epu32(msg1, msg2);
+        msg0 = _mm_xor_si128(msg0, msg2);
 
-    e1 = _mm_sha1nexte_epu32(e1, msg3);
-    e0 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e1, 0);
-    msg2 = _mm_sha1msg1_epu32(msg2, msg3);
-    msg1 = _mm_xor_si128(msg1, msg3);
-    msg0 = _mm_sha1msg2_epu32(msg0, msg3);
+        e1 = _mm_sha1nexte_epu32(e1, msg3);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e1, 0);
+        msg2 = _mm_sha1msg1_epu32(msg2, msg3);
+        msg1 = _mm_xor_si128(msg1, msg3);
+        msg0 = _mm_sha1msg2_epu32(msg0, msg3);
 
-    e0 = _mm_sha1nexte_epu32(e0, msg0);
-    e1 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e0, 0);
-    msg3 = _mm_sha1msg1_epu32(msg3, msg0);
-    msg2 = _mm_xor_si128(msg2, msg0);
-    msg1 = _mm_sha1msg2_epu32(msg1, msg0);
+        e0 = _mm_sha1nexte_epu32(e0, msg0);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e0, 0);
+        msg3 = _mm_sha1msg1_epu32(msg3, msg0);
+        msg2 = _mm_xor_si128(msg2, msg0);
+        msg1 = _mm_sha1msg2_epu32(msg1, msg0);
 
-    e1 = _mm_sha1nexte_epu32(e1, msg1);
-    e0 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e1, 1);
-    msg0 = _mm_sha1msg1_epu32(msg0, msg1);
-    msg3 = _mm_xor_si128(msg3, msg1);
-    msg2 = _mm_sha1msg2_epu32(msg2, msg1);
+        e1 = _mm_sha1nexte_epu32(e1, msg1);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e1, 1);
+        msg0 = _mm_sha1msg1_epu32(msg0, msg1);
+        msg3 = _mm_xor_si128(msg3, msg1);
+        msg2 = _mm_sha1msg2_epu32(msg2, msg1);
 
-    e0 = _mm_sha1nexte_epu32(e0, msg2);
-    e1 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e0, 1);
-    msg1 = _mm_sha1msg1_epu32(msg1, msg2);
-    msg0 = _mm_xor_si128(msg0, msg2);
-    msg3 = _mm_sha1msg2_epu32(msg3, msg2);
+        e0 = _mm_sha1nexte_epu32(e0, msg2);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e0, 1);
+        msg1 = _mm_sha1msg1_epu32(msg1, msg2);
+        msg0 = _mm_xor_si128(msg0, msg2);
+        msg3 = _mm_sha1msg2_epu32(msg3, msg2);
 
-    e1 = _mm_sha1nexte_epu32(e1, msg3);
-    e0 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e1, 1);
-    msg2 = _mm_sha1msg1_epu32(msg2, msg3);
-    msg1 = _mm_xor_si128(msg1, msg3);
-    msg0 = _mm_sha1msg2_epu32(msg0, msg3);
+        e1 = _mm_sha1nexte_epu32(e1, msg3);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e1, 1);
+        msg2 = _mm_sha1msg1_epu32(msg2, msg3);
+        msg1 = _mm_xor_si128(msg1, msg3);
+        msg0 = _mm_sha1msg2_epu32(msg0, msg3);
 
-    e0 = _mm_sha1nexte_epu32(e0, msg0);
-    e1 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e0, 1);
-    msg3 = _mm_sha1msg1_epu32(msg3, msg0);
-    msg2 = _mm_xor_si128(msg2, msg0);
-    msg1 = _mm_sha1msg2_epu32(msg1, msg0);
+        e0 = _mm_sha1nexte_epu32(e0, msg0);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e0, 1);
+        msg3 = _mm_sha1msg1_epu32(msg3, msg0);
+        msg2 = _mm_xor_si128(msg2, msg0);
+        msg1 = _mm_sha1msg2_epu32(msg1, msg0);
 
-    e1 = _mm_sha1nexte_epu32(e1, msg1);
-    e0 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e1, 1);
-    msg0 = _mm_sha1msg1_epu32(msg0, msg1);
-    msg3 = _mm_xor_si128(msg3, msg1);
-    msg2 = _mm_sha1msg2_epu32(msg2, msg1);
+        e1 = _mm_sha1nexte_epu32(e1, msg1);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e1, 1);
+        msg0 = _mm_sha1msg1_epu32(msg0, msg1);
+        msg3 = _mm_xor_si128(msg3, msg1);
+        msg2 = _mm_sha1msg2_epu32(msg2, msg1);
 
-    e0 = _mm_sha1nexte_epu32(e0, msg2);
-    e1 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e0, 2);
-    msg1 = _mm_sha1msg1_epu32(msg1, msg2);
-    msg0 = _mm_xor_si128(msg0, msg2);
-    msg3 = _mm_sha1msg2_epu32(msg3, msg2);
+        e0 = _mm_sha1nexte_epu32(e0, msg2);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e0, 2);
+        msg1 = _mm_sha1msg1_epu32(msg1, msg2);
+        msg0 = _mm_xor_si128(msg0, msg2);
+        msg3 = _mm_sha1msg2_epu32(msg3, msg2);
 
-    e1 = _mm_sha1nexte_epu32(e1, msg3);
-    e0 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e1, 2);
-    msg2 = _mm_sha1msg1_epu32(msg2, msg3);
-    msg1 = _mm_xor_si128(msg1, msg3);
-    msg0 = _mm_sha1msg2_epu32(msg0, msg3);
+        e1 = _mm_sha1nexte_epu32(e1, msg3);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e1, 2);
+        msg2 = _mm_sha1msg1_epu32(msg2, msg3);
+        msg1 = _mm_xor_si128(msg1, msg3);
+        msg0 = _mm_sha1msg2_epu32(msg0, msg3);
 
-    e0 = _mm_sha1nexte_epu32(e0, msg0);
-    e1 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e0, 2);
-    msg3 = _mm_sha1msg1_epu32(msg3, msg0);
-    msg2 = _mm_xor_si128(msg2, msg0);
-    msg1 = _mm_sha1msg2_epu32(msg1, msg0);
+        e0 = _mm_sha1nexte_epu32(e0, msg0);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e0, 2);
+        msg3 = _mm_sha1msg1_epu32(msg3, msg0);
+        msg2 = _mm_xor_si128(msg2, msg0);
+        msg1 = _mm_sha1msg2_epu32(msg1, msg0);
 
-    e1 = _mm_sha1nexte_epu32(e1, msg1);
-    e0 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e1, 2);
-    msg0 = _mm_sha1msg1_epu32(msg0, msg1);
-    msg3 = _mm_xor_si128(msg3, msg1);
-    msg2 = _mm_sha1msg2_epu32(msg2, msg1);
+        e1 = _mm_sha1nexte_epu32(e1, msg1);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e1, 2);
+        msg0 = _mm_sha1msg1_epu32(msg0, msg1);
+        msg3 = _mm_xor_si128(msg3, msg1);
+        msg2 = _mm_sha1msg2_epu32(msg2, msg1);
 
-    e0 = _mm_sha1nexte_epu32(e0, msg2);
-    e1 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e0, 2);
-    msg1 = _mm_sha1msg1_epu32(msg1, msg2);
-    msg0 = _mm_xor_si128(msg0, msg2);
-    msg3 = _mm_sha1msg2_epu32(msg3, msg2);
+        e0 = _mm_sha1nexte_epu32(e0, msg2);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e0, 2);
+        msg1 = _mm_sha1msg1_epu32(msg1, msg2);
+        msg0 = _mm_xor_si128(msg0, msg2);
+        msg3 = _mm_sha1msg2_epu32(msg3, msg2);
 
-    e1 = _mm_sha1nexte_epu32(e1, msg3);
-    e0 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e1, 3);
-    msg2 = _mm_sha1msg1_epu32(msg2, msg3);
-    msg1 = _mm_xor_si128(msg1, msg3);
-    msg0 = _mm_sha1msg2_epu32(msg0, msg3);
+        e1 = _mm_sha1nexte_epu32(e1, msg3);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e1, 3);
+        msg2 = _mm_sha1msg1_epu32(msg2, msg3);
+        msg1 = _mm_xor_si128(msg1, msg3);
+        msg0 = _mm_sha1msg2_epu32(msg0, msg3);
 
-    e0 = _mm_sha1nexte_epu32(e0, msg0);
-    e1 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e0, 3);
-    msg3 = _mm_sha1msg1_epu32(msg3, msg0);
-    msg2 = _mm_xor_si128(msg2, msg0);
-    msg1 = _mm_sha1msg2_epu32(msg1, msg0);
+        e0 = _mm_sha1nexte_epu32(e0, msg0);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e0, 3);
+        msg3 = _mm_sha1msg1_epu32(msg3, msg0);
+        msg2 = _mm_xor_si128(msg2, msg0);
+        msg1 = _mm_sha1msg2_epu32(msg1, msg0);
 
-    e1 = _mm_sha1nexte_epu32(e1, msg1);
-    e0 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e1, 3);
-    msg3 = _mm_xor_si128(msg3, msg1);
-    msg2 = _mm_sha1msg2_epu32(msg2, msg1);
+        e1 = _mm_sha1nexte_epu32(e1, msg1);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e1, 3);
+        msg3 = _mm_xor_si128(msg3, msg1);
+        msg2 = _mm_sha1msg2_epu32(msg2, msg1);
 
-    e0 = _mm_sha1nexte_epu32(e0, msg2);
-    e1 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e0, 3);
-    msg3 = _mm_sha1msg2_epu32(msg3, msg2);
+        e0 = _mm_sha1nexte_epu32(e0, msg2);
+        e1 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e0, 3);
+        msg3 = _mm_sha1msg2_epu32(msg3, msg2);
 
-    e1 = _mm_sha1nexte_epu32(e1, msg3);
-    e0 = abcd;
-    abcd = _mm_sha1rnds4_epu32(abcd, e1, 3);
+        e1 = _mm_sha1nexte_epu32(e1, msg3);
+        e0 = abcd;
+        abcd = _mm_sha1rnds4_epu32(abcd, e1, 3);
 
-    abcd = _mm_add_epi32(abcd, abcd_save);
-    e0 = _mm_sha1nexte_epu32(e0, e0_save);
+        abcd = _mm_add_epi32(abcd, abcd_save);
+        e0 = _mm_sha1nexte_epu32(e0, e0_save);
+    }
     abcd = _mm_shuffle_epi32(abcd, 0x1B);
     _mm_storeu_si128(reinterpret_cast<__m128i*>(state), abcd);
     state[4] = static_cast<std::uint32_t>(_mm_extract_epi32(e0, 3));
@@ -1308,7 +1310,8 @@ struct Sha1State {
     std::size_t buf_len = 0;
     std::uint64_t total_bytes = 0;
 
-    void compress(const std::uint8_t* blk) noexcept {
+    void compress_blocks(const std::uint8_t* blk, std::size_t nblocks) noexcept {
+        if (nblocks == 0) return;
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
         static const bool has_shani = []() noexcept -> bool {
             __builtin_cpu_init();
@@ -1316,8 +1319,22 @@ struct Sha1State {
         }();
         if (has_shani) {
             std::uint32_t state[5] = {h0, h1, h2, h3, h4};
-            sha1_compress_shani(state, blk);
+            sha1_compress_shani(state, blk, nblocks);
             h0 = state[0]; h1 = state[1]; h2 = state[2]; h3 = state[3]; h4 = state[4];
+            return;
+        }
+#endif
+        for (std::size_t b = 0; b < nblocks; ++b, blk += 64) compress(blk);
+    }
+
+    void compress(const std::uint8_t* blk) noexcept {
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+        static const bool has_shani = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+        }();
+        if (has_shani) {
+            compress_blocks(blk, 1);
             return;
         }
 #endif
@@ -1352,10 +1369,11 @@ struct Sha1State {
                 buf_len = 0;
             }
         }
-        while (len >= 64) {
-            compress(p);
-            p += 64;
-            len -= 64;
+        if (len >= 64) {
+            const std::size_t nblocks = len / 64;
+            compress_blocks(p, nblocks);
+            p += nblocks * 64;
+            len -= nblocks * 64;
         }
         if (len > 0) {
             std::memcpy(buf.data(), p, len);
