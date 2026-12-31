@@ -1283,6 +1283,27 @@ int extend_match_avx2(const std::uint8_t* a, const std::uint8_t* b, int limit) n
     }
     return i;
 }
+
+__attribute__((target("avx512f,avx512bw")))
+int extend_match_avx512(const std::uint8_t* a, const std::uint8_t* b, int limit) noexcept {
+    int i = 8;
+    while (i + 64 <= limit) {
+        const auto eq = _mm512_cmpeq_epi8_mask(
+            _mm512_loadu_si512(a + i), _mm512_loadu_si512(b + i));
+        if (eq != ~0ULL) {
+            _mm256_zeroupper();
+            return i + std::countr_zero(~static_cast<std::uint64_t>(eq));
+        }
+        i += 64;
+    }
+    _mm256_zeroupper();
+    if (i + 32 <= limit) {
+        const auto eq = _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+                                          _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
+        i += std::countr_zero(~static_cast<unsigned>(_mm256_movemask_epi8(eq)));
+    }
+    return i;
+}
 #endif
 
 template<bool FastLevel, class EmitLiteral, class EmitMatch>
@@ -1379,7 +1400,10 @@ template<bool FastLevel, class EmitLiteral, class EmitMatch>
         }
 #elif defined(__SSE2__)
 #if defined(__x86_64__)
-        if (max_len >= 40 && __builtin_cpu_supports("avx2")) {
+        if (max_len >= 40 && __builtin_cpu_supports("avx512bw")) {
+            l = extend_match_avx512(pcur, ppos, max_len);
+            if (l == max_len || pcur[l] != ppos[l]) return l;
+        } else if (max_len >= 40 && __builtin_cpu_supports("avx2")) {
             l = extend_match_avx2(pcur, ppos, max_len);
             if (l == max_len || pcur[l] != ppos[l]) return l;
         }
