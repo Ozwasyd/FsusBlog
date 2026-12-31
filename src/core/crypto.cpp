@@ -88,6 +88,9 @@ extern "C" void fsus_aes128_gcm_open_16way_arm64(
 extern "C" void fsus_fe25519_mul_adx(std::uint64_t out[4], const std::uint64_t a[4], const std::uint64_t b[4]) noexcept;
 extern "C" void fsus_fe25519_sq_adx(std::uint64_t out[4], const std::uint64_t a[4]) noexcept;
 extern "C" void fsus_fe25519_sqn_adx(std::uint64_t out[4], const std::uint64_t a[4], std::uint64_t count) noexcept;
+extern "C" void fsus_x25519_ladder_adx(
+    std::uint64_t x2_out[4], std::uint64_t z2_out[4],
+    const std::uint8_t scalar[32], const std::uint64_t x1[4]) noexcept;
 extern "C" std::int64_t fsus_safegcd_divsteps62_x86(
     std::int64_t zeta, std::uint64_t f0, std::uint64_t g0, std::int64_t out_uvqr[4]) noexcept;
 extern "C" std::int64_t fsus_safegcd_divsteps62_vt_x86(
@@ -12122,59 +12125,6 @@ bool ed25519_verify(
 // ============================================================================
 namespace {
 
-#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
-// Wave 20C-2: Fused target("bmi2,adx") constant-time X25519 Montgomery ladder (eliminates 2,295 ABI calls!)
-[[gnu::noinline]] __attribute__((target("bmi2,adx")))
-void x25519_ladder_bmi2(
-    Fe25519& x2,
-    Fe25519& z2,
-    std::span<const std::uint8_t, 32> scalar_in,
-    const Fe25519& x1) noexcept {
-    std::array<std::uint8_t, 32> k{};
-    std::memcpy(k.data(), scalar_in.data(), 32);
-    k[0] &= 248u;
-    k[31] &= 127u;
-    k[31] |= 64u;
-
-    x2 = kFeOne;
-    z2 = kFeZero;
-    Fe25519 x3 = x1;
-    Fe25519 z3 = kFeOne;
-
-    std::uint64_t swap = 0;
-    Fe25519 a{}, aa{}, b{}, bb{}, e{}, c{}, d{}, da{}, cb{}, t0{}, t1{};
-    for (int t = 254; t >= 0; --t) {
-        const std::uint64_t kt = (k[static_cast<std::size_t>(t >> 3)] >> (t & 7)) & 1u;
-        swap ^= kt;
-        fe_cswap(x2, x3, swap);
-        fe_cswap(z2, z3, swap);
-        swap = kt;
-
-        fe_add_nc(a, x2, z2);
-        fe_sq_inline(aa, a);
-        fe_sub_nc(b, x2, z2);
-        fe_sq_inline(bb, b);
-        fe_sub_nc(e, aa, bb);
-        fe_add_nc(c, x3, z3);
-        fe_sub_nc(d, x3, z3);
-        fe_mul_inline(da, d, a);
-        fe_mul_inline(cb, c, b);
-        fe_add_nc(t0, da, cb);
-        fe_sq_inline(x3, t0);
-        fe_sub_nc(t1, da, cb);
-        fe_sq_inline(t1, t1);
-        fe_mul_inline(z3, x1, t1);
-        fe_mul_inline(x2, aa, bb);
-        fe_mul_a24(t0, e);
-        fe_add_nc(t0, aa, t0);
-        fe_mul_inline(z2, e, t0);
-    }
-    fe_cswap(x2, x3, swap);
-    fe_cswap(z2, z3, swap);
-    sec::secure_zero(k);
-}
-#endif
-
 std::array<std::uint8_t, 32> x25519_scalarmult(
     std::span<const std::uint8_t, 32> scalar_in,
     std::span<const std::uint8_t, 32> u_in) noexcept {
@@ -12185,7 +12135,7 @@ std::array<std::uint8_t, 32> x25519_scalarmult(
 #else
 #if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
     if (rsa_x86_has_bmi2_adx()) [[likely]] {
-        x25519_ladder_bmi2(x2, z2, scalar_in, x1);
+        fsus_x25519_ladder_adx(x2.data(), z2.data(), scalar_in.data(), x1.data());
     } else
 #endif
     {

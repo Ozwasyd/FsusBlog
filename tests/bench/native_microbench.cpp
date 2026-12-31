@@ -1518,6 +1518,21 @@ void run_microbenchmarks() {
     const double ed_vfy_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * sign_count);
     std::cout << std::format("  Ed25519 verify (384 B)      : {:8.3f} ms/op\n", ed_vfy_ms);
 
+    std::array<std::uint8_t, 32> x_priv{};
+    std::array<std::uint8_t, 32> x_peer{};
+    x_priv.fill(0x42);
+    x_peer.fill(0x24);
+    x_peer[0] = 9;
+    constexpr int x25519_count = 256;
+    t0 = monotonic_ns();
+    for (int i = 0; i < x25519_count; ++i) {
+        x_priv[1] = static_cast<std::uint8_t>(i);
+        const auto shared = crypto::x25519_shared_secret(x_priv, x_peer);
+        sink = static_cast<std::uint8_t>(sink ^ (shared ? (*shared)[0] : 0));
+    }
+    const double x25519_us = static_cast<double>(monotonic_ns() - t0) / (1e3 * x25519_count);
+    std::cout << std::format("  X25519 shared secret        : {:8.3f} us/op\n", x25519_us);
+
     std::array<std::uint8_t, 64> rsa_bytes;
     rsa_bytes.fill(0xdb);
     const auto rsa_modulus = v1_crypto::BigUint::from_be_bytes(rsa_bytes);
