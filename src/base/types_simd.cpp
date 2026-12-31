@@ -4,6 +4,7 @@ module;
 #include <arm_neon.h>
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
 #include <immintrin.h>
+#include <cpuid.h>
 #endif
 
 module fsus.types;
@@ -823,6 +824,11 @@ bool validate_utf8_x86(std::span<const std::uint8_t> data) noexcept {
 #if defined(__clang__) || defined(__GNUC__)
     if (data.size() >= 64) {
         static const bool has_avx512bw = []() noexcept -> bool {
+            unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+            if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) &&
+                ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u) {
+                return false;
+            }
             __builtin_cpu_init();
             return __builtin_cpu_supports("avx512f") != 0 && __builtin_cpu_supports("avx512bw") != 0;
         }();
