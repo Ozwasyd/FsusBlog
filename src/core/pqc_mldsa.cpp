@@ -2042,7 +2042,52 @@ void dsa_unpack_t0(std::int32_t p[256], const std::uint8_t* in416) noexcept {
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+[[gnu::target("avx2")]] void dsa_pack_eta4_avx2(std::uint8_t* out128, const std::int32_t p[256]) noexcept {
+    const __m256i veta = _mm256_set1_epi32(kDsaEta);
+    for (std::size_t i = 0; i < 16; ++i) {
+        const __m256i a = _mm256_sub_epi32(veta, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16 * i)));
+        const __m256i b = _mm256_sub_epi32(veta, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 16 * i + 8)));
+        const __m128i packed16 = _mm_packus_epi32(_mm256_castsi256_si128(a), _mm256_extracti128_si256(a, 1));
+        const __m128i packed16b = _mm_packus_epi32(_mm256_castsi256_si128(b), _mm256_extracti128_si256(b, 1));
+        const __m128i bytes = _mm_packus_epi16(packed16, packed16b);
+        const __m128i even = _mm_and_si128(bytes, _mm_set1_epi16(0x00ff));
+        const __m128i odd = _mm_slli_epi16(_mm_srli_epi16(bytes, 8), 4);
+        const __m128i nibbles = _mm_packus_epi16(_mm_or_si128(even, odd), _mm_setzero_si128());
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out128 + 8 * i), nibbles);
+    }
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx2")]] void dsa_unpack_eta4_avx2(std::int32_t p[256], const std::uint8_t* in128) noexcept {
+    const __m128i v0f = _mm_set1_epi8(0x0f);
+    const __m256i veta = _mm256_set1_epi32(kDsaEta);
+    for (std::size_t i = 0; i < 8; ++i) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in128 + 16 * i));
+        const __m128i lo = _mm_and_si128(raw, v0f);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), v0f);
+        const __m128i n0 = _mm_unpacklo_epi8(lo, hi);
+        const __m128i n1 = _mm_unpackhi_epi8(lo, hi);
+        const __m256i c0 = _mm256_sub_epi32(veta, _mm256_cvtepu8_epi32(n0));
+        const __m256i c1 = _mm256_sub_epi32(veta, _mm256_cvtepu8_epi32(_mm_srli_si128(n0, 8)));
+        const __m256i c2 = _mm256_sub_epi32(veta, _mm256_cvtepu8_epi32(n1));
+        const __m256i c3 = _mm256_sub_epi32(veta, _mm256_cvtepu8_epi32(_mm_srli_si128(n1, 8)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + 32 * i + 0), c0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + 32 * i + 8), c1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + 32 * i + 16), c2);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + 32 * i + 24), c3);
+    }
+    _mm256_zeroupper();
+}
+#endif
+
 void dsa_pack_eta4(std::uint8_t* out128, const std::int32_t p[256]) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_pack_eta4_avx2(out128, p);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < 128; ++i) {
         const std::uint8_t t0 = static_cast<std::uint8_t>(kDsaEta - p[2 * i + 0]);
         const std::uint8_t t1 = static_cast<std::uint8_t>(kDsaEta - p[2 * i + 1]);
@@ -2051,6 +2096,12 @@ void dsa_pack_eta4(std::uint8_t* out128, const std::int32_t p[256]) noexcept {
 }
 
 void dsa_unpack_eta4(std::int32_t p[256], const std::uint8_t* in128) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_unpack_eta4_avx2(p, in128);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < 128; ++i) {
         p[2 * i + 0] = kDsaEta - static_cast<std::int32_t>(in128[i] & 0x0Fu);
         p[2 * i + 1] = kDsaEta - static_cast<std::int32_t>(in128[i] >> 4);
