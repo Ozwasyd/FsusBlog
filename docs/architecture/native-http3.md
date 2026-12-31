@@ -59,7 +59,7 @@
 ### 1.3 QPACK & HTTP/3 Framing (`fsus.http3.*`)
 
 - **Stateless QPACK (RFC 9204)**:
-  - QPACK shares the x86_64 AVX2 header-value scanner with HPACK for runs of at least 32 bytes. The SIMD and scalar paths permit horizontal tab and reject all other C0 controls and DEL.
+  - QPACK shares the x86_64 header-value scanner with HPACK: AVX-512BW 64-byte blocks from 128 bytes on Intel hosts that expose that feature, otherwise AVX2 for runs of at least 32 bytes. AMD hosts keep the AVX2 scanner. The SIMD and scalar paths permit horizontal tab and reject all other C0 controls and DEL.
   - Full 99-entry RFC 9204 Appendix A static table, shared compile-time Huffman decoder from `fsus.http2.hpack`, and **zero dynamic table** (`SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0`, `SETTINGS_QPACK_BLOCKED_STREAMS = 0`) for **zero cross-stream head-of-line blocking**. Reused QPACK decode slots and recycled stream `Request` objects keep identical field bytes, including Huffman-decoded literals. Parsed cookies and query maps stay in place when the coalesced `Cookie` bytes and raw query bytes are unchanged, and they are dropped or rebuilt when those fields are absent or different.
   - Bounds: `MaxBlockBytes = 32 KiB`, `MaxHeaderListBytes = 32 KiB`, `MaxFields = 96`.
   - Pre-encoded static FsusBlog security header block matching HTTP/1.1 and HTTP/2 parity.

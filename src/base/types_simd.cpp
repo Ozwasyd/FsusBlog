@@ -18,8 +18,53 @@ const bool kX86FindCrAvx2 = has_avx2();
 
 bool crlf_use_avx2() noexcept { return kX86FindCrAvx2; }
 
+static bool valid_text_use_avx512() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) &&
+            ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u) {
+            return false;
+        }
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") != 0 && __builtin_cpu_supports("avx512bw") != 0;
+    }();
+    return enabled;
+}
+
+__attribute__((target("avx512f,avx512bw")))
+static bool valid_text_avx512(std::string_view text, ByteRule rule) noexcept {
+    const auto limit = _mm512_set1_epi8(rule == ByteRule::Path ? 0x20 : 0x1f);
+    const auto del = _mm512_set1_epi8(0x7f);
+    const auto tab = _mm512_set1_epi8('\t');
+    const auto hash = _mm512_set1_epi8('#');
+    while (text.size() >= 64) {
+        const auto v = _mm512_loadu_si512(text.data());
+        auto bad = _mm512_cmpeq_epi8_mask(_mm512_max_epu8(v, limit), limit) | _mm512_cmpeq_epi8_mask(v, del);
+        if (rule == ByteRule::FieldValue) bad &= ~_mm512_cmpeq_epi8_mask(v, tab);
+        if (rule == ByteRule::Path) bad |= _mm512_cmpeq_epi8_mask(v, hash);
+        if (bad) {
+            _mm256_zeroupper();
+            return false;
+        }
+        text.remove_prefix(64);
+    }
+    for (unsigned char c : text) {
+        if (c == 0x7f || (c < 0x20 && !(rule == ByteRule::FieldValue && c == '\t'))) {
+            _mm256_zeroupper();
+            return false;
+        }
+        if (rule == ByteRule::Path && (c == ' ' || c == '#')) {
+            _mm256_zeroupper();
+            return false;
+        }
+    }
+    _mm256_zeroupper();
+    return true;
+}
+
 __attribute__((target("avx2")))
 bool valid_text_avx2(std::string_view text, ByteRule rule) noexcept {
+    if (text.size() >= 128 && valid_text_use_avx512()) return valid_text_avx512(text, rule);
     const auto limit = _mm256_set1_epi8(rule == ByteRule::Path ? 0x20 : 0x1f);
     const auto del = _mm256_set1_epi8(0x7f);
     while (text.size() >= 32) {
