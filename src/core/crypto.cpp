@@ -95,6 +95,10 @@ extern "C" std::int64_t fsus_safegcd_divsteps62_x86(
     std::int64_t zeta, std::uint64_t f0, std::uint64_t g0, std::int64_t out_uvqr[4]) noexcept;
 extern "C" std::int64_t fsus_safegcd_divsteps62_vt_x86(
     std::int64_t zeta, std::uint64_t f0, std::uint64_t g0, std::int64_t out_uvqr[4]) noexcept;
+extern "C" void fsus_safegcd_update_fg62_x86(std::int64_t f[5], std::int64_t g[5], const std::int64_t t[4]) noexcept;
+extern "C" void fsus_safegcd_update_de62_x86(
+    std::int64_t d[5], std::int64_t e[5], const std::int64_t t[4],
+    const std::int64_t mod[5], std::uint64_t inv62) noexcept;
 extern "C" void fsus_p256_mont_mul_adx(
     std::uint64_t out[4], const std::uint64_t a[4], const std::uint64_t b[4]) noexcept;
 extern "C" void fsus_p256_mont_sqr_adx(
@@ -8813,6 +8817,9 @@ constexpr std::uint64_t kInv62P25519 = 0x39435e50d79435e5ULL;
 }
 
 inline void safegcd_update_fg62(S62& f, S62& g, const std::int64_t t[4]) noexcept {
+#if defined(__x86_64__)
+    fsus_safegcd_update_fg62_x86(f.data(), g.data(), t);
+#else
     __extension__ using i128 = __int128;
     const std::int64_t u = t[0], v = t[1], q = t[2], r = t[3];
     i128 cf = i128(u) * f[0] + i128(v) * g[0];
@@ -8829,9 +8836,13 @@ inline void safegcd_update_fg62(S62& f, S62& g, const std::int64_t t[4]) noexcep
     }
     f[4] = static_cast<std::int64_t>(cf);
     g[4] = static_cast<std::int64_t>(cg);
+#endif
 }
 
 inline void safegcd_update_de62(S62& d, S62& e, const std::int64_t t[4], const S62& mod, std::uint64_t inv62) noexcept {
+#if defined(__x86_64__)
+    fsus_safegcd_update_de62_x86(d.data(), e.data(), t, mod.data(), inv62);
+#else
     __extension__ using i128 = __int128;
     const std::int64_t u = t[0], v = t[1], q = t[2], r = t[3];
     const std::int64_t sd = d[4] >> 63;
@@ -8862,6 +8873,7 @@ inline void safegcd_update_de62(S62& d, S62& e, const std::int64_t t[4], const S
     }
     d[4] = static_cast<std::int64_t>(cd);
     e[4] = static_cast<std::int64_t>(ce);
+#endif
 }
 
 [[nodiscard]] inline U256 safegcd_normalize_d(S62 d, std::int64_t f4, const S62& mod) noexcept {
