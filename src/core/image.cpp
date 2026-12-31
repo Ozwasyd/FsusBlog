@@ -2637,7 +2637,7 @@ using JpegSimdRow = __m128i;
 #endif
 
 template <bool Is420>
-[[gnu::noinline, nodiscard]] Jpeg444Status decode_jpeg_fast_simd(
+__attribute__((aligned(64))) [[gnu::noinline, nodiscard]] Jpeg444Status decode_jpeg_fast_simd(
     const std::uint8_t* bdata, const std::uint8_t* bend, std::size_t& pos,
     int width, int height, int restart_interval, std::uint8_t* pixels,
     const JpegDcHuffTable* const dc_h[3],
@@ -3895,7 +3895,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
     return std::nullopt;
 }
 
-std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
+__attribute__((aligned(64))) std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
     auto build_enc = [](std::span<const std::uint8_t, 16> bits, std::span<const std::uint8_t> vals) {
         JpegEncHuff eh{};
         std::uint16_t c = 0;
@@ -4476,6 +4476,15 @@ std::optional<Vp8lPrefixCode> read_vp8l_prefix_code(Vp8lBitReader& br, std::size
 
 } // namespace
 
+template<bool HasCC>
+void vp8l_decode_literals_fast(
+    std::uint64_t& bbuf, int& bcnt, const std::uint8_t*& p, std::size_t& idx,
+    const std::uint8_t* safe_end, std::size_t num_px, std::uint8_t* argb_bytes,
+    const std::uint32_t* lut_g, const std::uint32_t* lut_r, const std::uint32_t* lut_b,
+    const std::uint32_t* lut_a, bool r_single, std::uint32_t r_const_shifted, bool b_single,
+    std::uint32_t b_const, bool a_single, std::uint32_t a_const_shifted,
+    std::uint32_t* color_cache, std::uint32_t cc_shift) noexcept;
+
 std::optional<RgbaBitmap> decode_static_webp(std::span<const std::uint8_t> bytes) {
     if (!matches_published_magic(bytes, MediaFormat::Webp)) return std::nullopt;
     std::size_t off = 12;
@@ -4585,58 +4594,17 @@ std::optional<RgbaBitmap> decode_static_webp(std::span<const std::uint8_t> bytes
                     const std::uint8_t* const safe_end = p + (br.bytes_left() - 16);
                     std::uint64_t bbuf = br.peek();
                     int bcnt = br.bits_avail();
-                    auto run_lit_loop = [&]<bool HasCC>() {
-                        while (idx < num_px && p < safe_end) {
-                            if (bcnt < 40) {
-                                std::uint64_t w = 0;
-                                std::memcpy(&w, p, 8);
-                                const int fb = (64 - bcnt) >> 3;
-                                bbuf |= (w << bcnt);
-                                p += fb;
-                                bcnt += fb << 3;
-                            }
-                            const std::uint32_t eg = lut_g[bbuf & Vp8lPrefixCode::kFastMask];
-                            const int lg = static_cast<int>(eg >> 16);
-                            const std::uint32_t gsym = eg & 0xFFFFu;
-                            if (lg == 0 || gsym >= 256u) break;
-                            const std::uint64_t b1 = bbuf >> lg;
-                            std::uint32_t r_sh = r_const_shifted;
-                            int lr = 0;
-                            if (!r_single) {
-                                const std::uint32_t er = lut_r[b1 & Vp8lPrefixCode::kFastMask];
-                                lr = static_cast<int>(er >> 16);
-                                if (lr == 0) break;
-                                r_sh = (er & 0xFFFFu) << 16;
-                            }
-                            const std::uint64_t b2 = b1 >> lr;
-                            std::uint32_t b_val = b_const;
-                            int lb = 0;
-                            if (!b_single) {
-                                const std::uint32_t eb = lut_b[b2 & Vp8lPrefixCode::kFastMask];
-                                lb = static_cast<int>(eb >> 16);
-                                if (lb == 0) break;
-                                b_val = eb & 0xFFFFu;
-                            }
-                            const std::uint64_t b3 = b2 >> lb;
-                            std::uint32_t a_sh = a_const_shifted;
-                            int la = 0;
-                            if (!a_single) {
-                                const std::uint32_t ea = lut_a[b3 & Vp8lPrefixCode::kFastMask];
-                                la = static_cast<int>(ea >> 16);
-                                if (la == 0) break;
-                                a_sh = (ea & 0xFFFFu) << 24;
-                            }
-                            bbuf = b3 >> la;
-                            bcnt -= (lg + lr + lb + la);
-                            const std::uint32_t px = a_sh | r_sh | (gsym << 8) | b_val;
-                            store_px(idx++, px);
-                            if constexpr (HasCC) {
-                                color_cache[(0x1e35a7bdu * px) >> cc_shift] = px;
-                            }
-                        }
-                    };
-                    if (cc_bits > 0) run_lit_loop.template operator()<true>();
-                    else run_lit_loop.template operator()<false>();
+                    if (cc_bits > 0) {
+                        vp8l_decode_literals_fast<true>(
+                            bbuf, bcnt, p, idx, safe_end, num_px, argb_bytes, lut_g, lut_r, lut_b,
+                            lut_a, r_single, r_const_shifted, b_single, b_const, a_single,
+                            a_const_shifted, color_cache.data(), cc_shift);
+                    } else {
+                        vp8l_decode_literals_fast<false>(
+                            bbuf, bcnt, p, idx, safe_end, num_px, argb_bytes, lut_g, lut_r, lut_b,
+                            lut_a, r_single, r_const_shifted, b_single, b_const, a_single,
+                            a_const_shifted, nullptr, cc_shift);
+                    }
                     br.sync_state(bbuf, bcnt, p);
                     if (idx >= num_px) break;
                 }
