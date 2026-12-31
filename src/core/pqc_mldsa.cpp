@@ -2326,6 +2326,23 @@ void dsa_unpack_t0(std::int32_t p[256], const std::uint8_t* in416) noexcept {
     _mm256_zeroupper();
 }
 
+[[gnu::target("avx2")]] [[nodiscard]] bool dsa_eta4_bytes_valid_avx2(const std::uint8_t* in128) noexcept {
+    const __m256i v0f = _mm256_set1_epi8(0x0f);
+    const __m256i v8 = _mm256_set1_epi8(8);
+    for (std::size_t i = 0; i < 128; i += 32) {
+        const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(in128 + i));
+        const __m256i lo = _mm256_and_si256(raw, v0f);
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), v0f);
+        const __m256i bad = _mm256_or_si256(_mm256_cmpgt_epi8(lo, v8), _mm256_cmpgt_epi8(hi, v8));
+        if (_mm256_movemask_epi8(bad) != 0) {
+            _mm256_zeroupper();
+            return false;
+        }
+    }
+    _mm256_zeroupper();
+    return true;
+}
+
 [[gnu::target("avx2")]] void dsa_unpack_eta4_avx2(std::int32_t p[256], const std::uint8_t* in128) noexcept {
     const __m128i v0f = _mm_set1_epi8(0x0f);
     const __m256i veta = _mm256_set1_epi32(kDsaEta);
@@ -3134,15 +3151,29 @@ bool MlDsa65SigningContext::init_from_sk(std::span<const std::uint8_t, kMlDsa65S
     // Validate s1, s2 nibbles are strictly in [0, 8]
     std::size_t off = 128;
     for (std::size_t j = 0; j < kDsaL; ++j) {
-        for (std::size_t b = 0; b < 128; ++b) {
-            if ((sk[off + b] & 0x0Fu) > 8u || (sk[off + b] >> 4) > 8u) { wipe(); return false; }
+#if defined(__x86_64__) || defined(_M_X64)
+        if (dsa_x86_has_avx2()) [[likely]] {
+            if (!dsa_eta4_bytes_valid_avx2(sk.data() + off)) { wipe(); return false; }
+        } else
+#endif
+        {
+            for (std::size_t b = 0; b < 128; ++b) {
+                if ((sk[off + b] & 0x0Fu) > 8u || (sk[off + b] >> 4) > 8u) { wipe(); return false; }
+            }
         }
         dsa_unpack_eta4(s1_hat_[j], sk.data() + off);
         off += 128;
     }
     for (std::size_t i = 0; i < kDsaK; ++i) {
-        for (std::size_t b = 0; b < 128; ++b) {
-            if ((sk[off + b] & 0x0Fu) > 8u || (sk[off + b] >> 4) > 8u) { wipe(); return false; }
+#if defined(__x86_64__) || defined(_M_X64)
+        if (dsa_x86_has_avx2()) [[likely]] {
+            if (!dsa_eta4_bytes_valid_avx2(sk.data() + off)) { wipe(); return false; }
+        } else
+#endif
+        {
+            for (std::size_t b = 0; b < 128; ++b) {
+                if ((sk[off + b] & 0x0Fu) > 8u || (sk[off + b] >> 4) > 8u) { wipe(); return false; }
+            }
         }
         dsa_unpack_eta4(s2_hat_[i], sk.data() + off);
         off += 128;
