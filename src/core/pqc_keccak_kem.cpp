@@ -2208,11 +2208,7 @@ inline __m256i kem_canon_avx2(__m256i v) noexcept {
 #if !defined(__AVX2__)
 __attribute__((target("avx2")))
 #endif
-inline void kem_pack12_sse_from_canon(__m128i u, std::uint8_t* out12) noexcept {
-    const __m128i vpack = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
-    const __m128i m16 = _mm_set1_epi32(0x0000FFFF);
-    const __m128i p24 = _mm_or_si128(_mm_and_si128(u, m16), _mm_slli_epi32(_mm_srli_epi32(u, 16), 12));
-    const __m128i bytes = _mm_shuffle_epi8(p24, vpack);
+inline void kem_store12_from_shuffle(__m128i bytes, std::uint8_t* out12) noexcept {
     const std::uint64_t lo8 = static_cast<std::uint64_t>(_mm_cvtsi128_si64(bytes));
     const std::uint32_t hi4 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(bytes, 8)));
     std::memcpy(out12, &lo8, 8);
@@ -2222,13 +2218,32 @@ inline void kem_pack12_sse_from_canon(__m128i u, std::uint8_t* out12) noexcept {
 #if !defined(__AVX2__)
 __attribute__((target("avx2")))
 #endif
-inline void kem_unpack12_sse(std::int16_t* out8, const std::uint8_t* in12) noexcept {
-    const __m128i vidx = _mm_setr_epi8(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
-    const __m128i ev_mask = _mm_set1_epi32(0x00000FFF);
-    const __m128i od_mul = _mm_setr_epi16(0, 1 << 12, 0, 1 << 12, 0, 1 << 12, 0, 1 << 12);
-    const __m128i raw = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in12)), vidx);
-    const __m128i u = _mm_or_si128(_mm_and_si128(raw, ev_mask), _mm_mulhi_epu16(raw, od_mul));
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(out8), u);
+inline void kem_pack12_avx2_from_canon(__m256i u, std::uint8_t* out24) noexcept {
+    const __m256i vpack = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1));
+    const __m256i m16 = _mm256_set1_epi32(0x0000FFFF);
+    const __m256i p24 = _mm256_or_si256(_mm256_and_si256(u, m16),
+                                        _mm256_slli_epi32(_mm256_srli_epi32(u, 16), 12));
+    const __m256i bytes = _mm256_shuffle_epi8(p24, vpack);
+    kem_store12_from_shuffle(_mm256_castsi256_si128(bytes), out24);
+    kem_store12_from_shuffle(_mm256_extracti128_si256(bytes, 1), out24 + 12);
+}
+
+#if !defined(__AVX2__)
+__attribute__((target("avx2")))
+#endif
+inline void kem_unpack12_avx2(std::int16_t* out16, const std::uint8_t* in24) noexcept {
+    const __m256i vidx = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11));
+    const __m256i ev_mask = _mm256_set1_epi32(0x00000FFF);
+    const __m256i od_mul = _mm256_broadcastsi128_si256(
+        _mm_setr_epi16(0, 1 << 12, 0, 1 << 12, 0, 1 << 12, 0, 1 << 12));
+    const __m128i lo_bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in24));
+    const __m128i hi_bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in24 + 12));
+    const __m256i raw = _mm256_shuffle_epi8(
+        _mm256_inserti128_si256(_mm256_castsi128_si256(lo_bytes), hi_bytes, 1), vidx);
+    const __m256i u = _mm256_or_si256(_mm256_and_si256(raw, ev_mask), _mm256_mulhi_epu16(raw, od_mul));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out16), u);
 }
 
 #if !defined(__AVX2__)
@@ -2237,8 +2252,7 @@ __attribute__((target("avx2")))
 void kem_encode_12_avx2(std::uint8_t* out384, const KemPoly& p) noexcept {
     for (std::size_t i = 0; i < 16; ++i) {
         const __m256i u = kem_canon_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(p.c + 16 * i)));
-        kem_pack12_sse_from_canon(_mm256_castsi256_si128(u), out384 + 24 * i);
-        kem_pack12_sse_from_canon(_mm256_extracti128_si256(u, 1), out384 + 24 * i + 12);
+        kem_pack12_avx2_from_canon(u, out384 + 24 * i);
     }
     _mm256_zeroupper();
 }
@@ -2248,13 +2262,11 @@ __attribute__((target("avx2")))
 #endif
 void kem_decode_12_avx2(KemPoly& p, const std::uint8_t* in384) noexcept {
     for (std::size_t i = 0; i < 15; ++i) {
-        kem_unpack12_sse(p.c + 16 * i, in384 + 24 * i);
-        kem_unpack12_sse(p.c + 16 * i + 8, in384 + 24 * i + 12);
+        kem_unpack12_avx2(p.c + 16 * i, in384 + 24 * i);
     }
     alignas(16) std::uint8_t tail[32]{};
     std::memcpy(tail, in384 + 360, 24);
-    kem_unpack12_sse(p.c + 240, tail);
-    kem_unpack12_sse(p.c + 248, tail + 12);
+    kem_unpack12_avx2(p.c + 240, tail);
     _mm256_zeroupper();
 }
 
@@ -2443,21 +2455,15 @@ bool kem_validate_and_decode_ek_avx2(
     for (std::size_t k = 0; k < 3; ++k) {
         const std::uint8_t* src = ek.data() + k * 384;
         for (std::size_t i = 0; i < 15; ++i) {
-            alignas(16) std::int16_t tmp[16];
-            kem_unpack12_sse(tmp, src + 24 * i);
-            kem_unpack12_sse(tmp + 8, src + 24 * i + 12);
-            const __m256i u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmp));
+            kem_unpack12_avx2(t_hat[k].c + 16 * i, src + 24 * i);
+            const __m256i u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t_hat[k].c + 16 * i));
             bad = _mm256_or_si256(bad, _mm256_cmpgt_epi16(u, vq_m1));
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(t_hat[k].c + 16 * i), u);
         }
         alignas(16) std::uint8_t tail[32]{};
         std::memcpy(tail, src + 360, 24);
-        alignas(16) std::int16_t tmp[16];
-        kem_unpack12_sse(tmp, tail);
-        kem_unpack12_sse(tmp + 8, tail + 12);
-        const __m256i u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmp));
+        kem_unpack12_avx2(t_hat[k].c + 240, tail);
+        const __m256i u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(t_hat[k].c + 240));
         bad = _mm256_or_si256(bad, _mm256_cmpgt_epi16(u, vq_m1));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(t_hat[k].c + 240), u);
     }
     const bool ok = _mm256_movemask_epi8(bad) == 0;
     _mm256_zeroupper();
@@ -2471,9 +2477,8 @@ bool kem_validate_ek_avx2(std::span<const std::uint8_t, kMlKem768EkBytes> ek) no
     const __m256i vq_m1 = _mm256_set1_epi16(kKemQ - 1);
     __m256i bad = _mm256_setzero_si256();
     for (std::size_t i = 0; i < 1152; i += 24) {
-        alignas(16) std::int16_t tmp[16];
-        kem_unpack12_sse(tmp, ek.data() + i);
-        kem_unpack12_sse(tmp + 8, ek.data() + i + 12);
+        alignas(32) std::int16_t tmp[16];
+        kem_unpack12_avx2(tmp, ek.data() + i);
         const __m256i u = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmp));
         bad = _mm256_or_si256(bad, _mm256_cmpgt_epi16(u, vq_m1));
     }
@@ -2502,10 +2507,8 @@ inline __m512i kem_canon_avx512(__m512i v) noexcept {
 void kem_encode_12_avx512(std::uint8_t* out384, const KemPoly& p) noexcept {
     for (std::size_t i = 0; i < 8; ++i) {
         const __m512i u = kem_canon_avx512(_mm512_loadu_si512(p.c + 32 * i));
-        kem_pack12_sse_from_canon(_mm512_castsi512_si128(u), out384 + 48 * i);
-        kem_pack12_sse_from_canon(_mm512_extracti32x4_epi32(u, 1), out384 + 48 * i + 12);
-        kem_pack12_sse_from_canon(_mm512_extracti32x4_epi32(u, 2), out384 + 48 * i + 24);
-        kem_pack12_sse_from_canon(_mm512_extracti32x4_epi32(u, 3), out384 + 48 * i + 36);
+        kem_pack12_avx2_from_canon(_mm512_castsi512_si256(u), out384 + 48 * i);
+        kem_pack12_avx2_from_canon(_mm512_extracti64x4_epi64(u, 1), out384 + 48 * i + 24);
     }
     _mm256_zeroupper();
 }
@@ -2513,21 +2516,13 @@ void kem_encode_12_avx512(std::uint8_t* out384, const KemPoly& p) noexcept {
 [[gnu::target("avx512f,avx512bw")]]
 void kem_decode_12_avx512(KemPoly& p, const std::uint8_t* in384) noexcept {
     for (std::size_t i = 0; i < 7; ++i) {
-        alignas(64) std::int16_t tmp[32];
-        kem_unpack12_sse(tmp, in384 + 48 * i);
-        kem_unpack12_sse(tmp + 8, in384 + 48 * i + 12);
-        kem_unpack12_sse(tmp + 16, in384 + 48 * i + 24);
-        kem_unpack12_sse(tmp + 24, in384 + 48 * i + 36);
-        _mm512_storeu_si512(p.c + 32 * i, _mm512_loadu_si512(tmp));
+        kem_unpack12_avx2(p.c + 32 * i, in384 + 48 * i);
+        kem_unpack12_avx2(p.c + 32 * i + 16, in384 + 48 * i + 24);
     }
     alignas(16) std::uint8_t tail[64]{};
     std::memcpy(tail, in384 + 336, 48);
-    alignas(64) std::int16_t tmp[32];
-    kem_unpack12_sse(tmp, tail);
-    kem_unpack12_sse(tmp + 8, tail + 12);
-    kem_unpack12_sse(tmp + 16, tail + 24);
-    kem_unpack12_sse(tmp + 24, tail + 36);
-    _mm512_storeu_si512(p.c + 224, _mm512_loadu_si512(tmp));
+    kem_unpack12_avx2(p.c + 224, tail);
+    kem_unpack12_avx2(p.c + 240, tail + 24);
     _mm256_zeroupper();
 }
 
