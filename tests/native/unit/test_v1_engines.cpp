@@ -2111,6 +2111,45 @@ void test_phase46_crypto_simd_mpsc_argon2() {
                   dec_f5_rgb->pixels[i * 4 + 2] == bmp.pixels[i * 4 + 2] &&
                   dec_f5_rgb->pixels[i * 4 + 3] == 255, "Phase 46 SIMD PNG RGB->RGBA pixel parity");
         }
+        constexpr int UpW = 128, UpH = 4;
+        image::RgbaBitmap up_bmp{UpW, UpH, std::vector<std::uint8_t>(static_cast<std::size_t>(UpW) * UpH * 4)};
+        for (std::size_t i = 0; i < up_bmp.pixels.size(); ++i)
+            up_bmp.pixels[i] = static_cast<std::uint8_t>(i * 13 + 7);
+        const std::size_t up_stride = static_cast<std::size_t>(UpW) * 4;
+        std::vector<std::uint8_t> up_raw(static_cast<std::size_t>(UpH) * (1 + up_stride));
+        for (int y = 0; y < UpH; ++y) {
+            auto* row = up_raw.data() + static_cast<std::size_t>(y) * (1 + up_stride);
+            row[0] = 2;
+            const auto* cur = up_bmp.pixels.data() + static_cast<std::size_t>(y) * up_stride;
+            const auto* prev = y ? cur - up_stride : nullptr;
+            for (std::size_t x = 0; x < up_stride; ++x)
+                row[1 + x] = static_cast<std::uint8_t>(cur[x] - (prev ? prev[x] : 0));
+        }
+        std::vector<std::uint8_t> up_png{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+        auto up_chunk = [&](std::string_view ty, std::span<const std::uint8_t> data) {
+            std::uint8_t len[4];
+            write_u32_be(len, static_cast<std::uint32_t>(data.size()));
+            up_png.insert(up_png.end(), len, len + 4);
+            const auto at = up_png.size();
+            up_png.insert(up_png.end(), ty.begin(), ty.end());
+            up_png.insert(up_png.end(), data.begin(), data.end());
+            std::uint8_t crc[4];
+            write_u32_be(crc, zip::crc32(std::span<const std::uint8_t>(up_png.data() + at, 4 + data.size())));
+            up_png.insert(up_png.end(), crc, crc + 4);
+        };
+        std::array<std::uint8_t, 13> up_ihdr{};
+        write_u32_be(up_ihdr.data(), static_cast<std::uint32_t>(UpW));
+        write_u32_be(up_ihdr.data() + 4, static_cast<std::uint32_t>(UpH));
+        up_ihdr[8] = 8;
+        up_ihdr[9] = 6;
+        up_chunk("IHDR", up_ihdr);
+        up_chunk("IDAT", zip::zlib_compress(up_raw, 1));
+        up_chunk("IEND", {});
+        auto dec_up = image::decode_png(up_png);
+        check(dec_up && dec_up->pixels == up_bmp.pixels, "Phase 46 SIMD PNG Up unfilter 512-byte row parity");
+        auto sub_png = image::encode_png(up_bmp);
+        auto dec_sub = image::decode_png(sub_png);
+        check(dec_sub && dec_sub->pixels == up_bmp.pixels, "Phase 46 SIMD PNG Sub unfilter 512-byte row parity");
     }
 
     // 6. LuaTable flat open-addressed hash CRUD, delete tombstones, rehash & next() traversal

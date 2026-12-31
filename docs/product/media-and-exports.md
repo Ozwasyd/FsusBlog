@@ -2,7 +2,7 @@
 
 > **Role**: Functional contract
 > **Audience**: Backend/frontend engineers and site operators
-> **Authority**: Implemented in `src/core/image.cpp{,m}`, `src/core/zip.cpp{,m}`, `src/http_public/public_and_media_endpoints.cpp`, `src/server_domains/media_and_export_endpoints.cpp`, `src/server_domains/v1_plugins_themes_vault_ssr_endpoints.cpp`, `data/pdf-render.py`, and `data/linux-pdf-fonts.conf`.
+> **Authority**: Implemented in `src/core/image.cpp{,m}`, `src/core/image_vp8l.cpp`, `src/core/zip.cpp{,m}`, `src/http_public/public_and_media_endpoints.cpp`, `src/server_domains/media_and_export_endpoints.cpp`, `src/server_domains/v1_plugins_themes_vault_ssr_endpoints.cpp`, `data/pdf-render.py`, and `data/linux-pdf-fonts.conf`.
 
 ## 1. Scope & Boundaries
 

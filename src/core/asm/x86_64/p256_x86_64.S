@@ -4,6 +4,8 @@
 //   - fsus_safegcd_divsteps62_vt_x86: public-input jump-divsteps62 via bsf (baseline x86_64)
 //   - fsus_p256_mont_mul_adx:         16-mulx BMI2/ADX P-256 Montgomery multiply + shift-only reduce
 //   - fsus_p256_mont_sqr_adx:         10-mulx BMI2/ADX P-256 Montgomery squaring + shift-only reduce
+//   - fsus_safegcd_update_fg62_x86:   62-bit SafeGCD f/g matrix update
+//   - fsus_safegcd_update_de62_x86:   62-bit SafeGCD d/e matrix update with modular correction
 // System V AMD64 ABI; strictly constant-time on all CT entry points.
 // =============================================================================
 
@@ -413,6 +415,209 @@ SYM(fsus_p256_mont_sqr_adx):
 
     P256_MONT_REDUCE_FINISH %rdi
 
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+
+// -----------------------------------------------------------------------------
+// 5. Constant-time 62-bit SafeGCD matrix updates.
+//    Signed 64x64 -> 128 products, then arithmetic >>= 62. No secret branches.
+// -----------------------------------------------------------------------------
+.macro S62_MUL_ACC acc_lo, acc_hi, x, y
+    movq    \x, %rax
+    imulq   \y
+    addq    %rax, \acc_lo
+    adcq    %rdx, \acc_hi
+.endm
+
+.macro S62_SHR62 acc_lo, acc_hi
+    shrdq   $62, \acc_hi, \acc_lo
+    sarq    $62, \acc_hi
+.endm
+
+    .p2align 4
+    .globl SYM(fsus_safegcd_update_fg62_x86)
+SYM(fsus_safegcd_update_fg62_x86):
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+
+    movq    %rdi, %r12              // f
+    movq    %rsi, %r13              // g
+    movq    0(%rdx), %r8            // u
+    movq    8(%rdx), %r9            // v
+    movq    16(%rdx), %r10          // q
+    movq    24(%rdx), %r11          // r
+
+    movq    %r8, %rax
+    imulq   0(%r12)
+    movq    %rax, %rbx
+    movq    %rdx, %rbp
+    S62_MUL_ACC %rbx, %rbp, %r9, 0(%r13)
+    S62_SHR62 %rbx, %rbp
+
+    movq    %r10, %rax
+    imulq   0(%r12)
+    movq    %rax, %r14
+    movq    %rdx, %r15
+    S62_MUL_ACC %r14, %r15, %r11, 0(%r13)
+    S62_SHR62 %r14, %r15
+
+    movq    $0x3fffffffffffffff, %rsi
+
+    .irp idx, 1, 2, 3, 4
+    S62_MUL_ACC %rbx, %rbp, %r8, (\idx*8)(%r12)
+    S62_MUL_ACC %rbx, %rbp, %r9, (\idx*8)(%r13)
+    movq    %rbx, %rax
+    andq    %rsi, %rax
+    movq    %rax, ((\idx-1)*8)(%r12)
+    S62_SHR62 %rbx, %rbp
+
+    S62_MUL_ACC %r14, %r15, %r10, (\idx*8)(%r12)
+    S62_MUL_ACC %r14, %r15, %r11, (\idx*8)(%r13)
+    movq    %r14, %rax
+    andq    %rsi, %rax
+    movq    %rax, ((\idx-1)*8)(%r13)
+    S62_SHR62 %r14, %r15
+    .endr
+
+    movq    %rbx, 32(%r12)
+    movq    %r14, 32(%r13)
+
+    popq    %r15
+    popq    %r14
+    popq    %r13
+    popq    %r12
+    popq    %rbp
+    popq    %rbx
+    ret
+
+    .p2align 4
+    .globl SYM(fsus_safegcd_update_de62_x86)
+SYM(fsus_safegcd_update_de62_x86):
+    pushq   %rbx
+    pushq   %rbp
+    pushq   %r12
+    pushq   %r13
+    pushq   %r14
+    pushq   %r15
+    subq    $72, %rsp
+
+    movq    %rdi, 0(%rsp)           // d
+    movq    %rsi, 8(%rsp)           // e
+    movq    %rcx, 16(%rsp)          // mod
+    movq    %r8,  24(%rsp)          // inv62
+    movq    0(%rdx), %r8            // u
+    movq    8(%rdx), %r9            // v
+    movq    16(%rdx), %r10          // q
+    movq    24(%rdx), %r11          // r
+    movq    %r8,  32(%rsp)
+    movq    %r9,  40(%rsp)
+    movq    %r10, 48(%rsp)
+    movq    %r11, 56(%rsp)
+
+    movq    0(%rsp), %rdi
+    movq    8(%rsp), %rsi
+    movq    32(%rdi), %rax
+    sarq    $63, %rax               // sd
+    movq    32(%rsi), %rcx
+    sarq    $63, %rcx               // se
+    movq    32(%rsp), %rbx
+    andq    %rax, %rbx
+    movq    40(%rsp), %rbp
+    andq    %rcx, %rbp
+    addq    %rbp, %rbx              // md_shift
+    movq    48(%rsp), %rbp
+    andq    %rax, %rbp
+    movq    56(%rsp), %r12
+    andq    %rcx, %r12
+    addq    %r12, %rbp              // me_shift
+    movq    %rbx, 64(%rsp)          // save md_shift; reuse later
+
+    movq    32(%rsp), %rax
+    imulq   0(%rdi)
+    movq    %rax, %r12
+    movq    %rdx, %r13
+    S62_MUL_ACC %r12, %r13, 40(%rsp), 0(%rsi)   // cd
+
+    movq    48(%rsp), %rax
+    imulq   0(%rdi)
+    movq    %rax, %r14
+    movq    %rdx, %r15
+    S62_MUL_ACC %r14, %r15, 56(%rsp), 0(%rsi)   // ce
+
+    movq    16(%rsp), %rcx
+    movabsq $0x3fffffffffffffff, %r10
+    movq    64(%rsp), %rax
+    imulq   0(%rcx)
+    addq    %r12, %rax
+    andq    %r10, %rax                          // td
+    imulq   24(%rsp)
+    andq    %r10, %rax
+    movq    64(%rsp), %rbx
+    subq    %rax, %rbx                          // md
+    movq    %rbx, 64(%rsp)
+
+    movq    %rbp, %rax
+    imulq   0(%rcx)
+    addq    %r14, %rax
+    andq    %r10, %rax                          // te
+    imulq   24(%rsp)
+    andq    %r10, %rax
+    subq    %rax, %rbp                          // me
+    movq    %rbp, %r11
+
+    movq    64(%rsp), %rax
+    imulq   0(%rcx)
+    addq    %rax, %r12
+    adcq    %rdx, %r13
+    S62_SHR62 %r12, %r13
+
+    movq    %r11, %rax
+    imulq   0(%rcx)
+    addq    %rax, %r14
+    adcq    %rdx, %r15
+    S62_SHR62 %r14, %r15
+
+    movq    $0x3fffffffffffffff, %r10
+    movq    $1, %rbp
+.Lsafegcd_de_loop:
+    movq    0(%rsp), %rdi
+    movq    8(%rsp), %rsi
+    movq    16(%rsp), %rcx
+    S62_MUL_ACC %r12, %r13, 32(%rsp), (%rdi,%rbp,8)
+    S62_MUL_ACC %r12, %r13, 40(%rsp), (%rsi,%rbp,8)
+    S62_MUL_ACC %r12, %r13, 64(%rsp), (%rcx,%rbp,8)
+    movq    %r12, %rax
+    andq    %r10, %rax
+    movq    %rax, -8(%rdi,%rbp,8)
+    S62_SHR62 %r12, %r13
+
+    S62_MUL_ACC %r14, %r15, 48(%rsp), (%rdi,%rbp,8)
+    S62_MUL_ACC %r14, %r15, 56(%rsp), (%rsi,%rbp,8)
+    S62_MUL_ACC %r14, %r15, %r11, (%rcx,%rbp,8)
+    movq    %r14, %rax
+    andq    %r10, %rax
+    movq    %rax, -8(%rsi,%rbp,8)
+    S62_SHR62 %r14, %r15
+
+    incq    %rbp
+    cmpq    $5, %rbp
+    jne     .Lsafegcd_de_loop
+
+    movq    0(%rsp), %rdi
+    movq    8(%rsp), %rsi
+    movq    %r12, 32(%rdi)
+    movq    %r14, 32(%rsi)
+
+    addq    $72, %rsp
     popq    %r15
     popq    %r14
     popq    %r13

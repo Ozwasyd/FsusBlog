@@ -1105,9 +1105,36 @@ void run_sha2_benchmarks() {
                 algorithm, size, count, ns, 1e9 * size / (ns * 1048576.0), checksum);
         }
     };
+    for (const std::size_t size : {32, 48, 111, 112, 128, 240, 1024, 4096, 16384, 1048576}) {
+        const std::size_t count = std::max<std::size_t>(16, 16 * 1048576 / (size + 128));
+        std::uint32_t checksum = 0;
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto digest = crypto::sha1(input.subspan(i & 63, size));
+            checksum += digest[i % digest.size()];
+        }
+        const auto ns = static_cast<double>(monotonic_ns() - start) / count;
+        std::cout << std::format("SHA-1 bytes={} n={} {:.2f} ns/op {:.1f} MiB/s sum={}\n",
+            size, count, ns, 1e9 * size / (ns * 1048576.0), checksum);
+    }
     measure.operator()<crypto::Sha256>("SHA-256");
     measure.operator()<crypto::Sha384>("SHA-384");
     measure.operator()<crypto::Sha512>("SHA-512");
+    const std::array<std::uint8_t, 20> hmac_key{
+        0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+        0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b};
+    for (const std::size_t size : {8, 20, 64, 256, 1024, 4096, 16384}) {
+        const std::size_t count = std::max<std::size_t>(64, 8 * 1048576 / (size + 128));
+        std::uint32_t checksum = 0;
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto digest = crypto::hmac_sha1(hmac_key, input.subspan(i & 63, size));
+            checksum += digest[i % digest.size()];
+        }
+        const auto ns = static_cast<double>(monotonic_ns() - start) / count;
+        std::cout << std::format("HMAC-SHA1 bytes={} n={} {:.2f} ns/op {:.1f} MiB/s sum={}\n",
+            size, count, ns, 1e9 * size / (ns * 1048576.0), checksum);
+    }
 }
 
 // Keep context setup outside the measurement, as on a persistent TLS/QUIC connection.
@@ -1218,6 +1245,49 @@ void run_encoded_validation_benchmarks() {
 
 void run_microbenchmarks() {
     std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
+    // HTTP/1-style CRLF scans across short lines and a long header block.
+    for (std::size_t size : {48u, 96u, 192u, 768u, 3072u}) {
+        std::string block(size, 'A');
+        for (std::size_t i = 40; i + 1 < size; i += 41) {
+            block[i] = '\r';
+            block[i + 1] = '\n';
+        }
+        if (size >= 4) {
+            block[size - 4] = '\r';
+            block[size - 3] = '\n';
+            block[size - 2] = '\r';
+            block[size - 1] = '\n';
+        }
+        if (find_crlf(block) != block.find("\r\n") || find_crlfcrlf(block) != block.find("\r\n\r\n"))
+            throw std::runtime_error("CRLF benchmark parity mismatch");
+        const std::size_t iterations = std::max<std::size_t>(20000, 32 * 1024 * 1024 / size);
+        std::uint64_t sum = 0;
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < iterations; ++i) {
+            block[0] = static_cast<char>('A' + (i & 15));
+            sum += find_crlf(block) + find_crlfcrlf(block);
+        }
+        const double ns = static_cast<double>(monotonic_ns() - start) / iterations;
+        std::cout << std::format("  CRLF scan ({} B) : {:.2f} ns/op (sum={})\n", size, ns, sum);
+    }
+
+    for (std::size_t size : {64u, 128u, 1024u, 16384u}) {
+        std::vector<std::uint8_t> input(size);
+        for (std::size_t i = 0; i < size; ++i) input[i] = static_cast<std::uint8_t>(i * 17 + 3);
+        const auto expect = v1_crypto::blake2b(input, 64);
+        if (expect.size() != 64) throw std::runtime_error("BLAKE2b benchmark digest size");
+        const std::size_t iterations = std::max<std::size_t>(4000, 8 * 1024 * 1024 / size);
+        std::uint64_t sum = 0;
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < iterations; ++i) {
+            input[0] = static_cast<std::uint8_t>(i);
+            const auto digest = v1_crypto::blake2b(input, 64);
+            sum += digest[i % digest.size()];
+        }
+        const double ns = static_cast<double>(monotonic_ns() - start) / iterations;
+        std::cout << std::format("  BLAKE2b ({} B) : {:.2f} ns/op (sum={})\n", size, ns, sum);
+    }
+
     // Base64 decode into a caller buffer at SIMD block boundaries.
     for (std::size_t raw_size : {12u, 21u, 24u, 27u, 48u, 192u, 768u, 3072u}) {
         std::vector<std::uint8_t> raw(raw_size);
@@ -1447,6 +1517,21 @@ void run_microbenchmarks() {
     }
     const double ed_vfy_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * sign_count);
     std::cout << std::format("  Ed25519 verify (384 B)      : {:8.3f} ms/op\n", ed_vfy_ms);
+
+    std::array<std::uint8_t, 32> x_priv{};
+    std::array<std::uint8_t, 32> x_peer{};
+    x_priv.fill(0x42);
+    x_peer.fill(0x24);
+    x_peer[0] = 9;
+    constexpr int x25519_count = 256;
+    t0 = monotonic_ns();
+    for (int i = 0; i < x25519_count; ++i) {
+        x_priv[1] = static_cast<std::uint8_t>(i);
+        const auto shared = crypto::x25519_shared_secret(x_priv, x_peer);
+        sink = static_cast<std::uint8_t>(sink ^ (shared ? (*shared)[0] : 0));
+    }
+    const double x25519_us = static_cast<double>(monotonic_ns() - t0) / (1e3 * x25519_count);
+    std::cout << std::format("  X25519 shared secret        : {:8.3f} us/op\n", x25519_us);
 
     std::array<std::uint8_t, 64> rsa_bytes;
     rsa_bytes.fill(0xdb);

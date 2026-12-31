@@ -2028,9 +2028,14 @@ bool is_valid_h1_token_avx2(std::string_view s) noexcept {
         const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
         const auto lo = _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v, mask));
         const auto hi = _mm256_shuffle_epi8(hi_tbl, _mm256_and_si256(_mm256_srli_epi16(v, 4), mask));
-        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), _mm256_setzero_si256()))) return false;
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_and_si256(lo, hi), _mm256_setzero_si256()))) {
+            _mm256_zeroupper();
+            return false;
+        }
     }
-    return i == s.size() ? i != 0 : is_valid_h1_token(s.substr(i));
+    const bool ok = i == s.size() ? i != 0 : is_valid_h1_token(s.substr(i));
+    _mm256_zeroupper();
+    return ok;
 }
 
 #if !defined(__AVX2__)
@@ -2049,7 +2054,7 @@ std::size_t unmask_websocket_avx2(std::uint8_t* p, std::size_t n, std::uint32_t 
 
 [[nodiscard]] inline bool is_valid_h1_token(std::string_view s) noexcept {
 #if defined(__x86_64__)
-    if (s.size() >= 128 && fsus::detail::has_avx2()) return is_valid_h1_token_avx2(s);
+    if (s.size() >= 32 && fsus::detail::has_avx2()) return is_valid_h1_token_avx2(s);
 #endif
     const std::size_t n = s.size();
     if (n == 0) return false;
@@ -2094,7 +2099,7 @@ std::size_t unmask_websocket_avx2(std::uint8_t* p, std::size_t n, std::uint32_t 
 
 [[nodiscard]] inline bool is_valid_h1_value(std::string_view s) noexcept {
 #if defined(__x86_64__)
-    if (s.size() >= 128 && fsus::detail::has_avx2())
+    if (s.size() >= 32 && fsus::detail::has_avx2())
         return fsus::detail::valid_text_avx2(s, fsus::detail::ByteRule::FieldValue);
 #endif
     const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());

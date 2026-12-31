@@ -123,7 +123,6 @@ extern "C" void fsus_slh_wots_verify_x3_arm64(
     std::uint8_t tmp_1224[1224], const std::uint32_t* packed_chains, std::uint32_t count) noexcept;
 #endif
 #if defined(__x86_64__)
-extern "C" void fsus_keccak_f1600_x4_avx2(std::uint64_t state_x4[100]) noexcept;
 extern "C" void fsus_keccak_f1600_x8_avx512(std::uint64_t state_x8[200]) noexcept;
 #endif
 
@@ -390,7 +389,7 @@ inline void slh_wots_chain_x4_avx2(
         st[10 * 4 + k] = 0x1FULL;
         st[16 * 4 + k] = (0x80ULL << 56);
     }
-    fsus_keccak_f1600_x4_avx2(st);
+    keccak_f1600_x4(st);
 
     std::uint64_t ha0[4], ha1[4], ha2[4], ha3_base[4];
     std::uint64_t r0[4], r1[4], r2[4];
@@ -423,7 +422,7 @@ inline void slh_wots_chain_x4_avx2(
             st[10 * 4 + k] = 0x1FULL;
             st[16 * 4 + k] = (0x80ULL << 56);
         }
-        fsus_keccak_f1600_x4_avx2(st);
+        keccak_f1600_x4(st);
         for (int k = 0; k < 4; ++k) {
             r0[k] = st[0 * 4 + k];
             r1[k] = st[1 * 4 + k];
@@ -563,7 +562,7 @@ inline void slh_fors_leaves_x4_avx2(
             st[10 * 4 + k] = 0x1FULL;
             st[16 * 4 + k] = (0x80ULL << 56);
         }
-        fsus_keccak_f1600_x4_avx2(st);
+        keccak_f1600_x4(st);
         for (int k = 0; k < 4; ++k) {
             r0[k] = st[0 * 4 + k];
             r1[k] = st[1 * 4 + k];
@@ -585,7 +584,7 @@ inline void slh_fors_leaves_x4_avx2(
             st[10 * 4 + k] = 0x1FULL;
             st[16 * 4 + k] = (0x80ULL << 56);
         }
-        fsus_keccak_f1600_x4_avx2(st);
+        keccak_f1600_x4(st);
         for (int k = 0; k < 4; ++k) {
             write_u64_le(out[j + static_cast<std::uint32_t>(k)].data() + 0,  st[0 * 4 + k]);
             write_u64_le(out[j + static_cast<std::uint32_t>(k)].data() + 8,  st[1 * 4 + k]);
@@ -679,7 +678,7 @@ inline void slh_tl_wots_x4(
                 st[(7 + w) * 4 + k] = read_u64_le(ml[k] + w * 8);
             }
         }
-        fsus_keccak_f1600_x4_avx2(st);
+        keccak_f1600_x4(st);
         for (int b = 0; b < 8; ++b) {
             const std::size_t off = 80u + static_cast<std::size_t>(b) * 136u;
             for (int k = 0; k < 4; ++k) {
@@ -688,7 +687,7 @@ inline void slh_tl_wots_x4(
                     st[w * 4 + k] ^= read_u64_le(p + w * 8);
                 }
             }
-            fsus_keccak_f1600_x4_avx2(st);
+            keccak_f1600_x4(st);
         }
         for (int k = 0; k < 4; ++k) {
             const std::uint8_t* p = ml[k] + 1168u;
@@ -698,7 +697,7 @@ inline void slh_tl_wots_x4(
             st[7 * 4 + k] ^= 0x1FULL;
             st[16 * 4 + k] ^= (0x80ULL << 56);
         }
-        fsus_keccak_f1600_x4_avx2(st);
+        keccak_f1600_x4(st);
         for (int k = 0; k < 4; ++k) {
             write_u64_le(out[k] + 0,  st[0 * 4 + k]);
             write_u64_le(out[k] + 8,  st[1 * 4 + k]);

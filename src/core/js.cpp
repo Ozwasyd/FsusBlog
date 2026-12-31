@@ -770,6 +770,27 @@ struct NfaProgram {
         return prog;
     }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+    __attribute__((target("avx2")))
+    static std::size_t js_find_ascii_ci_avx2(
+        const std::uint8_t* data, std::size_t pos, std::size_t n, std::uint8_t low) noexcept {
+        const __m256i v_low = _mm256_set1_epi8(static_cast<char>(low));
+        const __m256i v_20 = _mm256_set1_epi8(0x20);
+        while (pos + 32 <= n) {
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + pos));
+            const unsigned mask = static_cast<unsigned>(
+                _mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_or_si256(v, v_20), v_low)));
+            if (mask != 0) {
+                _mm256_zeroupper();
+                return pos + static_cast<std::size_t>(std::countr_zero(mask));
+            }
+            pos += 32;
+        }
+        _mm256_zeroupper();
+        return pos;
+    }
+#endif
+
     [[nodiscard]] std::size_t find_next_start(const std::uint8_t* data, std::size_t pos, std::size_t n) const noexcept {
         if (single_start_mode == 1) {
             const void* hit = std::memchr(data + pos, single_start_byte, n - pos);
@@ -777,6 +798,11 @@ struct NfaProgram {
         }
         if (single_start_mode == 2) {
             const std::uint8_t low = single_start_byte;
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+            if (n - pos >= 32 && fsus::detail::has_avx2()) {
+                pos = js_find_ascii_ci_avx2(data, pos, n, low);
+            }
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
             const uint8x16_t v_low = vdupq_n_u8(low);
             const uint8x16_t v_20 = vdupq_n_u8(0x20u);
@@ -4074,8 +4100,39 @@ const std::string kJsStrEmpty{};
 const std::string kJsStrNullJson{"null"};
 const std::string kJsStrPureRenderHook{PureRenderHook};
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+__attribute__((target("avx2")))
+inline void js_ascii_lower_avx2(char* p, std::size_t n, std::size_t& i) noexcept {
+    const __m256i v_sub = _mm256_set1_epi8(static_cast<char>(128 + 'A'));
+    const __m256i v_lim = _mm256_set1_epi8(static_cast<char>(-128 + 26));
+    const __m256i v_32 = _mm256_set1_epi8(0x20);
+    for (; i + 32 <= n; i += 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const __m256i mask = _mm256_cmpgt_epi8(v_lim, _mm256_sub_epi8(v, v_sub));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + i), _mm256_or_si256(v, _mm256_and_si256(mask, v_32)));
+    }
+    _mm256_zeroupper();
+}
+
+__attribute__((target("avx2")))
+inline void js_ascii_upper_avx2(char* p, std::size_t n, std::size_t& i) noexcept {
+    const __m256i v_sub = _mm256_set1_epi8(static_cast<char>(128 + 'a'));
+    const __m256i v_lim = _mm256_set1_epi8(static_cast<char>(-128 + 26));
+    const __m256i v_32 = _mm256_set1_epi8(0x20);
+    for (; i + 32 <= n; i += 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + i));
+        const __m256i mask = _mm256_cmpgt_epi8(v_lim, _mm256_sub_epi8(v, v_sub));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + i), _mm256_andnot_si256(_mm256_and_si256(mask, v_32), v));
+    }
+    _mm256_zeroupper();
+}
+#endif
+
 inline void js_ascii_lower_inplace(char* p, std::size_t n) noexcept {
     std::size_t i = 0;
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+    if (n >= 32 && fsus::detail::has_avx2()) js_ascii_lower_avx2(p, n, i);
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
     const uint8x16_t v_A = vdupq_n_u8(static_cast<std::uint8_t>('A'));
     const uint8x16_t v_Z = vdupq_n_u8(static_cast<std::uint8_t>('Z'));
@@ -4102,6 +4159,9 @@ inline void js_ascii_lower_inplace(char* p, std::size_t n) noexcept {
 
 inline void js_ascii_upper_inplace(char* p, std::size_t n) noexcept {
     std::size_t i = 0;
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__AVX2__)
+    if (n >= 32 && fsus::detail::has_avx2()) js_ascii_upper_avx2(p, n, i);
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
     const uint8x16_t v_a = vdupq_n_u8(static_cast<std::uint8_t>('a'));
     const uint8x16_t v_z = vdupq_n_u8(static_cast<std::uint8_t>('z'));

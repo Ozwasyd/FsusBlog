@@ -1,0 +1,83 @@
+name: x86 Same-Machine Microbench Compare
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Compare origin/main vs branch on one x86_64 runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Clang 19 and libc++ 19
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 lld-19 libc++-19-dev libc++abi-19-dev
+
+      - name: Report CPU features
+        run: |
+          set -euo pipefail
+          echo "===== lscpu ====="
+          lscpu
+          echo "===== cpuinfo flags ====="
+          grep -m1 '^flags' /proc/cpuinfo || true
+          cat > /tmp/cpuid.c <<'EOF'
+          #include <stdio.h>
+          int main(void) {
+              __builtin_cpu_init();
+              printf("avx2=%d avx512f=%d avx512bw=%d avx512ifma=%d sha=%d adx=%d bmi2=%d\n",
+                     __builtin_cpu_supports("avx2"),
+                     __builtin_cpu_supports("avx512f"),
+                     __builtin_cpu_supports("avx512bw"),
+                     __builtin_cpu_supports("avx512ifma"),
+                     __builtin_cpu_supports("sha"),
+                     __builtin_cpu_supports("adx"),
+                     __builtin_cpu_supports("bmi2"));
+              return 0;
+          }
+          EOF
+          clang-19 -O2 -o /tmp/cpuid /tmp/cpuid.c
+          /tmp/cpuid
+
+      - name: Build origin/main and branch portable benches
+        env:
+          CLANGXX: /usr/bin/clang++-19
+          STD_CPPM: /usr/lib/llvm-19/share/libc++/v1/std.cppm
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git worktree add /tmp/fsusblog-main origin/main
+          cp tests/bench/native_microbench.cpp /tmp/fsusblog-main/tests/bench/native_microbench.cpp
+          (
+            cd /tmp/fsusblog-main
+            python3 tools/build.py --portable --no-lto --targets bench -j "$(nproc)"
+          )
+          python3 tools/build.py --portable --no-lto --targets bench,native-tests -j "$(nproc)"
+
+      - name: Interleaved microbenchmarks
+        run: |
+          set -euo pipefail
+          for i in 1 2 3; do
+            echo "===== round ${i} origin/main ====="
+            /tmp/fsusblog-main/build/bin/fsusblog-bench-native
+            echo "===== round ${i} branch ====="
+            ./build/bin/fsusblog-bench-native
+          done
+
+      - name: Run branch PQC lifecycle on this CPU
+        run: |
+          set -euo pipefail
+          ./build/bin/fsusblog-test-native --filter 'pqc.mlkem768_mldsa65_slhdsa_lifecycle' --filter 'pqc.post_and_acvp_kats' --filter 'pqc.phase38_slh_kem_dsa_parity'

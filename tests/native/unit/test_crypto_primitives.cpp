@@ -159,6 +159,20 @@ void test_low_level_primitives_and_crypto() {
     // Hardware SHA-256 (NIST short + multi-KB streaming)
     auto h = crypto::Sha256::hash("abc");
     check(to_lower_hex(h) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "SHA-256 NIST vector");
+    check(to_lower_hex(crypto::sha1(as_bytes("abc"))) == "a9993e364706816aba3e25717850c26c9cd0d89d",
+          "SHA-1 NIST vector");
+    check(to_lower_hex(crypto::sha1(as_bytes(
+              "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))) ==
+              "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+          "SHA-1 NIST 56-byte vector");
+    {
+        const std::string chunk(1000, 'a');
+        std::vector<std::uint8_t> million;
+        million.reserve(1'000'000);
+        for (int i = 0; i < 1000; ++i) million.insert(million.end(), chunk.begin(), chunk.end());
+        check(to_lower_hex(crypto::sha1(million)) == "34aa973cd4c4daa4f61eeb2bdbad27316534016f",
+              "SHA-1 million-'a' NIST vector");
+    }
     std::vector<std::uint8_t> big(8197);
     for (std::size_t i = 0; i < big.size(); ++i) big[i] = static_cast<std::uint8_t>((i * 73 + 19) & 0xFFu);
     crypto::Sha256 st_sha;
@@ -578,7 +592,7 @@ void test_low_level_primitives_and_crypto() {
         }
         // Exact-size guarded input and independent scalar alphabet reference
         // across each encoder threshold, with both padding policies.
-        for (std::size_t len = 1; len <= 144; ++len) {
+        for (std::size_t len = 1; len <= 240; ++len) {
             for (bool at_end : {false, true}) {
                 auto* p = middle + (at_end ? page - len : 0);
                 for (std::size_t k = 0; k < len; ++k)
@@ -609,7 +623,7 @@ void test_low_level_primitives_and_crypto() {
         }
         // Exercise exact input and output bounds across SIMD block transitions.
         require(page > 128, "Base64 guard page size");
-        for (std::size_t quads = 1; quads <= 32; ++quads) {
+        for (std::size_t quads = 1; quads <= 80; ++quads) {
             const std::size_t in_size = quads * 4;
             const std::size_t out_size = quads * 3;
             const std::string input(in_size, 'A');
@@ -667,6 +681,18 @@ void test_low_level_primitives_and_crypto() {
         auto b64ud = base64url_decode(b64u);
         check(b64ud.has_value() && crypto::fixed_time_equals(*b64ud, sub), "LUT base64url roundtrip");
     }
+    for (std::size_t blen : {192uz, 193uz, 240uz, 255uz, 256uz, 768uz}) {
+        auto sub = std::span<const std::uint8_t>(big.data() + 17, blen);
+        auto b64 = base64_encode(sub, false, true);
+        auto b64d = base64_decode(b64, false, true);
+        check(b64d.has_value() && crypto::fixed_time_equals(*b64d, sub), "AVX-512 Base64 std roundtrip");
+        auto b64u = base64url_encode(sub);
+        auto b64ud = base64url_decode(b64u);
+        check(b64ud.has_value() && crypto::fixed_time_equals(*b64ud, sub), "AVX-512 Base64url roundtrip");
+        auto hx = to_lower_hex(sub);
+        auto hdec = from_hex(hx, true);
+        check(hdec.has_value() && crypto::fixed_time_equals(*hdec, sub), "AVX-512 hex roundtrip");
+    }
     // In both 128-bit halves of a wide load, reject the wrong alphabet,
     // embedded padding, high bytes and uppercase in canonical lowercase hex.
     for (std::size_t lane = 0; lane < 65; ++lane) {
@@ -682,6 +708,23 @@ void test_low_level_primitives_and_crypto() {
             check(!base64_decode(value) && !base64url_decode(value) && !from_hex(value),
                   "Reject invalid Base64 and hex bytes at any offset");
         }
+    }
+    for (std::size_t lane : {0uz, 63uz, 64uz, 127uz, 128uz, 255uz, 256uz, 319uz}) {
+        std::string value(320, 'a');
+        value[lane] = '+';
+        check(base64_decode(value) && !base64url_decode(value), "Reject standard alphabet in long Base64url");
+        value[lane] = '_';
+        check(base64url_decode(value) && !base64_decode(value), "Reject URL alphabet in long standard Base64");
+        for (char c : {'=', '\x7f', static_cast<char>(0x80), static_cast<char>(0xff)}) {
+            value[lane] = c;
+            check(!base64_decode(value) && !base64url_decode(value),
+                  "Reject invalid Base64 bytes across 64-byte blocks");
+        }
+        std::string hex(320, 'a');
+        hex[lane] = 'F';
+        check(!from_hex(hex, true) && from_hex(hex, false), "Hex case policy across 64-byte blocks");
+        hex[lane] = 'g';
+        check(!from_hex(hex, false), "Reject invalid hex bytes across 64-byte blocks");
     }
     check(!from_hex("zz", false).has_value() && !from_hex("AB", true).has_value(), "LUT from_hex rejects invalid");
     check(!base64_decode("@@@@").has_value() && !base64url_decode("abc+").has_value(), "LUT base64_decode rejects invalid");
@@ -772,6 +815,27 @@ void test_low_level_primitives_and_crypto() {
 
         const auto hmac_vec = crypto::hmac_sha1(as_bytes("Jefe"), as_bytes("what do ya want for nothing?"));
         check(to_lower_hex(hmac_vec) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79", "RFC 2202 HMAC-SHA1 vector");
+        std::array<std::uint8_t, 20> hmac_key_0b{};
+        hmac_key_0b.fill(0x0b);
+        const auto hmac_hi = crypto::hmac_sha1(hmac_key_0b, as_bytes("Hi There"));
+        check(to_lower_hex(hmac_hi) == "b617318655057264e28bc0b6fb378c8ef146be00", "RFC 2202 HMAC-SHA1 Hi There vector");
+        std::array<std::uint8_t, 20> hmac_key_aa{};
+        hmac_key_aa.fill(0xaa);
+        std::array<std::uint8_t, 50> hmac_dd{};
+        hmac_dd.fill(0xdd);
+        const auto hmac_50 = crypto::hmac_sha1(hmac_key_aa, hmac_dd);
+        check(to_lower_hex(hmac_50) == "125d7342b9ac11cd91a39af48aa17b4f63f175d3", "RFC 2202 HMAC-SHA1 50-byte vector");
+        std::array<std::uint8_t, 80> hmac_key_long{};
+        hmac_key_long.fill(0xaa);
+        const auto hmac_long_key = crypto::hmac_sha1(
+            hmac_key_long, as_bytes("Test Using Larger Than Block-Size Key - Hash Key First"));
+        check(to_lower_hex(hmac_long_key) == "aa4ae5e15272d00e95705637ce8a3b55ed402112",
+              "RFC 2202 HMAC-SHA1 long-key vector");
+        const auto hmac_long_both = crypto::hmac_sha1(
+            hmac_key_long,
+            as_bytes("Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data"));
+        check(to_lower_hex(hmac_long_both) == "e8e99d0f45237d786d6bbaa7965c7808bbff1a91",
+              "RFC 2202 HMAC-SHA1 long-key long-data vector");
     }
 
     std::array<std::uint8_t, 32> ed_seed{};
@@ -794,6 +858,67 @@ void test_low_level_primitives_and_crypto() {
     check(utf16_length(mixed) == 17 + 4 + 1 + 2 + 5, "SWAR utf16_length surrogate pair");
     std::string bad_utf8 = "abcdefg\xFFhijkl";
     check(!is_valid_utf8(bad_utf8), "SWAR UTF-8 invalid byte rejection");
+    {
+        std::string wide;
+        while (wide.size() < 192) wide += "FsusBlogV3 中文🚀 ";
+        check(is_valid_utf8(wide) && is_valid_utf8_no_nul(wide), "UTF-8 accepts mixed runs across 64-byte blocks");
+        for (std::size_t pos : {std::size_t{63}, std::size_t{64}, std::size_t{65}, std::size_t{127}, std::size_t{128}}) {
+            std::string bad = wide;
+            bad[pos] = static_cast<char>(0xFF);
+            check(!is_valid_utf8(bad) && !is_valid_utf8_no_nul(bad), "UTF-8 rejects invalid bytes at 64-byte boundaries");
+            std::string with_nul(192, 'A');
+            with_nul[pos] = '\0';
+            check(is_valid_utf8(with_nul) && !is_valid_utf8_no_nul(with_nul), "UTF-8 NUL policy holds at 64-byte boundaries");
+        }
+        check(!is_valid_utf8(wide + "\xE4\xB8") && !is_valid_utf8(std::string(62, 'A') + "\xE4\xB8"),
+              "UTF-8 rejects truncated sequences at block ends");
+        check(!is_valid_utf8(std::string(64, 'A') + "\xC0\x80") && !is_valid_utf8(std::string(64, 'A') + "\xED\xA0\x80"),
+              "UTF-8 rejects overlong encodings and UTF-16 surrogates");
+        check(is_valid_utf8(std::string(63, 'A') + "\xE4\xB8\xAD") && is_valid_utf8(std::string(64, 'A') + "\xF0\x9F\x9A\x80"),
+              "UTF-8 accepts multibyte sequences that cross 64-byte boundaries");
+        auto scalar_utf8 = [](std::string_view s, bool reject_nul) {
+            const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
+            std::size_t i = 0;
+            while (i < s.size()) {
+                const std::uint8_t b = p[i];
+                if (b == 0) {
+                    if (reject_nul) return false;
+                    ++i;
+                    continue;
+                }
+                if (b < 0x80) { ++i; continue; }
+                std::size_t need = 0;
+                std::uint32_t cp = 0;
+                if ((b & 0xE0) == 0xC0) { need = 1; cp = b & 0x1F; if (b < 0xC2) return false; }
+                else if ((b & 0xF0) == 0xE0) { need = 2; cp = b & 0x0F; }
+                else if ((b & 0xF8) == 0xF0) { need = 3; cp = b & 0x07; if (b > 0xF4) return false; }
+                else return false;
+                if (i + need >= s.size()) return false;
+                for (std::size_t k = 1; k <= need; ++k) {
+                    if ((p[i + k] & 0xC0) != 0x80) return false;
+                    cp = (cp << 6) | (p[i + k] & 0x3F);
+                }
+                if ((need == 2 && cp < 0x800) || (need == 3 && cp < 0x10000) || cp > 0x10FFFF ||
+                    (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+                i += need + 1;
+            }
+            return true;
+        };
+        std::string sample = wide;
+        for (std::size_t len = 64; len <= sample.size(); len += 17) {
+            std::string_view view(sample.data(), len);
+            check(is_valid_utf8(view) == scalar_utf8(view, false), "UTF-8 SIMD matches scalar on mixed prefixes");
+        }
+        for (std::size_t pos = 0; pos < sample.size(); pos += 3) {
+            for (unsigned value : {0x00u, 0x7Fu, 0x80u, 0xC0u, 0xE0u, 0xF0u, 0xFFu}) {
+                std::string mutated = sample;
+                mutated[pos] = static_cast<char>(value);
+                check(is_valid_utf8(mutated) == scalar_utf8(mutated, false) &&
+                      is_valid_utf8_no_nul(mutated) == scalar_utf8(mutated, true),
+                      "UTF-8 SIMD matches scalar after boundary mutations");
+            }
+        }
+    }
 
     // StripedCounter concurrent stress (8 threads x 50,000 increments)
     StripedCounter sc;
@@ -905,8 +1030,8 @@ void test_low_level_primitives_and_crypto() {
     // SIMD find_crlfcrlf exhaustive length/offset/false-CRLF parity against std::string_view::find
     {
         bool crlf_ok = true;
-        // Lengths 0..80 with \r\n\r\n placed at every offset 0..len-4, preceded by deceptive \r\n and \r\r\n sequences.
-        for (std::size_t total = 0; total <= 80 && crlf_ok; ++total) {
+        // Lengths 0..320 with \r\n\r\n placed at every offset 0..len-4, preceded by deceptive \r\n and \r\r\n sequences.
+        for (std::size_t total = 0; total <= 320 && crlf_ok; ++total) {
             std::string base(total, 'A');
             for (std::size_t k = 0; k + 2 < total; k += 7) {
                 base[k] = '\r';
@@ -944,7 +1069,7 @@ void test_low_level_primitives_and_crypto() {
         check(crlf_ok, "SIMD find_crlfcrlf matches std::string_view::find across all boundaries and deceptive CRLFs");
 
         bool line_ok = true;
-        for (std::size_t total = 0; total <= 80 && line_ok; ++total) {
+        for (std::size_t total = 0; total <= 320 && line_ok; ++total) {
             std::string base(total, 'A');
             for (std::size_t k = 0; k + 2 < total; k += 5) {
                 base[k] = '\r';
@@ -977,16 +1102,22 @@ void test_low_level_primitives_and_crypto() {
         }
         check(line_ok, "SIMD find_crlf matches std::string_view::find across all boundaries and deceptive CRs");
 
-        // SIMD to_lower_hex_into parity across lengths 0..64 (including 16B trace_id and 32B SHA-256)
-        std::array<std::uint8_t, 64> raw{};
+        // SIMD to_lower_hex_into parity across lengths 0..192 (including 16B trace_id, 32B SHA-256, and 64B blocks)
+        std::array<std::uint8_t, 192> raw{};
         for (std::size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<std::uint8_t>((i * 199 + 7) & 0xFFu);
         bool hex_ok = true;
+        constexpr char digits[] = "0123456789abcdef";
         for (std::size_t len = 0; len <= raw.size() && hex_ok; ++len) {
             std::string dst(len * 2, '\0');
+            std::string expect(len * 2, '\0');
             to_lower_hex_into(dst.data(), std::span<const std::uint8_t>(raw.data(), len));
-            if (dst != to_lower_hex(std::span<const std::uint8_t>(raw.data(), len))) hex_ok = false;
+            for (std::size_t i = 0; i < len; ++i) {
+                expect[i * 2] = digits[raw[i] >> 4];
+                expect[i * 2 + 1] = digits[raw[i] & 0x0F];
+            }
+            if (dst != expect) hex_ok = false;
         }
-        check(hex_ok, "SIMD to_lower_hex_into matches to_lower_hex across lengths 0..64");
+        check(hex_ok, "SIMD to_lower_hex_into matches scalar hex across lengths 0..192");
     }
 
     // OS memory budget + unlinked temp file + mmap
@@ -1441,6 +1572,21 @@ void test_phase4_fast_paths_parity() {
             check(base64_decode_into(enc_std, stack_dst, out_len, false, true) &&
                       out_len == n && std::memcmp(stack_dst.data(), sub.data(), n) == 0,
                   "base64_decode_into standard padded parity");
+        }
+        std::vector<std::uint8_t> wide_dst(800);
+        for (std::size_t n : {192uz, 193uz, 240uz, 255uz, 256uz, 768uz}) {
+            std::vector<std::uint8_t> raw(n);
+            for (std::size_t i = 0; i < n; ++i) raw[i] = static_cast<std::uint8_t>(i * 37 + 11);
+            const auto sub = std::span<const std::uint8_t>(raw);
+            const auto enc = base64url_encode(sub);
+            std::size_t out_len = 0;
+            check(base64_decode_into(enc, wide_dst, out_len, true, false) &&
+                      out_len == n && std::memcmp(wide_dst.data(), sub.data(), n) == 0,
+                  "base64_decode_into long url-safe parity");
+            const auto enc_std = base64_encode(sub, false, true);
+            check(base64_decode_into(enc_std, wide_dst, out_len, false, true) &&
+                      out_len == n && std::memcmp(wide_dst.data(), sub.data(), n) == 0,
+                  "base64_decode_into long standard padded parity");
         }
         std::size_t out_len = 999;
         check(!base64_decode_into("AAAA", std::span<std::uint8_t>(stack_dst.data(), 2), out_len, false, true),

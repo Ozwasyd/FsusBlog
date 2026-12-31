@@ -9,7 +9,7 @@ namespace fsus::redis {
 namespace {
 
 [[nodiscard]] std::optional<std::size_t> find_crlf(std::string_view sv, std::size_t from) noexcept {
-    auto p = sv.find("\r\n", from);
+    auto p = fsus::find_crlf(sv, from);
     return p == std::string_view::npos ? std::nullopt : std::optional<std::size_t>(p);
 }
 
