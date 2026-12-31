@@ -12,6 +12,7 @@ module;
 #endif
 #if defined(__x86_64__)
 #include <immintrin.h>
+#include <cpuid.h>
 #endif
 module fsus.http.types;
 
@@ -393,10 +394,77 @@ static std::string html_escape_runs_avx2(std::string_view raw) {
     out.append(raw.data() + start, raw.size() - start);
     return out;
 }
+
+[[nodiscard]] static bool html_escape_use_avx512() noexcept {
+    static const bool enabled = []() noexcept -> bool {
+        unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) &&
+            ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u) {
+            return false;
+        }
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") != 0 && __builtin_cpu_supports("avx512bw") != 0;
+    }();
+    return enabled;
+}
+
+static void html_escape_emit(std::string& out, std::string_view raw, std::size_t& start, std::size_t pos) {
+    if (start == 0) out.reserve(raw.size() + 16);
+    out.append(raw.data() + start, pos - start);
+    switch (raw[pos]) {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        case '\'': out += "&#39;"; break;
+    }
+    start = pos + 1;
+}
+
+__attribute__((target("avx512f,avx512bw,avx2")))
+static std::string html_escape_runs_avx512(std::string_view raw) {
+    std::string out;
+    std::size_t start = 0;
+    std::size_t i = 0;
+    for (; raw.size() - i >= 64; i += 64) {
+        const auto v = _mm512_loadu_si512(raw.data() + i);
+        auto mask = _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8('&')) |
+                    _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8('<')) |
+                    _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8('>')) |
+                    _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8('"')) |
+                    _mm512_cmpeq_epi8_mask(v, _mm512_set1_epi8('\''));
+        while (mask != 0) {
+            html_escape_emit(out, raw, start, i + static_cast<std::size_t>(std::countr_zero(mask)));
+            mask &= mask - 1;
+        }
+    }
+    for (; raw.size() - i >= 32; i += 32) {
+        const auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(raw.data() + i));
+        const auto hit = _mm256_cmpeq_epi8(v, _mm256_set1_epi8('&')) |
+                         _mm256_cmpeq_epi8(v, _mm256_set1_epi8('<')) |
+                         _mm256_cmpeq_epi8(v, _mm256_set1_epi8('>')) |
+                         _mm256_cmpeq_epi8(v, _mm256_set1_epi8('"')) |
+                         _mm256_cmpeq_epi8(v, _mm256_set1_epi8('\''));
+        auto mask = static_cast<std::uint32_t>(_mm256_movemask_epi8(hit));
+        while (mask != 0) {
+            html_escape_emit(out, raw, start, i + static_cast<std::size_t>(std::countr_zero(mask)));
+            mask &= mask - 1;
+        }
+    }
+    for (; i < raw.size(); ++i) {
+        const char ch = raw[i];
+        if (ch == '&' || ch == '<' || ch == '>' || ch == '"' || ch == '\'') html_escape_emit(out, raw, start, i);
+    }
+    _mm256_zeroupper();
+    if (start == 0) return std::string(raw);
+    out.append(raw.data() + start, raw.size() - start);
+    return out;
+}
 #endif
 
 std::string html_escape(std::string_view raw) {
 #if defined(__x86_64__)
+    if (raw.size() >= 256 && html_escape_use_avx512()) return html_escape_runs_avx512(raw);
     if (raw.size() >= 64 && fsus::detail::has_avx2()) return html_escape_runs_avx2(raw);
 #endif
     std::string out;

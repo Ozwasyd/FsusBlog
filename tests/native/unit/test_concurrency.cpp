@@ -1103,7 +1103,7 @@ void test_lock_free_primitives_and_hot_paths() {
                   "Router reverse scan preserves dot-prefixed segment and fast-path classification");
         }
 
-        for (std::size_t n : {63uz,64uz,65uz,127uz,128uz,129uz,511uz,1024uz}) {
+        for (std::size_t n : {63uz,64uz,65uz,127uz,128uz,129uz,255uz,256uz,257uz,511uz,1024uz}) {
             std::string plain(n, 'a');
             check(http::url_decode(plain, false) == plain, "Long undecoded path parity");
             check(http::url_decode(plain, true) == plain, "Long ordinary query parity");
