@@ -2358,15 +2358,25 @@ void kem_decode_u10_avx2(KemPoly u[3], const std::uint8_t* in960) noexcept {
 #if !defined(__AVX2__)
 __attribute__((target("avx2")))
 #endif
-inline std::uint16_t kem_pack4_nib_sse(__m128i n) noexcept {
-    const __m128i vmul = _mm_set1_epi32(1290168);
-    const __m128i v0f64 = _mm_set_epi32(0, 0x0F, 0, 0x0F);
-    const __m128i ev = _mm_and_si128(_mm_srli_epi64(_mm_mul_epu32(n, vmul), 32), v0f64);
-    const __m128i od = _mm_and_si128(_mm_srli_epi64(_mm_mul_epu32(_mm_srli_epi64(n, 32), vmul), 32), v0f64);
-    const __m128i nib = _mm_or_si128(ev, _mm_slli_epi64(od, 4));
+inline std::uint16_t kem_pack4_nib_from_sse(__m128i nib) noexcept {
     const std::uint32_t b0 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(nib));
     const std::uint32_t b1 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(nib, 8)));
     return static_cast<std::uint16_t>(b0 | (b1 << 8));
+}
+
+#if !defined(__AVX2__)
+__attribute__((target("avx2")))
+#endif
+inline std::uint32_t kem_pack8_nib_avx2(__m256i n) noexcept {
+    const __m256i vmul = _mm256_set1_epi32(1290168);
+    const __m256i v0f64 = _mm256_set_epi32(0, 0x0F, 0, 0x0F, 0, 0x0F, 0, 0x0F);
+    const __m256i ev = _mm256_and_si256(_mm256_srli_epi64(_mm256_mul_epu32(n, vmul), 32), v0f64);
+    const __m256i od = _mm256_and_si256(
+        _mm256_srli_epi64(_mm256_mul_epu32(_mm256_srli_epi64(n, 32), vmul), 32), v0f64);
+    const __m256i nib = _mm256_or_si256(ev, _mm256_slli_epi64(od, 4));
+    const std::uint16_t lo = kem_pack4_nib_from_sse(_mm256_castsi256_si128(nib));
+    const std::uint16_t hi = kem_pack4_nib_from_sse(_mm256_extracti128_si256(nib, 1));
+    return static_cast<std::uint32_t>(lo) | (static_cast<std::uint32_t>(hi) << 16);
 }
 
 #if !defined(__AVX2__)
@@ -2379,10 +2389,10 @@ void kem_encode_v4_avx2(std::uint8_t* out128, const KemPoly& v) noexcept {
         const __m256i c = kem_canon_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(v.c + 16 * i)));
         const __m256i n0 = _mm256_add_epi32(_mm256_slli_epi32(_mm256_unpacklo_epi16(c, zero), 4), v1664);
         const __m256i n1 = _mm256_add_epi32(_mm256_slli_epi32(_mm256_unpackhi_epi16(c, zero), 4), v1664);
-        const std::uint32_t w0 = static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm256_castsi256_si128(n0))) |
-            (static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm256_castsi256_si128(n1))) << 16);
-        const std::uint32_t w1 = static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm256_extracti128_si256(n0, 1))) |
-            (static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm256_extracti128_si256(n1, 1))) << 16);
+        const std::uint32_t p0 = kem_pack8_nib_avx2(n0);
+        const std::uint32_t p1 = kem_pack8_nib_avx2(n1);
+        const std::uint32_t w0 = (p0 & 0xFFFFu) | (p1 << 16);
+        const std::uint32_t w1 = (p0 >> 16) | (p1 & 0xFFFF0000u);
         std::memcpy(out128 + 8 * i, &w0, 4);
         std::memcpy(out128 + 8 * i + 4, &w1, 4);
     }
@@ -2573,14 +2583,14 @@ void kem_encode_v4_avx512(std::uint8_t* out128, const KemPoly& v) noexcept {
         const __m512i c = kem_canon_avx512(_mm512_loadu_si512(v.c + 32 * i));
         const __m512i n0 = _mm512_add_epi32(_mm512_slli_epi32(_mm512_unpacklo_epi16(c, zero), 4), v1664);
         const __m512i n1 = _mm512_add_epi32(_mm512_slli_epi32(_mm512_unpackhi_epi16(c, zero), 4), v1664);
-        const std::uint32_t w0 = static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm512_castsi512_si128(n0))) |
-            (static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm512_castsi512_si128(n1))) << 16);
-        const std::uint32_t w1 = static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm512_extracti32x4_epi32(n0, 1))) |
-            (static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm512_extracti32x4_epi32(n1, 1))) << 16);
-        const std::uint32_t w2 = static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm512_extracti32x4_epi32(n0, 2))) |
-            (static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm512_extracti32x4_epi32(n1, 2))) << 16);
-        const std::uint32_t w3 = static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm512_extracti32x4_epi32(n0, 3))) |
-            (static_cast<std::uint32_t>(kem_pack4_nib_sse(_mm512_extracti32x4_epi32(n1, 3))) << 16);
+        const std::uint32_t p0_lo = kem_pack8_nib_avx2(_mm512_castsi512_si256(n0));
+        const std::uint32_t p1_lo = kem_pack8_nib_avx2(_mm512_castsi512_si256(n1));
+        const std::uint32_t p0_hi = kem_pack8_nib_avx2(_mm512_extracti64x4_epi64(n0, 1));
+        const std::uint32_t p1_hi = kem_pack8_nib_avx2(_mm512_extracti64x4_epi64(n1, 1));
+        const std::uint32_t w0 = (p0_lo & 0xFFFFu) | (p1_lo << 16);
+        const std::uint32_t w1 = (p0_lo >> 16) | (p1_lo & 0xFFFF0000u);
+        const std::uint32_t w2 = (p0_hi & 0xFFFFu) | (p1_hi << 16);
+        const std::uint32_t w3 = (p0_hi >> 16) | (p1_hi & 0xFFFF0000u);
         std::memcpy(out128 + 16 * i, &w0, 4);
         std::memcpy(out128 + 16 * i + 4, &w1, 4);
         std::memcpy(out128 + 16 * i + 8, &w2, 4);
