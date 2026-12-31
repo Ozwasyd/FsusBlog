@@ -815,6 +815,27 @@ void test_low_level_primitives_and_crypto() {
 
         const auto hmac_vec = crypto::hmac_sha1(as_bytes("Jefe"), as_bytes("what do ya want for nothing?"));
         check(to_lower_hex(hmac_vec) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79", "RFC 2202 HMAC-SHA1 vector");
+        std::array<std::uint8_t, 20> hmac_key_0b{};
+        hmac_key_0b.fill(0x0b);
+        const auto hmac_hi = crypto::hmac_sha1(hmac_key_0b, as_bytes("Hi There"));
+        check(to_lower_hex(hmac_hi) == "b617318655057264e28bc0b6fb378c8ef146be00", "RFC 2202 HMAC-SHA1 Hi There vector");
+        std::array<std::uint8_t, 20> hmac_key_aa{};
+        hmac_key_aa.fill(0xaa);
+        std::array<std::uint8_t, 50> hmac_dd{};
+        hmac_dd.fill(0xdd);
+        const auto hmac_50 = crypto::hmac_sha1(hmac_key_aa, hmac_dd);
+        check(to_lower_hex(hmac_50) == "125d7342b9ac11cd91a39af48aa17b4f63f175d3", "RFC 2202 HMAC-SHA1 50-byte vector");
+        std::array<std::uint8_t, 80> hmac_key_long{};
+        hmac_key_long.fill(0xaa);
+        const auto hmac_long_key = crypto::hmac_sha1(
+            hmac_key_long, as_bytes("Test Using Larger Than Block-Size Key - Hash Key First"));
+        check(to_lower_hex(hmac_long_key) == "aa4ae5e15272d00e95705637ce8a3b55ed402112",
+              "RFC 2202 HMAC-SHA1 long-key vector");
+        const auto hmac_long_both = crypto::hmac_sha1(
+            hmac_key_long,
+            as_bytes("Test Using Larger Than Block-Size Key and Larger Than One Block-Size Data"));
+        check(to_lower_hex(hmac_long_both) == "e8e99d0f45237d786d6bbaa7965c7808bbff1a91",
+              "RFC 2202 HMAC-SHA1 long-key long-data vector");
     }
 
     std::array<std::uint8_t, 32> ed_seed{};

@@ -1410,25 +1410,65 @@ std::array<std::uint8_t, 20> sha1(std::span<const std::uint8_t> data) noexcept {
 }
 
 std::array<std::uint8_t, 20> hmac_sha1(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept {
-    std::array<std::uint8_t, 64> kpad{};
+    alignas(16) std::array<std::uint8_t, 64> kpad{};
     if (key.size() > 64) {
         auto hk = sha1(key);
         std::memcpy(kpad.data(), hk.data(), hk.size());
     } else if (!key.empty()) {
         std::memcpy(kpad.data(), key.data(), key.size());
     }
-    std::array<std::uint8_t, 64> ipad{};
-    std::array<std::uint8_t, 84> outer{};
+    alignas(16) std::uint8_t blk[128];
     for (std::size_t i = 0; i < 64; ++i) {
-        ipad[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x36u);
-        outer[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x5Cu);
+        blk[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x36u);
     }
-    Sha1State inner_st;
-    inner_st.update(ipad);
-    if (!msg.empty()) inner_st.update(msg);
-    auto ih = inner_st.finalize();
-    std::memcpy(outer.data() + 64, ih.data(), 20);
-    return sha1(outer);
+
+    Sha1State inner;
+    if (msg.size() < 56) {
+        if (!msg.empty()) std::memcpy(blk + 64, msg.data(), msg.size());
+        blk[64 + msg.size()] = 0x80u;
+        std::memset(blk + 65 + msg.size(), 0, 55 - msg.size());
+        write_u64_be(blk + 120, (64ULL + msg.size()) * 8ULL);
+        inner.compress_blocks(blk, 2);
+    } else {
+        inner.compress_blocks(blk, 1);
+        const std::size_t full_blocks = msg.size() >> 6;
+        if (full_blocks > 0) inner.compress_blocks(msg.data(), full_blocks);
+        const std::size_t off = full_blocks << 6;
+        const std::size_t rem = msg.size() - off;
+        if (rem > 0) std::memcpy(blk, msg.data() + off, rem);
+        blk[rem] = 0x80u;
+        const std::size_t nblocks = (rem < 56) ? 1uz : 2uz;
+        const std::size_t end = nblocks << 6;
+        std::memset(blk + rem + 1, 0, (end - 8) - (rem + 1));
+        write_u64_be(blk + end - 8, (64ULL + msg.size()) * 8ULL);
+        inner.compress_blocks(blk, nblocks);
+    }
+
+    for (std::size_t i = 0; i < 64; ++i) {
+        blk[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x5Cu);
+    }
+    write_u32_be(blk + 64, inner.h0);
+    write_u32_be(blk + 68, inner.h1);
+    write_u32_be(blk + 72, inner.h2);
+    write_u32_be(blk + 76, inner.h3);
+    write_u32_be(blk + 80, inner.h4);
+    blk[84] = 0x80u;
+    std::memset(blk + 85, 0, 35);
+    write_u64_be(blk + 120, (64ULL + 20ULL) * 8ULL);
+    Sha1State outer;
+    outer.compress_blocks(blk, 2);
+
+    std::array<std::uint8_t, 20> out{};
+    write_u32_be(out.data() + 0, outer.h0);
+    write_u32_be(out.data() + 4, outer.h1);
+    write_u32_be(out.data() + 8, outer.h2);
+    write_u32_be(out.data() + 12, outer.h3);
+    write_u32_be(out.data() + 16, outer.h4);
+    sec::secure_zero(kpad);
+    sec::secure_zero(blk, sizeof(blk));
+    sec::secure_zero(&inner, sizeof(inner));
+    sec::secure_zero(&outer, sizeof(outer));
+    return out;
 }
 
 std::array<std::uint8_t, 32> hmac_sha256(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept {

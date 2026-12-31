@@ -1120,6 +1120,21 @@ void run_sha2_benchmarks() {
     measure.operator()<crypto::Sha256>("SHA-256");
     measure.operator()<crypto::Sha384>("SHA-384");
     measure.operator()<crypto::Sha512>("SHA-512");
+    const std::array<std::uint8_t, 20> hmac_key{
+        0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b,
+        0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b, 0x0b};
+    for (const std::size_t size : {8, 20, 64, 256, 1024, 4096, 16384}) {
+        const std::size_t count = std::max<std::size_t>(64, 8 * 1048576 / (size + 128));
+        std::uint32_t checksum = 0;
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto digest = crypto::hmac_sha1(hmac_key, input.subspan(i & 63, size));
+            checksum += digest[i % digest.size()];
+        }
+        const auto ns = static_cast<double>(monotonic_ns() - start) / count;
+        std::cout << std::format("HMAC-SHA1 bytes={} n={} {:.2f} ns/op {:.1f} MiB/s sum={}\n",
+            size, count, ns, 1e9 * size / (ns * 1048576.0), checksum);
+    }
 }
 
 // Keep context setup outside the measurement, as on a persistent TLS/QUIC connection.
