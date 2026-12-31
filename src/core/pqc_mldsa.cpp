@@ -1995,6 +1995,88 @@ void dsa_unpack_eta4(std::int32_t p[256], const std::uint8_t* in128) noexcept {
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+[[gnu::target("avx2")]] inline __m256i dsa_unpack8_z20_avx2(const std::uint8_t* in20) noexcept {
+    const __m256i vidx = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, 1, 2, -1, 2, 3, 4, -1, 5, 6, 7, -1, 7, 8, 9, -1));
+    const __m256i vmask = _mm256_set1_epi32(0xFFFFF);
+    const __m256i vgamma1 = _mm256_set1_epi32(kDsaGamma1);
+    const __m128i lo_bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in20));
+    const __m128i hi_bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in20 + 10));
+    const __m256i raw = _mm256_inserti128_si256(_mm256_castsi128_si256(lo_bytes), hi_bytes, 1);
+    const __m256i shuf = _mm256_shuffle_epi8(raw, vidx);
+    const __m256i u = _mm256_and_si256(_mm256_blend_epi16(shuf, _mm256_srli_epi32(shuf, 4), 0xCC), vmask);
+    return _mm256_sub_epi32(vgamma1, u);
+}
+
+[[gnu::target("avx2")]] void dsa_pack_z20_avx2(std::uint8_t* out640, const std::int32_t p[256]) noexcept {
+    const __m256i vpack = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, 1, 2, 3, 4, 8, 9, 10, 11, 12, -1, -1, -1, -1, -1, -1));
+    const __m256i vgamma1 = _mm256_set1_epi32(kDsaGamma1);
+    const __m256i v64_lo = _mm256_set_epi32(0, -1, 0, -1, 0, -1, 0, -1);
+    for (std::size_t i = 0; i < 32; ++i) {
+        const __m256i t = _mm256_sub_epi32(
+            vgamma1, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 8 * i)));
+        const __m256i even = _mm256_and_si256(t, v64_lo);
+        const __m256i odd = _mm256_slli_epi64(_mm256_srli_epi64(t, 32), 20);
+        const __m256i bytes = _mm256_shuffle_epi8(_mm256_or_si256(even, odd), vpack);
+        const __m128i lo = _mm256_castsi256_si128(bytes);
+        const __m128i hi = _mm256_extracti128_si256(bytes, 1);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out640 + 20 * i), lo);
+        const std::uint16_t lo2 = static_cast<std::uint16_t>(_mm_extract_epi16(lo, 4));
+        std::memcpy(out640 + 20 * i + 8, &lo2, 2);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out640 + 20 * i + 10), hi);
+        const std::uint16_t hi2 = static_cast<std::uint16_t>(_mm_extract_epi16(hi, 4));
+        std::memcpy(out640 + 20 * i + 18, &hi2, 2);
+    }
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx2")]] void dsa_unpack_z20_avx2(std::int32_t p[256], const std::uint8_t* in640) noexcept {
+    for (std::size_t i = 0; i < 31; ++i) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + 8 * i), dsa_unpack8_z20_avx2(in640 + 20 * i));
+    }
+    alignas(32) std::uint8_t tail[32]{};
+    std::memcpy(tail, in640 + 620, 20);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + 248), dsa_unpack8_z20_avx2(tail));
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx2")]] void dsa_unpack_z20_dual_avx2(
+    std::int32_t p0[256], std::int32_t p1[256], const std::uint8_t* in640) noexcept {
+    for (std::size_t i = 0; i < 31; ++i) {
+        const __m256i v = dsa_unpack8_z20_avx2(in640 + 20 * i);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + 8 * i), v);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + 8 * i), v);
+    }
+    alignas(32) std::uint8_t tail[32]{};
+    std::memcpy(tail, in640 + 620, 20);
+    const __m256i last = dsa_unpack8_z20_avx2(tail);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p0 + 248), last);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p1 + 248), last);
+    _mm256_zeroupper();
+}
+
+[[gnu::target("avx2")]] [[nodiscard]] bool dsa_unpack_z20_chknorm_avx2(
+    std::int32_t p[256], const std::uint8_t* in640, std::int32_t bound) noexcept {
+    const __m256i vbound_m1 = _mm256_set1_epi32(bound - 1);
+    __m256i bad = _mm256_setzero_si256();
+    for (std::size_t i = 0; i < 31; ++i) {
+        const __m256i v = dsa_unpack8_z20_avx2(in640 + 20 * i);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + 8 * i), v);
+        bad = _mm256_or_si256(bad, _mm256_cmpgt_epi32(_mm256_abs_epi32(v), vbound_m1));
+    }
+    alignas(32) std::uint8_t tail[32]{};
+    std::memcpy(tail, in640 + 620, 20);
+    const __m256i last = dsa_unpack8_z20_avx2(tail);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(p + 248), last);
+    bad = _mm256_or_si256(bad, _mm256_cmpgt_epi32(_mm256_abs_epi32(last), vbound_m1));
+    const bool failed = _mm256_movemask_epi8(bad) != 0;
+    _mm256_zeroupper();
+    return failed;
+}
+#endif
+
 // 20-bit packing for z and y (gamma1 = 2^19 -> 640 bytes per poly; 4 coeffs -> 10 bytes)
 void dsa_pack_z20(std::uint8_t* out640, const std::int32_t p[256]) noexcept {
 #if defined(__aarch64__)
@@ -2014,6 +2096,10 @@ void dsa_pack_z20(std::uint8_t* out640, const std::int32_t p[256]) noexcept {
         std::memcpy(out640 + 10 * i + 8, &hi2, 2);
     }
 #elif defined(__x86_64__) && defined(__SSE4_1__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_pack_z20_avx2(out640, p);
+        return;
+    }
     const __m128i vpack = _mm_setr_epi8(0, 1, 2, 3, 4, 8, 9, 10, 11, 12, -1, -1, -1, -1, -1, -1);
     const __m128i vgamma1 = _mm_set1_epi32(kDsaGamma1);
     const __m128i v64_lo = _mm_set_epi32(0, -1, 0, -1);
@@ -2063,6 +2149,10 @@ void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
         p[2 * i + 1] = kDsaGamma1 - static_cast<std::int32_t>(t1);
     }
 #elif defined(__x86_64__) && defined(__SSE4_1__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_unpack_z20_avx2(p, in640);
+        return;
+    }
     const __m128i vidx = _mm_setr_epi8(0, 1, 2, -1, 2, 3, 4, -1, 5, 6, 7, -1, 7, 8, 9, -1);
     const __m128i vmask = _mm_set1_epi32(0xFFFFF);
     const __m128i vgamma1 = _mm_set1_epi32(kDsaGamma1);
@@ -2118,6 +2208,10 @@ void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
         p0[2 * i + 1] = v1; p1[2 * i + 1] = v1;
     }
 #elif defined(__x86_64__) && defined(__SSE4_1__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_unpack_z20_dual_avx2(p0, p1, in640);
+        return;
+    }
     const __m128i vidx = _mm_setr_epi8(0, 1, 2, -1, 2, 3, 4, -1, 5, 6, 7, -1, 7, 8, 9, -1);
     const __m128i vmask = _mm_set1_epi32(0xFFFFF);
     const __m128i vgamma1 = _mm_set1_epi32(kDsaGamma1);
@@ -2177,6 +2271,9 @@ void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
     }
     return (vmaxvq_u32(bad) | tail_bad) != 0u;
 #elif defined(__x86_64__) && defined(__SSE4_1__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        return dsa_unpack_z20_chknorm_avx2(p, in640, bound);
+    }
     const __m128i vidx = _mm_setr_epi8(0, 1, 2, -1, 2, 3, 4, -1, 5, 6, 7, -1, 7, 8, 9, -1);
     const __m128i vmask = _mm_set1_epi32(0xFFFFF);
     const __m128i vgamma1 = _mm_set1_epi32(kDsaGamma1);
