@@ -299,16 +299,16 @@ void keccak_f1600(std::uint64_t state[25]) noexcept {
         return;
     }
 #elif defined(__x86_64__)
-    if (x86_has_avx512f()) {
-        fsus_keccak_f1600_x1_avx512(state);
-        return;
-    }
 #if defined(__clang__) || defined(__GNUC__)
     if (x86_has_bmi12()) [[likely]] {
         keccak_f1600_bmi2(state);
         return;
     }
 #endif
+    if (x86_has_avx512f()) {
+        fsus_keccak_f1600_x1_avx512(state);
+        return;
+    }
 #endif
     keccak_f1600_scalar(state);
 }
