@@ -2628,6 +2628,10 @@ template <bool Is420>
             alignas(16) std::int16_t pending_coef[64];
             int pending = -1;
             std::uint8_t pending_flags = 0;
+            const bool pair_same_comp = pair_mcu && fsus::detail::has_avx2();
+            alignas(16) std::int16_t pending_comp_coef[3][64];
+            std::uint8_t pending_comp_flags[3]{};
+            bool pending_comp_ac[3]{};
 #endif
             for (int bi = 0; bi < n_blks; ++bi) {
                 const int ci = kCompIdx[bi];
@@ -2762,6 +2766,13 @@ template <bool Is420>
 #endif
                     blks[bi][0] = v; blks[bi][1] = v; blks[bi][2] = v; blks[bi][3] = v;
                     blks[bi][4] = v; blks[bi][5] = v; blks[bi][6] = v; blks[bi][7] = v;
+#if defined(__x86_64__) && defined(__SSSE3__)
+                    if (pair_same_comp && bi >= 3 && pending_comp_ac[bi % 3]) {
+                        idct_8x8_simd_s16_rows_t_sse(
+                            pending_comp_coef[bi % 3], pending_comp_flags[bi % 3], blks[bi % 3]);
+                        pending_comp_ac[bi % 3] = false;
+                    }
+#endif
                 } else {
                     if (dc_val < -32768 || dc_val > 32767) [[unlikely]] return Jpeg444Status::Fallback;
                     coef16[0] = static_cast<std::int16_t>(dc_val);
@@ -2769,7 +2780,24 @@ template <bool Is420>
 #if defined(__aarch64__) || defined(__ARM_NEON)
                         idct_8x8_simd_s16_rows_t(coef16, hi_flags, blks[bi]);
 #else
-                        if (pending >= 0) {
+                        if (pair_same_comp) {
+                            const int ci_pair = bi % 3;
+                            if (bi < 3) {
+                                std::memcpy(pending_comp_coef[ci_pair], coef16, sizeof pending_comp_coef[ci_pair]);
+                                pending_comp_flags[ci_pair] = hi_flags;
+                                pending_comp_ac[ci_pair] = true;
+                            } else if (pending_comp_ac[ci_pair] && (pending_comp_flags[ci_pair] || hi_flags)) {
+                                idct_pair(pending_comp_coef[ci_pair], coef16, blks[ci_pair], blks[bi]);
+                                pending_comp_ac[ci_pair] = false;
+                            } else {
+                                if (pending_comp_ac[ci_pair]) {
+                                    idct_8x8_simd_s16_rows_t_sse(
+                                        pending_comp_coef[ci_pair], pending_comp_flags[ci_pair], blks[ci_pair]);
+                                    pending_comp_ac[ci_pair] = false;
+                                }
+                                idct_8x8_simd_s16_rows_t_sse(coef16, hi_flags, blks[bi]);
+                            }
+                        } else if (pending >= 0) {
                             idct_pair(pending_coef, coef16, blks[pending], blks[bi]);
                             pending = -1;
                         } else if (bi + 1 < n_blks && hi_flags && fsus::detail::has_avx2()) {
@@ -2781,6 +2809,13 @@ template <bool Is420>
                         }
 #endif
                     } else {
+#if defined(__x86_64__) && defined(__SSSE3__)
+                        if (pair_same_comp && bi >= 3 && pending_comp_ac[bi % 3]) {
+                            idct_8x8_simd_s16_rows_t_sse(
+                                pending_comp_coef[bi % 3], pending_comp_flags[bi % 3], blks[bi % 3]);
+                            pending_comp_ac[bi % 3] = false;
+                        }
+#endif
                         idct_8x8_safe_from_s16_t_simd(coef16, blks[bi]);
                     }
                     if ((hi_flags & 1u) == 0u) [[likely]] {
@@ -2793,6 +2828,14 @@ template <bool Is420>
 
 #if defined(__x86_64__) && defined(__SSSE3__)
             if (pending >= 0) idct_8x8_simd_s16_rows_t_sse(pending_coef, pending_flags, blks[pending]);
+            if (pair_same_comp) {
+                for (int ci_pair = 0; ci_pair < 3; ++ci_pair) {
+                    if (pending_comp_ac[ci_pair]) {
+                        idct_8x8_simd_s16_rows_t_sse(
+                            pending_comp_coef[ci_pair], pending_comp_flags[ci_pair], blks[ci_pair]);
+                    }
+                }
+            }
 #endif
             if constexpr (Is420) {
                 std::uint8_t* row = strip_base + static_cast<std::size_t>(mx * 16) * 4;
