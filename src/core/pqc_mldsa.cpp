@@ -1209,11 +1209,10 @@ inline void dsa_polyvec_dot5_sub_x2(
     std::size_t weight = 0;
     for (int n = 0; n < 256; n += 16) {
         const __m512i v = _mm512_add_epi32(_mm512_loadu_si512(r0_poly + n), _mm512_loadu_si512(ct0_poly + n));
-        std::uint64_t packed = 0;
-        std::memcpy(&packed, w1_packed_128 + (n >> 1), 8);
-        alignas(64) std::int32_t nib[16];
-        for (int k = 0; k < 16; ++k) nib[k] = static_cast<std::int32_t>((packed >> (4 * k)) & 0x0Fu);
-        const __m512i w1 = _mm512_loadu_si512(nib);
+        const __m128i packed = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(w1_packed_128 + (n >> 1)));
+        const __m128i lo = _mm_and_si128(packed, _mm_set1_epi8(0x0f));
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), _mm_set1_epi8(0x0f));
+        const __m512i w1 = _mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi));
         const __mmask16 hi_out = _mm512_cmpgt_epi32_mask(v, vg2);
         const __mmask16 lo_out = _mm512_cmpgt_epi32_mask(vng2, v);
         const __mmask16 eq_neg = _mm512_cmpeq_epi32_mask(v, vng2);
