@@ -291,6 +291,7 @@ constexpr DsaTables kDsaTbl = build_dsa_tables();
 #if defined(__x86_64__)
 inline bool dsa_has_ifma() noexcept {
     // Full signing/verification improved on Intel family 6 model 0xAD.
+    // Verify improved on Intel family 6 model 0xCF with no signing regression.
     // The same IFMA kernels were slower on the tested AMD host. Default
     // unknown microarchitectures to the established AVX2/scalar paths.
     static const bool enabled = []() noexcept {
@@ -303,7 +304,7 @@ inline bool dsa_has_ifma() noexcept {
         if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
         const auto family = (a >> 8) & 0xfu;
         const auto model = ((a >> 4) & 0xfu) | ((a >> 12) & 0xf0u);
-        return family == 6u && model == 0xadu;
+        return family == 6u && (model == 0xadu || model == 0xcfu);
     }();
     return enabled;
 }
