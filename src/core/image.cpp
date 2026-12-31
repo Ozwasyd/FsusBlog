@@ -148,6 +148,18 @@ std::size_t png_sub_encode_avx512(const std::uint8_t* row, std::uint8_t* dst, st
     return x;
 }
 
+__attribute__((target("avx512f,avx512bw")))
+std::size_t png_up_unfilter_avx512(const std::uint8_t* fdata, const std::uint8_t* prev,
+                                   std::uint8_t* cur, std::size_t x, std::size_t stride) noexcept {
+    for (; x + 64 <= stride; x += 64) {
+        const auto v = _mm512_loadu_si512(fdata + x);
+        const auto up = _mm512_loadu_si512(prev + x);
+        _mm512_storeu_si512(cur + x, _mm512_add_epi8(v, up));
+    }
+    _mm256_zeroupper();
+    return x;
+}
+
 #endif
 
 std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
@@ -347,6 +359,9 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                     vst1q_u8(cur + x, vaddq_u8(vld1q_u8(fdata + x), vld1q_u8(prev + x)));
                 }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+                if (stride >= 512 && image_has_avx512bw()) {
+                    x = png_up_unfilter_avx512(fdata, prev, cur, x, stride);
+                }
                 if (stride >= 32 && fsus::detail::has_avx2()) {
                     [&]() __attribute__((target("avx2"))) {
                         for (; x + 32 <= stride; x += 32) {
