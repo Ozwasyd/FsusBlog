@@ -800,9 +800,9 @@ struct JpegDcHuffTable : JpegHuffBase {
 };
 
 struct JpegAcHuffTable : JpegHuffBase {
-    static constexpr int FastAcBits = 11;
+    static constexpr int FastAcBits = 12;
     static constexpr int FastAcSize = 1 << FastAcBits;
-    // Fused AC Huffman + extra-bits 11-bit LUT: (signed_val << 16) | (run << 4) | total_bits;
+    // Fused AC Huffman + extra-bits 12-bit LUT: (signed_val << 16) | (run << 4) | total_bits;
     // val == 0 && run == 0 -> EOB; val == 0 && run == 15 -> ZRL; 0 -> miss.
     alignas(64) std::array<std::int32_t, FastAcSize> fast_ac;
 };
@@ -3454,7 +3454,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                 bool has_ac = false;
                                 int k = 1;
                                 if (!use_safe) [[likely]] {
-                                    // Fast AC decode loop: fused 10-bit fast_ac LUT + transposed ZigZag_T scatter!
+                                    // Fast AC decode loop: fused 12-bit fast_ac LUT + transposed ZigZag_T scatter!
                                     while (k < 64) {
                                         if (bit_cnt < 24) JPEG_REFILL();
                                         if (bit_cnt >= JpegAcHuffTable::FastAcBits) [[likely]] {
