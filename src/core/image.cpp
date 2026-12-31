@@ -1802,6 +1802,59 @@ inline void idct_1d_8col_sse_top4(
     _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out + 48), _mm_unpackhi_epi16(rg_hi, ba_hi));
 }
 
+__attribute__((target("avx2")))
+inline void ycbcr16_to_rgba_row16_avx2(
+    __m128i y0, __m128i cb0, __m128i cr0,
+    __m128i y1, __m128i cb1, __m128i cr1,
+    std::uint8_t* rgba_out) noexcept {
+    const __m256i c128  = _mm256_set1_epi16(128);
+    const __m256i c127  = _mm256_set1_epi16(127);
+    const __m256i cm128 = _mm256_set1_epi16(-128);
+    const __m256i r64   = _mm256_set1_epi16(64);
+    const __m256i w179  = _mm256_set1_epi16(179);
+    const __m256i w44   = _mm256_set1_epi16(44);
+    const __m256i w91   = _mm256_set1_epi16(91);
+    const __m256i w227  = _mm256_set1_epi16(227);
+    const __m256i y  = _mm256_inserti128_si256(_mm256_castsi128_si256(y0), y1, 1);
+    const __m256i cb = _mm256_inserti128_si256(_mm256_castsi128_si256(cb0), cb1, 1);
+    const __m256i cr = _mm256_inserti128_si256(_mm256_castsi128_si256(cr0), cr1, 1);
+    const __m256i y16  = _mm256_add_epi16(_mm256_max_epi16(_mm256_min_epi16(y,  c127), cm128), c128);
+    const __m256i cb16 = _mm256_max_epi16(_mm256_min_epi16(cb, c127), cm128);
+    const __m256i cr16 = _mm256_max_epi16(_mm256_min_epi16(cr, c127), cm128);
+    const __m256i r16  = _mm256_add_epi16(y16, _mm256_srai_epi16(_mm256_add_epi16(_mm256_mullo_epi16(cr16, w179), r64), 7));
+    const __m256i g16  = _mm256_sub_epi16(y16, _mm256_srai_epi16(_mm256_add_epi16(_mm256_add_epi16(_mm256_mullo_epi16(cb16, w44), _mm256_mullo_epi16(cr16, w91)), r64), 7));
+    const __m256i b16  = _mm256_add_epi16(y16, _mm256_srai_epi16(_mm256_add_epi16(_mm256_mullo_epi16(cb16, w227), r64), 7));
+    const __m128i ra = _mm256_castsi256_si128(r16);
+    const __m128i rb = _mm256_extracti128_si256(r16, 1);
+    const __m128i ga = _mm256_castsi256_si128(g16);
+    const __m128i gb = _mm256_extracti128_si256(g16, 1);
+    const __m128i ba = _mm256_castsi256_si128(b16);
+    const __m128i bb = _mm256_extracti128_si256(b16, 1);
+    const __m128i r8 = _mm_packus_epi16(ra, rb);
+    const __m128i g8 = _mm_packus_epi16(ga, gb);
+    const __m128i b8 = _mm_packus_epi16(ba, bb);
+    const __m128i a8 = _mm_set1_epi8(-1);
+    const __m128i rg_lo = _mm_unpacklo_epi8(r8, g8);
+    const __m128i ba_lo = _mm_unpacklo_epi8(b8, a8);
+    const __m128i rg_hi = _mm_unpackhi_epi8(r8, g8);
+    const __m128i ba_hi = _mm_unpackhi_epi8(b8, a8);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out +  0), _mm_unpacklo_epi16(rg_lo, ba_lo));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out + 16), _mm_unpackhi_epi16(rg_lo, ba_lo));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out + 32), _mm_unpacklo_epi16(rg_hi, ba_hi));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out + 48), _mm_unpackhi_epi16(rg_hi, ba_hi));
+}
+
+[[gnu::always_inline]] inline void ycbcr16_to_rgba_row16(
+    __m128i y0, __m128i cb0, __m128i cr0,
+    __m128i y1, __m128i cb1, __m128i cr1,
+    std::uint8_t* rgba_out) noexcept {
+    if (fsus::detail::has_avx2()) {
+        ycbcr16_to_rgba_row16_avx2(y0, cb0, cr0, y1, cb1, cr1, rgba_out);
+        return;
+    }
+    ycbcr16_to_rgba_row16_sse(y0, cb0, cr0, y1, cb1, cr1, rgba_out);
+}
+
 inline std::uint64_t pack_quantized_sse(
     __m128i qr0, __m128i qr1, __m128i qr2, __m128i qr3,
     __m128i qr4, __m128i qr5, __m128i qr6, __m128i qr7, std::int16_t out_zz[64]) noexcept {
@@ -2724,11 +2777,11 @@ template <bool Is420>
                         const JpegSimdRow cb_r = _mm_unpackhi_epi16(blks[4][cy], blks[4][cy]);
                         const JpegSimdRow cr_l = _mm_unpacklo_epi16(blks[5][cy], blks[5][cy]);
                         const JpegSimdRow cr_r = _mm_unpackhi_epi16(blks[5][cy], blks[5][cy]);
-                        ycbcr16_to_rgba_row16_sse(
+                        ycbcr16_to_rgba_row16(
                             blks[by][ly0], cb_l, cr_l, blks[by + 1][ly0], cb_r, cr_r, row);
                         row += row_bytes;
                         if (py0 + 1 < y_lim) [[likely]] {
-                            ycbcr16_to_rgba_row16_sse(
+                            ycbcr16_to_rgba_row16(
                                 blks[by][ly0 + 1], cb_l, cr_l, blks[by + 1][ly0 + 1], cb_r, cr_r, row);
                             row += row_bytes;
                         }
@@ -2761,12 +2814,12 @@ template <bool Is420>
                         const JpegSimdRow cb_r = _mm_unpackhi_epi16(blks[4][cy], blks[4][cy]);
                         const JpegSimdRow cr_l = _mm_unpacklo_epi16(blks[5][cy], blks[5][cy]);
                         const JpegSimdRow cr_r = _mm_unpackhi_epi16(blks[5][cy], blks[5][cy]);
-                        ycbcr16_to_rgba_row16_sse(
+                        ycbcr16_to_rgba_row16(
                             blks[by][ly0], cb_l, cr_l, blks[by + 1][ly0], cb_r, cr_r, tmp);
                         std::memcpy(row, tmp, tail_bytes);
                         row += row_bytes;
                         if (py0 + 1 < y_lim) {
-                            ycbcr16_to_rgba_row16_sse(
+                            ycbcr16_to_rgba_row16(
                                 blks[by][ly0 + 1], cb_l, cr_l, blks[by + 1][ly0 + 1], cb_r, cr_r, tmp);
                             std::memcpy(row, tmp, tail_bytes);
                             row += row_bytes;
@@ -2784,7 +2837,7 @@ template <bool Is420>
                             blks[0][py], blks[1][py], blks[2][py],
                             blks[3][py], blks[4][py], blks[5][py], row);
 #else
-                        ycbcr16_to_rgba_row16_sse(
+                        ycbcr16_to_rgba_row16(
                             blks[0][py], blks[1][py], blks[2][py],
                             blks[3][py], blks[4][py], blks[5][py], row);
 #endif
