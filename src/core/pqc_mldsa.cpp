@@ -2942,6 +2942,28 @@ void dsa_compute_mu(
     sp.squeeze(out_mu);
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+[[gnu::target("avx2")]] void dsa_pack_hints_avx2(std::uint8_t* hbuf, const std::uint8_t h[6][256]) noexcept {
+    std::memset(hbuf, 0, kDsaOmega + kDsaK);
+    std::size_t k = 0;
+    const __m256i vzero = _mm256_setzero_si256();
+    for (std::size_t i = 0; i < kDsaK; ++i) {
+        for (std::size_t j = 0; j < 256; j += 32) {
+            std::uint32_t mask = static_cast<std::uint32_t>(_mm256_movemask_epi8(
+                _mm256_cmpeq_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(h[i] + j)), vzero)));
+            mask = ~mask;
+            while (mask != 0u) {
+                const unsigned bit = static_cast<unsigned>(std::countr_zero(mask));
+                hbuf[k++] = static_cast<std::uint8_t>(j + bit);
+                mask &= mask - 1u;
+            }
+        }
+        hbuf[kDsaOmega + i] = static_cast<std::uint8_t>(k);
+    }
+    _mm256_zeroupper();
+}
+#endif
+
 // Encode ML-DSA-65 signature (c_tilde[48] || z[3200] || hints[61] = 3309 B)
 void dsa_pack_sig(
     std::span<std::uint8_t, kMlDsa65SigBytes> out,
@@ -2953,6 +2975,12 @@ void dsa_pack_sig(
         dsa_pack_z20(out.data() + kDsaCTilde + i * 640, z[i]);
     }
     std::uint8_t* hbuf = out.data() + kDsaCTilde + kDsaL * 640;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        dsa_pack_hints_avx2(hbuf, h);
+        return;
+    }
+#endif
     std::memset(hbuf, 0, kDsaOmega + kDsaK);
     std::size_t k = 0;
     for (std::size_t i = 0; i < kDsaK; ++i) {
