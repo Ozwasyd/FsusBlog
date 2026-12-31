@@ -123,6 +123,33 @@ bool matches_published_magic(std::span<const std::uint8_t> bytes, MediaFormat fo
 // ============================================================================
 // Pure C++23 PNG Decoder & Encoder
 // ============================================================================
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+[[nodiscard]] inline bool image_has_avx512bw() noexcept {
+#if defined(__AVX512BW__)
+    return true;
+#else
+    static const bool enabled = []() noexcept {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw");
+    }();
+    return enabled;
+#endif
+}
+
+__attribute__((target("avx512f,avx512bw")))
+std::size_t png_sub_encode_avx512(const std::uint8_t* row, std::uint8_t* dst, std::size_t x,
+                                  std::size_t row_bytes) noexcept {
+    for (; x + 64 <= row_bytes; x += 64) {
+        const auto v = _mm512_loadu_si512(row + x);
+        const auto left = _mm512_loadu_si512(row + x - 4);
+        _mm512_storeu_si512(dst + x, _mm512_sub_epi8(v, left));
+    }
+    _mm256_zeroupper();
+    return x;
+}
+
+#endif
+
 std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
     static constexpr std::uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
     if (bytes.size() < 33 || !std::equal(sig, sig + 8, bytes.begin())) return std::nullopt;
@@ -635,6 +662,9 @@ std::vector<std::uint8_t> encode_png(const RgbaBitmap& bmp) {
             vst1q_u8(dst_raw + x, vsubq_u8(vld1q_u8(row + x), vld1q_u8(row + x - 4)));
         }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+        if (row_bytes >= 68 && image_has_avx512bw()) {
+            x = png_sub_encode_avx512(row, dst_raw, x, row_bytes);
+        }
         if (row_bytes >= 36 && fsus::detail::has_avx2()) {
             [&]() __attribute__((target("avx2"))) {
                 for (; x + 32 <= row_bytes; x += 32) {
