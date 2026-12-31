@@ -2147,6 +2147,9 @@ void test_phase46_crypto_simd_mpsc_argon2() {
         up_chunk("IEND", {});
         auto dec_up = image::decode_png(up_png);
         check(dec_up && dec_up->pixels == up_bmp.pixels, "Phase 46 SIMD PNG Up unfilter 512-byte row parity");
+        auto sub_png = image::encode_png(up_bmp);
+        auto dec_sub = image::decode_png(sub_png);
+        check(dec_sub && dec_sub->pixels == up_bmp.pixels, "Phase 46 SIMD PNG Sub unfilter 512-byte row parity");
     }
 
     // 6. LuaTable flat open-addressed hash CRUD, delete tombstones, rehash & next() traversal

@@ -160,6 +160,42 @@ std::size_t png_up_unfilter_avx512(const std::uint8_t* fdata, const std::uint8_t
     return x;
 }
 
+__attribute__((target("avx512f,avx512bw")))
+std::size_t png_sub_unfilter_avx512(const std::uint8_t* fdata, std::uint8_t* cur,
+                                    std::size_t x, std::size_t stride) noexcept {
+    __m128i prev = _mm_setzero_si128();
+    if (x >= 4) {
+        std::uint32_t px = 0;
+        std::memcpy(&px, cur + x - 4, 4);
+        prev = _mm_cvtsi32_si128(static_cast<int>(px));
+    }
+    for (; x + 64 <= stride; x += 64) {
+        auto v = _mm512_loadu_si512(fdata + x);
+        v = _mm512_add_epi8(v, _mm512_bslli_epi128(v, 4));
+        v = _mm512_add_epi8(v, _mm512_bslli_epi128(v, 8));
+        const auto lane0 = _mm512_extracti32x4_epi32(v, 0);
+        const auto lane1 = _mm512_extracti32x4_epi32(v, 1);
+        const auto lane2 = _mm512_extracti32x4_epi32(v, 2);
+        const auto lane3 = _mm512_extracti32x4_epi32(v, 3);
+        const auto last0 = _mm_srli_si128(lane0, 12);
+        const auto last1 = _mm_srli_si128(lane1, 12);
+        const auto last2 = _mm_srli_si128(lane2, 12);
+        const auto last3 = _mm_srli_si128(lane3, 12);
+        const auto c0 = prev;
+        const auto c1 = _mm_add_epi8(c0, last0);
+        const auto c2 = _mm_add_epi8(c1, last1);
+        const auto c3 = _mm_add_epi8(c2, last2);
+        prev = _mm_add_epi8(c3, last3);
+        auto addv = _mm512_castsi128_si512(_mm_shuffle_epi32(c0, 0));
+        addv = _mm512_inserti32x4(addv, _mm_shuffle_epi32(c1, 0), 1);
+        addv = _mm512_inserti32x4(addv, _mm_shuffle_epi32(c2, 0), 2);
+        addv = _mm512_inserti32x4(addv, _mm_shuffle_epi32(c3, 0), 3);
+        _mm512_storeu_si512(cur + x, _mm512_add_epi8(v, addv));
+    }
+    _mm256_zeroupper();
+    return x;
+}
+
 #endif
 
 std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
@@ -308,9 +344,22 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
                 if (bpp == 4 && stride >= 16) {
                     __m128i carry = _mm_setzero_si128();
+                    if (stride >= 512 && image_has_avx512bw()) {
+                        x = png_sub_unfilter_avx512(fdata, cur, x, stride);
+                        if (x >= 4) {
+                            std::uint32_t px = 0;
+                            std::memcpy(&px, cur + x - 4, 4);
+                            carry = _mm_cvtsi32_si128(static_cast<int>(px));
+                        }
+                    }
                     if (stride >= 32 && fsus::detail::has_avx2()) {
                         [&]() __attribute__((target("avx2"))) {
                             auto prev_pixel = _mm256_setzero_si256();
+                            if (x >= 4) {
+                                std::uint32_t px = 0;
+                                std::memcpy(&px, cur + x - 4, 4);
+                                prev_pixel = _mm256_broadcastd_epi32(_mm_cvtsi32_si128(static_cast<int>(px)));
+                            }
                             for (; x + 32 <= stride; x += 32) {
                                 auto v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(fdata + x));
                                 v = _mm256_add_epi8(v, _mm256_slli_si256(v, 4));
