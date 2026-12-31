@@ -1402,6 +1402,11 @@ bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t 
     std::size_t q = 0;
     if (quads >= 64) {
         static const bool has_avx512bw = []() noexcept -> bool {
+            unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+            if (__get_cpuid(0, &eax, &ebx, &ecx, &edx) &&
+                ebx == 0x68747541u && edx == 0x69746e65u && ecx == 0x444d4163u) {
+                return false;
+            }
             __builtin_cpu_init();
             return __builtin_cpu_supports("avx512f") != 0 && __builtin_cpu_supports("avx512bw") != 0;
         }();
