@@ -819,75 +819,93 @@ inline void dsa_polyvec_dot5_sub_x2(
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
-[[gnu::target("avx2")]] void dsa_poly_reduce_avx2(std::int32_t a[256]) noexcept {
+[[gnu::target("avx2")]] inline __m256i dsa_reduce32_avx2(__m256i v) noexcept {
     const __m256i vq = _mm256_set1_epi32(kDsaQ);
     const __m256i vhalf = _mm256_set1_epi32(1 << 22);
-    for (int i = 0; i < 256; i += 8) {
-        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
-        const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(a + i), _mm256_sub_epi32(v, _mm256_mullo_epi32(t, vq)));
+    const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
+    return _mm256_sub_epi32(v, _mm256_mullo_epi32(t, vq));
+}
+
+[[gnu::target("avx2")]] void dsa_poly_reduce_avx2(std::int32_t a[256]) noexcept {
+    for (int i = 0; i < 256; i += 16) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(a + i),
+                            dsa_reduce32_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i))));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(a + i + 8),
+                            dsa_reduce32_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8))));
     }
+    _mm256_zeroupper();
 }
 
 [[gnu::target("avx2")]] [[nodiscard]] bool dsa_poly_reduce_chknorm_avx2(std::int32_t a[256], std::int32_t bound) noexcept {
-    const __m256i vq = _mm256_set1_epi32(kDsaQ);
-    const __m256i vhalf = _mm256_set1_epi32(1 << 22);
     const __m256i vbound_m1 = _mm256_set1_epi32(bound - 1);
     __m256i acc = _mm256_setzero_si256();
-    for (int i = 0; i < 256; i += 8) {
-        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i));
-        const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
-        const __m256i r = _mm256_sub_epi32(v, _mm256_mullo_epi32(t, vq));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(a + i), r);
-        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r), vbound_m1));
+    for (int i = 0; i < 256; i += 16) {
+        const __m256i r0 = dsa_reduce32_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)));
+        const __m256i r1 = dsa_reduce32_avx2(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8)));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(a + i), r0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(a + i + 8), r1);
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r0), vbound_m1));
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r1), vbound_m1));
     }
-    return _mm256_movemask_epi8(acc) != 0;
+    const bool bad = _mm256_movemask_epi8(acc) != 0;
+    _mm256_zeroupper();
+    return bad;
 }
 
 [[gnu::target("avx2")]] [[nodiscard]] bool dsa_poly_add_reduce_chknorm_avx2(
     std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256], std::int32_t bound) noexcept {
-    const __m256i vq = _mm256_set1_epi32(kDsaQ);
-    const __m256i vhalf = _mm256_set1_epi32(1 << 22);
     const __m256i vbound_m1 = _mm256_set1_epi32(bound - 1);
     __m256i acc = _mm256_setzero_si256();
-    for (int i = 0; i < 256; i += 8) {
-        const __m256i v = _mm256_add_epi32(
+    for (int i = 0; i < 256; i += 16) {
+        const __m256i r0 = dsa_reduce32_avx2(_mm256_add_epi32(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-        const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
-        const __m256i r = _mm256_sub_epi32(v, _mm256_mullo_epi32(t, vq));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
-        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r), vbound_m1));
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i))));
+        const __m256i r1 = dsa_reduce32_avx2(_mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 8))));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8), r1);
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r0), vbound_m1));
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r1), vbound_m1));
     }
-    return _mm256_movemask_epi8(acc) != 0;
+    const bool bad = _mm256_movemask_epi8(acc) != 0;
+    _mm256_zeroupper();
+    return bad;
 }
 
 [[gnu::target("avx2")]] [[nodiscard]] bool dsa_poly_sub_reduce_chknorm_avx2(
     std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256], std::int32_t bound) noexcept {
-    const __m256i vq = _mm256_set1_epi32(kDsaQ);
-    const __m256i vhalf = _mm256_set1_epi32(1 << 22);
     const __m256i vbound_m1 = _mm256_set1_epi32(bound - 1);
     __m256i acc = _mm256_setzero_si256();
-    for (int i = 0; i < 256; i += 8) {
-        const __m256i v = _mm256_sub_epi32(
+    for (int i = 0; i < 256; i += 16) {
+        const __m256i r0 = dsa_reduce32_avx2(_mm256_sub_epi32(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-        const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
-        const __m256i r = _mm256_sub_epi32(v, _mm256_mullo_epi32(t, vq));
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r);
-        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r), vbound_m1));
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i))));
+        const __m256i r1 = dsa_reduce32_avx2(_mm256_sub_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 8))));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), r0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8), r1);
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r0), vbound_m1));
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(_mm256_abs_epi32(r1), vbound_m1));
     }
-    return _mm256_movemask_epi8(acc) != 0;
+    const bool bad = _mm256_movemask_epi8(acc) != 0;
+    _mm256_zeroupper();
+    return bad;
 }
 
 [[gnu::target("avx2")]] [[nodiscard]] bool dsa_poly_chknorm_avx2(const std::int32_t a[256], std::int32_t bound) noexcept {
     const __m256i vbound_m1 = _mm256_set1_epi32(bound - 1);
     __m256i acc = _mm256_setzero_si256();
-    for (int i = 0; i < 256; i += 8) {
-        const __m256i v = _mm256_abs_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)));
-        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(v, vbound_m1));
+    for (int i = 0; i < 256; i += 16) {
+        const __m256i v0 = _mm256_abs_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)));
+        const __m256i v1 = _mm256_abs_epi32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8)));
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(v0, vbound_m1));
+        acc = _mm256_or_si256(acc, _mm256_cmpgt_epi32(v1, vbound_m1));
     }
-    return _mm256_movemask_epi8(acc) != 0;
+    const bool bad = _mm256_movemask_epi8(acc) != 0;
+    _mm256_zeroupper();
+    return bad;
 }
 
 [[gnu::target("avx512f")]] inline __m512i dsa_reduce32_avx512(__m512i v) noexcept {
@@ -1118,28 +1136,28 @@ inline void dsa_polyvec_dot5_sub_x2(
 
 [[gnu::target("avx2")]] void dsa_poly_add_reduce_avx2(
     std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256]) noexcept {
-    const __m256i vq = _mm256_set1_epi32(kDsaQ);
-    const __m256i vhalf = _mm256_set1_epi32(1 << 22);
-    for (int i = 0; i < 256; i += 8) {
-        const __m256i v = _mm256_add_epi32(
+    for (int i = 0; i < 256; i += 16) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), dsa_reduce32_avx2(_mm256_add_epi32(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-        const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_sub_epi32(v, _mm256_mullo_epi32(t, vq)));
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)))));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8), dsa_reduce32_avx2(_mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 8)))));
     }
+    _mm256_zeroupper();
 }
 
 [[gnu::target("avx2")]] void dsa_poly_sub_reduce_avx2(
     std::int32_t dst[256], const std::int32_t a[256], const std::int32_t b[256]) noexcept {
-    const __m256i vq = _mm256_set1_epi32(kDsaQ);
-    const __m256i vhalf = _mm256_set1_epi32(1 << 22);
-    for (int i = 0; i < 256; i += 8) {
-        const __m256i v = _mm256_sub_epi32(
+    for (int i = 0; i < 256; i += 16) {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), dsa_reduce32_avx2(_mm256_sub_epi32(
             _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
-            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-        const __m256i t = _mm256_srai_epi32(_mm256_add_epi32(v, vhalf), 23);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i), _mm256_sub_epi32(v, _mm256_mullo_epi32(t, vq)));
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)))));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + i + 8), dsa_reduce32_avx2(_mm256_sub_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i + 8)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i + 8)))));
     }
+    _mm256_zeroupper();
 }
 
 [[gnu::target("avx512f")]] void dsa_poly_add_reduce_avx512(
