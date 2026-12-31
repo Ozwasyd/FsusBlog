@@ -1215,6 +1215,57 @@ inline void dsa_polyvec_dot5_sub_x2(
     }
 }
 
+[[gnu::target("avx512f"), gnu::always_inline]] inline __m256i dsa_rej_uniform_unpack8_avx512(
+    const std::uint8_t* buf, std::size_t at, __m256i shuf2, __m256i vmask) noexcept {
+    const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + at));
+    const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + at + 12));
+    const __m256i raw = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+    return _mm256_and_si256(_mm256_shuffle_epi8(raw, shuf2), vmask);
+}
+
+[[gnu::target("avx512f"), gnu::always_inline]] inline void dsa_rej_uniform_sample16_avx512(
+    std::int32_t* dst, std::size_t& filled, const std::uint8_t* buf, std::size_t& pos,
+    __m256i shuf2, __m256i vmask, __m512i vq) noexcept {
+    const __m256i v0 = dsa_rej_uniform_unpack8_avx512(buf, pos, shuf2, vmask);
+    const __m256i v1 = dsa_rej_uniform_unpack8_avx512(buf, pos + 24, shuf2, vmask);
+    const __m512i vals = _mm512_inserti64x4(_mm512_castsi256_si512(v0), v1, 1);
+    const __mmask16 ok = _mm512_cmpgt_epi32_mask(vq, vals);
+    if (ok == 0xFFFFu && filled + 16 <= 256) [[likely]] {
+        _mm512_storeu_si512(dst + filled, vals);
+        filled += 16;
+    } else {
+        const __m512i packed = _mm512_maskz_compress_epi32(ok, vals);
+        const std::size_t cnt = static_cast<std::size_t>(std::popcount(static_cast<unsigned>(ok)));
+        if (filled + 16 <= 256) [[likely]] {
+            _mm512_storeu_si512(dst + filled, packed);
+            filled += cnt;
+        } else {
+            alignas(64) std::int32_t tmp[16];
+            _mm512_store_si512(tmp, packed);
+            const std::size_t take = std::min(cnt, 256 - filled);
+            for (std::size_t k = 0; k < take; ++k) dst[filled + k] = tmp[k];
+            filled += take;
+        }
+    }
+    pos += 48;
+}
+
+[[gnu::target("avx512f")]] void dsa_rej_uniform_avx512(
+    std::int32_t* dst, std::size_t& filled, const std::uint8_t* buf, std::size_t len, std::size_t& pos) noexcept {
+    const __m128i shuf = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+    const __m256i shuf2 = _mm256_broadcastsi128_si256(shuf);
+    const __m256i vmask = _mm256_set1_epi32(0x7FFFFF);
+    const __m512i vq = _mm512_set1_epi32(kDsaQ);
+    while (filled + 16 <= 256 && pos + 52 <= len) {
+        dsa_rej_uniform_sample16_avx512(dst, filled, buf, pos, shuf2, vmask, vq);
+    }
+    const __m256i vq8 = _mm256_set1_epi32(kDsaQ);
+    while (filled + 8 <= 256 && pos + 28 <= len) {
+        dsa_rej_uniform_sample8_avx2(dst, filled, buf, pos, shuf2, vmask, vq8);
+    }
+    _mm256_zeroupper();
+}
+
 [[gnu::target("avx2")]] [[nodiscard]] std::size_t dsa_poly_make_hint_avx2(
     std::uint8_t out_hints[256],
     const std::int32_t r0_poly[256],
@@ -1837,7 +1888,9 @@ std::size_t dsa_rej_uniform(std::int32_t* dst, std::size_t filled, const std::ui
         }
     }
 #elif defined(__x86_64__) || defined(_M_X64)
-    if (dsa_x86_has_avx2()) [[likely]] {
+    if (dsa_x86_has_avx512f()) {
+        dsa_rej_uniform_avx512(dst, filled, buf, len, pos);
+    } else if (dsa_x86_has_avx2()) [[likely]] {
         dsa_rej_uniform_avx2(dst, filled, buf, len, pos);
     }
 #endif
