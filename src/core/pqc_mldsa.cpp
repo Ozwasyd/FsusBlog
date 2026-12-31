@@ -1178,30 +1178,37 @@ inline void dsa_polyvec_dot5_sub_x2(
     _mm256_zeroupper();
 }
 
-[[gnu::target("avx2")]] void dsa_rej_uniform_avx2(
-    std::int32_t* dst, std::size_t& filled, const std::uint8_t* buf, std::size_t len, std::size_t& pos) noexcept {
+[[gnu::target("avx2"), gnu::always_inline]] inline void dsa_rej_uniform_sample8_avx2(
+    std::int32_t* dst, std::size_t& filled, const std::uint8_t* buf, std::size_t& pos) noexcept {
     const __m128i shuf = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
     const __m256i shuf2 = _mm256_broadcastsi128_si256(shuf);
-    const __m256i vmask = _mm256_set1_epi32(0x7FFFFF);
-    const __m256i vq = _mm256_set1_epi32(kDsaQ);
-    while (filled + 8 <= 256 && pos + 28 <= len) {
-        const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + pos));
-        const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + pos + 12));
-        const __m256i raw = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
-        const __m256i vals = _mm256_and_si256(_mm256_shuffle_epi8(raw, shuf2), vmask);
-        const __m256i lt = _mm256_cmpgt_epi32(vq, vals);
-        if (_mm256_movemask_ps(_mm256_castsi256_ps(lt)) == 0xFF) [[likely]] {
-            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + filled), vals);
-            filled += 8;
-            pos += 24;
-        } else {
-            alignas(32) std::int32_t tmp[8];
-            _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), vals);
-            for (int j = 0; j < 8; ++j) {
-                if (tmp[j] < kDsaQ) dst[filled++] = tmp[j];
-            }
-            pos += 24;
+    const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + pos));
+    const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + pos + 12));
+    const __m256i raw = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+    const __m256i vals = _mm256_and_si256(_mm256_shuffle_epi8(raw, shuf2), _mm256_set1_epi32(0x7FFFFF));
+    const __m256i lt = _mm256_cmpgt_epi32(_mm256_set1_epi32(kDsaQ), vals);
+    if (_mm256_movemask_ps(_mm256_castsi256_ps(lt)) == 0xFF) [[likely]] {
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + filled), vals);
+        filled += 8;
+    } else {
+        alignas(32) std::int32_t tmp[8];
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), vals);
+        for (int j = 0; j < 8; ++j) {
+            if (tmp[j] < kDsaQ) dst[filled++] = tmp[j];
         }
+    }
+    pos += 24;
+}
+
+[[gnu::target("avx2")]] void dsa_rej_uniform_avx2(
+    std::int32_t* dst, std::size_t& filled, const std::uint8_t* buf, std::size_t len, std::size_t& pos) noexcept {
+    while (filled + 16 <= 256 && pos + 52 <= len) {
+        dsa_rej_uniform_sample8_avx2(dst, filled, buf, pos);
+        if (filled + 8 > 256) break;
+        dsa_rej_uniform_sample8_avx2(dst, filled, buf, pos);
+    }
+    while (filled + 8 <= 256 && pos + 28 <= len) {
+        dsa_rej_uniform_sample8_avx2(dst, filled, buf, pos);
     }
 }
 
