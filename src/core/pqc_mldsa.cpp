@@ -2331,6 +2331,31 @@ void dsa_sample_in_ball(std::int32_t c[256], std::span<const std::uint8_t, kDsaC
         std::memset(c, 0, 256 * sizeof(std::int32_t));
     }
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
+    {
+        alignas(16) std::uint8_t buf[136];
+        shake256(c_tilde, buf);
+        std::uint64_t signs = read_u64_le(buf);
+        std::size_t pos = 8;
+        bool need_more = false;
+        for (std::size_t i = 256 - kDsaTau; i < 256; ++i) {
+            std::uint8_t j = 0;
+            do {
+                if (pos >= 136) [[unlikely]] {
+                    need_more = true;
+                    break;
+                }
+                j = buf[pos++];
+            } while (j > i);
+            if (need_more) [[unlikely]] break;
+            c[i] = c[j];
+            c[j] = 1 - 2 * static_cast<std::int32_t>(signs & 1ULL);
+            signs >>= 1;
+        }
+        if (!need_more) [[likely]] return;
+        std::memset(c, 0, 256 * sizeof(std::int32_t));
+    }
+#endif
     KeccakSponge sp(136, 0x1Fu);
     sp.absorb(c_tilde);
     alignas(8) std::uint8_t buf[136];
