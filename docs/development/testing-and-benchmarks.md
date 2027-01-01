@@ -156,3 +156,18 @@ Benchmarks are strictly separated from pass/fail correctness suites and invoked 
 - **`pg-explain`** (`tests/bench/pg_explain_bench.cpp` + `tests/bench/run_pg_bench.py`): Vanilla PostgreSQL 18 `EXPLAIN (ANALYZE, BUFFERS)` query-plan & wire-engine latency proof (pass `--tcp` to benchmark loopback TCP instead of UDS).
 - **`http-protocols`** (`tests/bench/bench_http_protocols.py` via `tests/bench/run_http_bench.py`): Paired HTTP/1.1 vs. HTTP/2 (`h2c`) (and optional `--h3` when invoked directly) byte-equality and throughput comparison at `q=1` and `q=8`.
 - **`mixed-arrivals`** (`tests/bench/bench_http_arrivals.py` via `tests/bench/run_http_bench.py`): Fixed-arrival 50 req/s mixed workload separating client scheduling/queue delay from server service latency across RSS, article detail, private media, publish, and ZIP export. The arrival producer sleeps until the absolute monotonic deadline rather than spinning under the Python GIL; late submissions retain their scheduled timestamps.
+
+## Scheduled same-build calibration
+
+Run from a trusted checkout with PostgreSQL 18, the native build toolchain and Python 3.12 or later. Supply an exact commit from the local object store. The runner builds the three production binaries in a clean Git archive and verifies the compiler target and binary checksums before each comparison. Keep build caches local and trusted. Use a new output file each time.
+
+```sh
+python3 tools/test.py compare --baseline "$(git rev-parse origin/main)" \
+  --rate 25 --seconds 60 --noise-pct 15 --output build/aa.jsonl
+```
+
+The first JSON Lines record specifies the machine, build, driver hashes and tolerances. Each arm uses the same binaries and its own disposable SCRAM PostgreSQL cluster. The mixed HTTP/1.1 cycle schedules 100 operations at absolute monotonic deadlines. It includes prewarmed article, RSS, search and authenticated media reads, one distinct article beyond the 1,200-entry prewarm window, connection close, ZIP export, a paced ZIP reader (16 KiB every 5 ms), and one authenticated create/read/update/publish/retract/delete sequence. This sequence counts as one operation and checks each receipt. Older publications are synthetic SQL fixtures inserted while the server is stopped. The cold designation describes the expected snapshot position, without proof of a physical cache miss.
+
+Each run reports operation counts and nearest-rank p50/p95/p99/p99.9/max in milliseconds, in aggregate and per kind. Successful latency starts at the scheduled time and includes client queue delay, network, body drain and client work. Service time starts at worker dispatch. `all_attempts_ms` includes failed attempts. Saturated client capacity produces a drop without a latency sample. HTTP 429 and 503 count as rejections. Timeouts are per socket operation. A small sample can put p99.9 at the maximum. Server CPU seconds and sampled peak RSS (KiB, 250 ms interval) exclude PostgreSQL and the driver. Database counter deltas can lag and include measurement queries. Missing counters remain unavailable.
+
+A/A exits nonzero for any unsuccessful operation or absolute aggregate p99 shift above the declared tolerance relative to the first run. Noise within tolerance alone cannot establish an improvement. Single-host results include client contention and cannot establish external capacity.

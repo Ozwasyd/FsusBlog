@@ -9,7 +9,8 @@ import json
 import math
 import socket
 import threading
-from collections import defaultdict
+from collections import Counter, defaultdict
+from collections.abc import Callable
 import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
@@ -23,9 +24,12 @@ class Request:
     method: str = "GET"
     body: bytes | None = None
     headers: dict[str, str] = dataclasses.field(default_factory=dict)
+    prefix: bytes = b""
+    # Multi-request transactions and protocol clients share the same bounded scheduler.
+    action: Callable[[int], tuple[int, int]] | None = None
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class Result:
     kind: str
     outcome: str
@@ -36,26 +40,28 @@ class Result:
     size: int
 
 
-def percentile(values: list[float], fraction: float) -> float | None:
+def percentile(values: list[float], per_mille: int) -> float | None:
     if not values:
         return None
-    return round(values[min(len(values) - 1, math.ceil(fraction * len(values)) - 1)], 3)
+    # Integer nearest rank keeps p99.9 at rank 999 for exactly 1,000 samples.
+    return round(values[(per_mille * len(values) - 1) // 1000], 3)
 
 
 def summarize(results: list[Result], scheduled_seconds: float, wall_seconds: float) -> dict:
     def stats(rows: list[Result]) -> dict:
         successful = [r for r in rows if r.outcome == "ok"]
         fields = {"scheduled": len(rows), "ok": len(successful)}
-        for label in ("dropped", "timeout", "http_error", "io_error"):
+        for label in ("dropped", "rejected", "timeout", "http_error", "io_error", "invalid"):
             fields[label] = sum(r.outcome == label for r in rows)
-        fields["unexpected_statuses"] = {
-            str(status): sum(r.status == status and r.outcome == "http_error" for r in rows)
-            for status in sorted({r.status for r in rows if r.outcome == "http_error"})
-        }
+        fields["unexpected_statuses"] = dict(Counter(
+            str(r.status) for r in rows if r.outcome in ("http_error", "rejected")
+        ))
         fields["response_bytes"] = sum(r.size for r in successful)
-        for field in ("latency_ms", "queue_ms", "service_ms"):
-            values = sorted(getattr(r, field) for r in successful)
-            fields[field] = {f"p{p}": percentile(values, p / 100) for p in (50, 95, 99)}
+        for field in ("latency_ms", "queue_ms", "service_ms", "all_attempts_ms"):
+            values = (sorted(r.latency_ms for r in rows if r.latency_ms is not None)
+                      if field == "all_attempts_ms" else sorted(getattr(r, field) for r in successful))
+            fields[field] = {f"p{p / 10:g}": percentile(values, p) for p in (500, 950, 990, 999)}
+            fields[field]["max"] = percentile(values, 1000)
         return fields
 
     groups = defaultdict(list)
@@ -103,35 +109,47 @@ def run(origin: str, workload: list[Request], *, rps: float, seconds: float,
     connections: list[http.client.HTTPConnection] = []
     started = time.perf_counter()
 
-    def send(request: Request, due: float) -> Result:
+    def exchange(request: Request) -> tuple[int, int]:
+        conn = getattr(local, "conn", None)
+        if conn is None:
+            conn = local.conn = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
+            connections.append(conn)
+        conn.request(request.method, request.path, body=request.body, headers=request.headers)
+        response = conn.getresponse()
+        size = 0
+        while chunk := response.read(64 * 1024):
+            if not size and response.status == request.status and not chunk.startswith(request.prefix):
+                raise ValueError("Unexpected response prefix")
+            size += len(chunk)
+        if response.length:
+            raise http.client.IncompleteRead(b"", response.length)
+        if not size and request.prefix and response.status == request.status:
+            raise ValueError("Empty response")
+        return response.status, size
+
+    def send(request: Request, index: int, due: float) -> Result:
         begin = time.perf_counter()
         outcome, size, status = "ok", 0, None
         try:
-            conn = getattr(local, "conn", None)
-            if conn is None:
-                conn = local.conn = http.client.HTTPConnection(target.hostname, target.port, timeout=timeout)
-                connections.append(conn)
-            conn.request(request.method, request.path, body=request.body, headers=request.headers)
-            response = conn.getresponse()
-            status = response.status
-            while chunk := response.read(64 * 1024):
-                size += len(chunk)
+            status, size = request.action(index) if request.action else exchange(request)
             if status != request.status:
-                outcome = "http_error"
+                outcome = "rejected" if status in (429, 503) else "http_error"
         except (socket.timeout, TimeoutError):
             outcome = "timeout"
         except (OSError, http.client.HTTPException):
             outcome = "io_error"
+        except ValueError:
+            outcome = "invalid"
         finally:
-            if outcome in ("timeout", "io_error") and getattr(local, "conn", None):
+            if outcome in ("timeout", "io_error", "invalid") and getattr(local, "conn", None):
                 local.conn.close()
             end = time.perf_counter()
             capacity.release()
         return Result(request.kind, outcome, (end - due) * 1000, (begin - due) * 1000,
                       (end - begin) * 1000, status, size)
 
-    submitted = []
-    dropped = []
+    pending = set()
+    results = []
     try:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             for i in range(count):
@@ -139,10 +157,16 @@ def run(origin: str, workload: list[Request], *, rps: float, seconds: float,
                 due = started + i / rps
                 _wait_until(due)
                 if not capacity.acquire(blocking=False):
-                    dropped.append(Result(request.kind, "dropped", None, None, None, None, 0))
+                    results.append(Result(request.kind, "dropped", None, None, None, None, 0))
                     continue
-                submitted.append(executor.submit(send, request, due))
-            results = dropped + [f.result() for f in submitted]
+                # Retain only compact samples through a long soak, not every Future.
+                if len(pending) >= workers + backlog:
+                    done = {future for future in pending if future.done()}
+                    pending -= done
+                    results.extend(future.result() for future in done)
+                pending.add(executor.submit(send, request, i, due))
+            _wait_until(started + seconds)
+            results.extend(f.result() for f in pending)
     finally:
         for conn in connections:
             conn.close()
