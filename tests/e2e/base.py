@@ -66,7 +66,8 @@ class E2EStack:
             self.close()
             raise
 
-    def _start(self, extra_env, pause_pdf, enable_vault, hostname, bin_dir) -> None:
+    def _start(self, extra_env: dict[str, str] | None, pause_pdf: bool, enable_vault: bool,
+               hostname: str, bin_dir: pathlib.Path | None) -> None:
         self.pg.start()
         assert self.pg.tmp_root is not None
         self.tmpdir = self.pg.tmp_root

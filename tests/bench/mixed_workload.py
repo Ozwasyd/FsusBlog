@@ -112,11 +112,17 @@ def mixed(stack: E2EStack, count: int, timeout: float) -> list[Request]:
             raise ValueError("Invalid article")
         return status, len(raw)
 
+    def churn(_: int) -> tuple[int, int]:
+        status, _, _, raw = stack.req("GET", article, headers={"Connection": "close"}, timeout=timeout)
+        if status == 200 and not raw.startswith(b"AEDS"):
+            raise ValueError("Invalid article")
+        return status, len(raw)
+
     # Space out the heavier operations instead of synchronizing them in a burst.
     cycle = reads * (CYCLE // len(reads))
     cycle[1] = Request("cold-first", "/", action=first_read)
     cycle[10] = Request("authoring", "/", action=lambda i: authoring(stack, i, timeout))
-    cycle[25] = Request("churn", article, headers={"Connection": "close"}, prefix=b"AEDS")
+    cycle[25] = Request("churn", article, action=churn)
     cycle[40] = Request("export", EXPORT, headers=stack.auth_hdrs, prefix=b"PK\x03\x04")
     cycle[70] = Request("slow-export", EXPORT, action=lambda _: slow_export(stack, timeout))
     return cycle

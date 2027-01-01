@@ -13,6 +13,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 import time
 from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 from urllib.parse import urlsplit
 
 
@@ -40,11 +41,10 @@ class Result:
     size: int
 
 
-def percentile(values: list[float], per_mille: int) -> float | None:
+def percentile(values: list[float], fraction: float | Fraction) -> float | None:
     if not values:
         return None
-    # Integer nearest rank keeps p99.9 at rank 999 for exactly 1,000 samples.
-    return round(values[(per_mille * len(values) - 1) // 1000], 3)
+    return round(values[min(len(values) - 1, math.ceil(fraction * len(values)) - 1)], 3)
 
 
 def summarize(results: list[Result], scheduled_seconds: float, wall_seconds: float) -> dict:
@@ -60,8 +60,9 @@ def summarize(results: list[Result], scheduled_seconds: float, wall_seconds: flo
         for field in ("latency_ms", "queue_ms", "service_ms", "all_attempts_ms"):
             values = (sorted(r.latency_ms for r in rows if r.latency_ms is not None)
                       if field == "all_attempts_ms" else sorted(getattr(r, field) for r in successful))
-            fields[field] = {f"p{p / 10:g}": percentile(values, p) for p in (500, 950, 990, 999)}
-            fields[field]["max"] = percentile(values, 1000)
+            # 99.9 / 100 rounds up on binary floats, moving rank 999 to 1000.
+            fields[field] = {f"p{p / 10:g}": percentile(values, Fraction(p, 1000)) for p in (500, 950, 990, 999)}
+            fields[field]["max"] = percentile(values, 1)
         return fields
 
     groups = defaultdict(list)
@@ -151,7 +152,8 @@ def run(origin: str, workload: list[Request], *, rps: float, seconds: float,
     pending = set()
     results = []
     try:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
+        executor = ThreadPoolExecutor(max_workers=workers)
+        try:
             for i in range(count):
                 request = workload[i % len(workload)]
                 due = started + i / rps
@@ -167,6 +169,8 @@ def run(origin: str, workload: list[Request], *, rps: float, seconds: float,
                 pending.add(executor.submit(send, request, i, due))
             _wait_until(started + seconds)
             results.extend(f.result() for f in pending)
+        finally:
+            executor.shutdown(cancel_futures=True)
     finally:
         for conn in connections:
             conn.close()
