@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import struct
@@ -378,6 +379,68 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
             {**auth, "X-Fsus-Mfa-Proof": ps_proof},
         )
         self.assertEqual((st, decode_aeds(raw)[0]), (200, 33084))
+
+    def test_parked_draft_metadata(self) -> None:
+        with isolated_stack() as s:
+            _, _, auth = s.ensure_admin()
+            _, _, reader = s.ensure_reader()
+            article, other = s.ensure_articles()
+            s.sql(f"""UPDATE public.article SET owner_id = (SELECT id FROM public.blog_user WHERE role = 'user' LIMIT 1)
+                      WHERE id = {other}""")
+            s.restart_server(extra_env={"FSUSBLOG_DB_POOL_SIZE": "1", "FSUSBLOG_WORK_THREADS": "1"})
+            base = f"/api/v2/authoring/draft/{article}/"
+            invalid = {**auth, "X-Fsus-Admin-Permission-Session": "invalid"}
+            frames = {}
+            for name, frame in (("rights.aeds", 32860), ("backdrop.aeds", 33087)):
+                path = base + name
+                st, headers, _, raw = s.req("GET", path, headers=auth)
+                self.assertEqual(st, 200)
+                self.assertEqual(decode_aeds(raw)[0], frame)
+                self.assertIn("no-store", headers["cache-control"])
+                frames[name] = raw
+                h2 = subprocess.run(
+                    ["curl", "--http2-prior-knowledge", "--fail", "--silent", "--noproxy", "*",
+                     "--header", "@-", "--write-out", "%{http_version}", s.origin + path],
+                    input="".join(f"{key}: {value}\n" for key, value in auth.items()).encode(),
+                    capture_output=True, check=True, timeout=7,
+                )
+                self.assertEqual(h2.stdout, raw + b"2")
+                self.assertEqual(s.req("GET", path, headers=reader)[0], 401)
+                self.assertEqual(s.req("GET", path, headers=invalid)[0], 403)
+                self.assertEqual(s.req("GET", f"/api/v2/authoring/draft/{other}/{name}", headers=auth)[0], 404)
+            self.assertEqual(s.req("GET", base + "backdrop.aeds?revision=0", headers=auth)[0], 400)
+            self.assertEqual(s.req("GET", base + f"backdrop.aeds?revision={s.art_rev + 1}", headers=auth)[0], 404)
+
+            # Hold only the rights table. A blocked SQL read must leave the
+            # sole worker available to reject bad credentials and expire a
+            # second request waiting for the only connection.
+            with subprocess.Popen(
+                s.psql_cmd(as_superuser=True) + ["-X", "-qAt", "-v", "ON_ERROR_STOP=1"],
+                env=s.env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            ) as lock:
+                assert lock.stdin and lock.stdout
+                lock.stdin.write("BEGIN; LOCK public.article_revision_rights IN ACCESS EXCLUSIVE MODE; SELECT 1;\n")
+                lock.stdin.flush()
+                self.assertEqual(lock.stdout.readline().strip(), "1")
+                blocked = http.client.HTTPConnection("127.0.0.1", s.http_port, timeout=5)
+                try:
+                    blocked.request("GET", base + "rights.aeds", headers=auth)
+                    until = time.monotonic() + 3
+                    while s.admin_sql("""SELECT EXISTS(SELECT FROM pg_stat_activity
+                            WHERE wait_event_type = 'Lock' AND query LIKE '%article_revision_rights%')""") != "t":
+                        self.assertLess(time.monotonic(), until, "Rights read did not reach PostgreSQL")
+                        time.sleep(0.02)
+                    path = base + "backdrop.aeds"
+                    self.assertEqual(s.req("GET", path, headers=invalid, timeout=1)[0], 403)
+                    self.assertEqual(s.req("GET", path, headers=auth, timeout=4)[0], 503)
+                finally:
+                    blocked.close()
+                # Disconnect discards the unsynchronized socket, allowing
+                # a fresh connection before the blocked SQL can finish.
+                st, _, _, raw = s.req("GET", path, headers=auth, timeout=3)
+                self.assertEqual((st, raw), (200, frames["backdrop.aeds"]))
+            st, _, _, raw = s.req("GET", base + "rights.aeds", headers=auth)
+            self.assertEqual((st, raw), (200, frames["rights.aeds"]))
 
     def test_04_draft_revision_metadata_comparison(self) -> None:
         s = shared_stack()

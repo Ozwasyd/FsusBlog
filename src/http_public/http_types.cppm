@@ -860,6 +860,9 @@ public:
         // When true, deferred_work::resume completes inline without re-bouncing onto general_work
         // (for non-blocking CPU-only completions such as PgQueryScheduler row framing).
         bool deferred_resume_inline = false;
+        // Opt in only for bounded, nonblocking submissions. The callback runs
+        // under the server lifetime gate on the thread calling post().
+        bool deferred_post_inline = false;
         // A queued response owns its descriptor. Moving transfers ownership and
         // copying duplicates a live descriptor without reopening a pathname.
         sys::FileFd sendfile_fd;
