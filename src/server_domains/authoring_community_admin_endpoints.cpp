@@ -717,6 +717,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         bool media_prepared = false;
         wire::Draft result{};
         bool mutated = false;
+        std::int64_t publication_xid = 0;
 
         for (int attempt = 0; attempt < 2; ++attempt) {
             using P = pg::PgParam;
@@ -938,9 +939,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                         "       CASE WHEN pp.publication_id IS NOT NULL THEN 'replace' ELSE 'publish' END, "
                         "       'author-publish', $4, $5, $6 "
                         "FROM upserted u CROSS JOIN next_ev ne LEFT JOIN prev_pub pp ON true "
-                        "RETURNING publication_id, kind",
+                        "RETURNING publication_id, kind, pg_catalog.pg_current_xact_id()::text",
                         pub_hist_p,
-                        [&pub_id, &hist_kind](const pg::PgRowView& rv) {
+                        [&pub_id, &hist_kind, &publication_xid](const pg::PgRowView& rv) {
+                            publication_xid = rv.as_i64(2);
                             if (rv.size() >= 2 && !rv.is_null(0)) {
                                 pub_id = rv.as_i64(0);
                                 hist_kind = rv.as_str(1);
@@ -1092,7 +1094,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (mutated) {
             conn.reset();
             (void)runtime.publications.refresh_coalesced(
-                runtime.pool, Publications::RefreshHint::MonotonicPublish);
+                runtime.pool, Publications::RefreshHint::MonotonicPublish,
+                Publications::ArticleMutation{cmd.id, publication_xid});
         }
         return aeds_no_store(result);
     }, {RatePolicy::Command});
@@ -1105,6 +1108,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft result{};
 
+        std::int64_t withdrawal_xid = 0;
         bool found = false;
         std::int64_t cur_rev = 0;
         bool deleted = false;
@@ -1158,9 +1162,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
                     "SELECT $3, $4, $5, article_id, revision, title, body, false "
                     "FROM public.article_revision WHERE article_id = $1 AND revision = $2 "
-                    "RETURNING title, body",
+                    "RETURNING title, body, pg_catalog.pg_current_xact_id()::text",
                     command_p,
-                    [&result, &wrote_cmd](const pg::PgRowView& row) {
+                    [&result, &wrote_cmd, &withdrawal_xid](const pg::PgRowView& row) {
+                        withdrawal_xid = row.as_i64(2);
                         wrote_cmd = true;
                         result.title = row.as_str(0);
                         result.body = row.as_str(1);
@@ -1178,7 +1183,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         {
             auto release_conn = std::move(conn);
         }
-        (void)runtime.publications.refresh_coalesced(runtime.pool);
+        (void)runtime.publications.refresh_coalesced(
+            runtime.pool, Publications::RefreshHint::DirtyMutation,
+            Publications::ArticleMutation{cmd.id, withdrawal_xid});
         return aeds_no_store(result);
     }, {RatePolicy::Command});
 
@@ -1189,6 +1196,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
 
+        std::int64_t withdrawal_xid = 0;
         bool found = false;
         std::string cur_title;
         std::string cur_body;
@@ -1223,8 +1231,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                  "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
                  ins_p, {}, true},
                 {"UPDATE public.article SET revision = $1, published_revision = NULL, deleted = true, "
-                 "updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
-                 upd_p, {}, true},
+                 "updated_at = pg_catalog.clock_timestamp() WHERE id = $2 "
+                 "RETURNING pg_catalog.pg_current_xact_id()::text",
+                 upd_p, [&](const pg::PgRowView& row) { withdrawal_xid = row.as_i64(0); }, false},
                 {"DELETE FROM public.article_publication WHERE article_id = $1",
                  del_p, {}, true},
             }};
@@ -1235,7 +1244,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         {
             auto release_conn = std::move(conn);
         }
-        (void)runtime.publications.refresh_coalesced(runtime.pool);
+        (void)runtime.publications.refresh_coalesced(
+            runtime.pool, Publications::RefreshHint::DirtyMutation,
+            Publications::ArticleMutation{cmd.id, withdrawal_xid});
         return http::Response::aeds_empty_success();
     }, {RatePolicy::Command});
 

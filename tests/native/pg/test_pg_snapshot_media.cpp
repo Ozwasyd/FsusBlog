@@ -209,7 +209,7 @@ void check_popular_order(pg::PgConnection& db, const server::PublicSnapshot& sna
     }), "Every popularity slot matches the current PostgreSQL order and view count");
 }
 
-void republish_snapshot_fixture_article(pg::PgConnection& db, std::int32_t id) {
+std::int64_t republish_snapshot_fixture_article(pg::PgConnection& db, std::int32_t id) {
     const std::array key{pg::PgParam::i32(id)};
     pg::PgTransaction tx(db);
     (void)db.execute(
@@ -226,7 +226,9 @@ void republish_snapshot_fixture_article(pg::PgConnection& db, std::int32_t id) {
         "publication_count=ap.publication_no, body=ar.body, updated_at=now() "
         "FROM public.article_publication ap JOIN public.article_revision ar "
         "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE a.id=ap.article_id AND a.id=$1", key);
+    const auto xid = db.scalar("SELECT pg_catalog.pg_current_xact_id()::text")->as_i64();
     tx.commit();
+    return xid;
 }
 
 void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, bool mixed_summaries) {
@@ -1551,7 +1553,123 @@ void test_pg_prewarm_parallel_parity() {
     lease.stop();
 }
 
+void check_single_article_manifest() {
+    using Hint = server::Publications::RefreshHint;
+    using Change = server::Publications::ArticleMutation;
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    (void)fsus::test::seed_dataset(db, {.num_articles = 36});
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "Acquire manifest test lease");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool pool(cfg, 1);
+    server::Publications pubs(caps, lease);
+    const auto original = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+    server::Publications full(caps, lease);
+    (void)full.rebuild_from_db(pool, pg::DbClass::PublicRead);
+    const auto compare = [&](const auto& next) {
+        const auto full_manifest = full.rebuild_from_db(pool, pg::DbClass::PublicRead, Hint::DirtyMutation);
+        require(full_manifest->preencoded_search_index_pages == next->preencoded_search_index_pages,
+                "Full manifest produces identical serialized search pages");
+        server::Publications reference(caps, lease);
+        const auto cold = reference.rebuild_from_db(pool, pg::DbClass::PublicRead);
+        require(cold->generation == next->generation && cold->max_publication_id == next->max_publication_id,
+                "Sparse and cold generation and publication watermark agree");
+        require(cold->popular_article_order == next->popular_article_order, "Cold popularity order agrees");
+        // The existing incremental search engine retains analyzed documents on
+        // view-only drift. Always compare its pages against a full warm manifest
+        // above, and against a cold build for isolated single-article changes.
+        if (next->manifest_rows_read <= 1) {
+            require(cold->preencoded_search_index_pages == next->preencoded_search_index_pages,
+                    "Cold and sparse search pages agree");
+        }
+        require(cold->preencoded_rss.raw == next->preencoded_rss.raw, "Cold RSS agrees");
+        require(*cold->preencoded_neighbor_aeds == *next->preencoded_neighbor_aeds, "Cold neighbor frames agree");
+        require(std::ranges::equal(next->articles, cold->articles, [](const auto& a, const auto& b) {
+            return a.id == b.id && a.revision == b.revision && a.published_generation == b.published_generation &&
+                a.publication_no == b.publication_no && a.created_at_ms == b.created_at_ms &&
+                a.updated_at_ms == b.updated_at_ms && a.published_at_ms == b.published_at_ms &&
+                a.views == b.views && a.category_id == b.category_id && a.title() == b.title() &&
+                a.body_markdown() == b.body_markdown() && a.summary() == b.summary();
+        }), "Every sparse row matches the cold manifest in database order");
+    };
+    const auto change = [&](std::string_view sql) {
+        const auto row = db.scalar(sql);
+        require(row && row->as_i64() > 0, "Read the full transaction ID of a committed change");
+        return row->as_i64();
+    };
+    auto withdraw = [&] {
+        const auto xid = change("DELETE FROM public.article_publication WHERE article_id=7 "
+                                "RETURNING pg_catalog.pg_current_xact_id()::text");
+        return pubs.refresh_coalesced(pool, Hint::DirtyMutation, Change{7, xid});
+    };
+    auto insert = [&] {
+        const auto xid = change(
+            "INSERT INTO public.article_publication (article_id, publication_id, revision, published_at) "
+            "SELECT 7,MAX(publication_id)+1,1,now() FROM public.article_publication "
+            "RETURNING pg_catalog.pg_current_xact_id()::text");
+        return pubs.refresh_coalesced(pool, Hint::MonotonicPublish, Change{7, xid});
+    };
+    bool sparse_pair = false;
+    for (int attempt = 0; attempt < 4 && !sparse_pair; ++attempt) {
+        const auto removed = withdraw();
+        compare(removed);
+        require(!removed->article_index_by_id.contains(7) && original->article_index_by_id.contains(7),
+                "Withdrawal cannot invalidate a retained generation");
+        const auto added = insert();
+        compare(added);
+        sparse_pair = removed->manifest_rows_read == 0 && added->manifest_rows_read == 1;
+    }
+    require(sparse_pair, "One isolated withdrawal and insertion read zero and one manifest rows");
+    const auto edited = pubs.refresh_coalesced(
+        pool, Hint::MonotonicPublish, Change{9, republish_snapshot_fixture_article(db, 9)});
+    compare(edited);
+    require(edited->body_rows_read == 1 && edited->articles.front().revision_text == original->articles.front().revision_text,
+            "A single edit keeps every unaffected text owner");
+    const auto xid = republish_snapshot_fixture_article(db, 9);
+    pg::PgConnection other(cfg);
+    (void)other.execute("UPDATE public.article_read_total SET views=54321 WHERE article_id=6");
+    const auto drift = pubs.refresh_coalesced(pool, Hint::MonotonicPublish, Change{9, xid});
+    require(drift->manifest_rows_read >= drift->articles.size() &&
+            drift->articles[drift->article_index_by_id.at(6)].views == 54321,
+            "A second writer after the receipt forces reconciliation");
+    compare(drift);
+    {
+        pg::PgTransaction pending(other);
+        (void)other.execute("UPDATE public.article_read_total SET views=12345 WHERE article_id=6");
+        const auto concurrent = pubs.refresh_coalesced(
+            pool, Hint::MonotonicPublish, Change{9, republish_snapshot_fixture_article(db, 9)});
+        require(concurrent->manifest_rows_read >= concurrent->articles.size() &&
+                concurrent->articles[concurrent->article_index_by_id.at(6)].views == 54321,
+                "An earlier transaction in progress cannot leak uncommitted views");
+        compare(concurrent);
+        pending.commit();
+        const auto committed = pubs.refresh_coalesced(
+            pool, Hint::MonotonicPublish, Change{9, republish_snapshot_fixture_article(db, 9)});
+        require(committed->articles[committed->article_index_by_id.at(6)].views == 12345,
+                "A previously outstanding writer must be reconciled after commit");
+        compare(committed);
+    }
+    (void)withdraw();
+    (void)other.execute("UPDATE public.article SET created_at=(SELECT created_at FROM public.article WHERE id=8) "
+                        "+ interval '1 microsecond' WHERE id=7");
+    (void)pubs.refresh_coalesced(pool);
+    const auto tied = insert();
+    require(tied->manifest_rows_read >= tied->articles.size(), "Microsecond ties use PostgreSQL ordering");
+    compare(tied);
+    const auto final_xid = republish_snapshot_fixture_article(db, 9);
+    lease.stop();
+    bool rejected = false;
+    try {
+        (void)pubs.refresh_coalesced(pool, Hint::MonotonicPublish, Change{9, final_xid});
+    } catch (const PublicUnavailableError&) {
+        rejected = true;
+    }
+    require(rejected && pubs.current() == tied, "A failed lease cannot publish a sparse candidate");
+}
+
 void test_pg_snapshot_incremental_read_and_taxonomy() {
+    check_single_article_manifest();
     run_snapshot_incremental_read_suite(120, false, true);
 }
 
@@ -2313,6 +2431,7 @@ void test_pg_publish_media_staging_outside_tx() {
             wall_us.reserve(kIters);
             std::int32_t repub_art = 0;
             std::int64_t repub_rev = 1;
+            bool sparse_republish = false;
             if (mode == 2) {
                 repub_art = create_draft("Repub Bench", "Initial body");
                 (void)attach_asset(repub_art, 1, make_blob(2500 * 1024, 191), true, "repub-1.png");
@@ -2337,8 +2456,17 @@ void test_pg_publish_media_staging_outside_tx() {
                 const auto dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
                 require(r.status == 200, "Measured publish succeeds");
                 wall_us.push_back(dt_us);
-                if (mode == 2) ++repub_rev;
+                if (mode == 2) {
+                    ++repub_rev;
+                    const auto snapshot = pubs.current();
+                    const auto& changed = snapshot->articles.at(snapshot->article_index_by_id.at(art));
+                    require(changed.revision == repub_rev && changed.title() == std::format("Title {}", i) &&
+                            !changed.cover_url.empty() && snapshot->public_article_media_frames.contains(art),
+                            "Republish exposes current article and media metadata");
+                    sparse_republish |= snapshot->manifest_rows_read == 1;
+                }
             }
+            require(mode != 2 || sparse_republish, "An isolated author republish reads only its own manifest row");
             const auto stats = fsus::test::summarize_latencies(wall_us, 1.0, kIters);
             const auto lease_p99_us = mpool.p99_lease_us(pg::DbClass::Mutation);
             const auto wait_p99_us = mpool.p99_slot_wait_us(pg::DbClass::Mutation);

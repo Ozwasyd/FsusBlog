@@ -2070,13 +2070,14 @@ std::shared_ptr<const PublicSnapshot> Publications::build_requested_snapshot(
     build_in_flight_ = true;
     const auto building_for = requested_epoch_.load(std::memory_order_acquire);
     const auto hint = pending_hint_;
+    const auto mutation = std::exchange(pending_mutation_, std::nullopt);
     pending_hint_ = RefreshHint::IdlePoll;
     lk.unlock();
 
     std::shared_ptr<const PublicSnapshot> result;
     std::exception_ptr error;
     try {
-        result = rebuild_from_db(pool, pg::DbClass::PublicRead, hint);
+        result = rebuild_from_db(pool, pg::DbClass::PublicRead, hint, mutation);
     } catch (...) {
         error = std::current_exception();
     }
@@ -2089,9 +2090,11 @@ std::shared_ptr<const PublicSnapshot> Publications::build_requested_snapshot(
     return result;
 }
 
-std::shared_ptr<const PublicSnapshot> Publications::refresh_coalesced(pg::PgPool& pool, RefreshHint hint) {
+std::shared_ptr<const PublicSnapshot> Publications::refresh_coalesced(
+    pg::PgPool& pool, RefreshHint hint, std::optional<ArticleMutation> mutation) {
     const auto target = requested_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::unique_lock lk(coord_mu_);
+    pending_mutation_ = pending_hint_ == RefreshHint::IdlePoll ? mutation : std::nullopt;
     if (pending_hint_ == RefreshHint::IdlePoll) {
         pending_hint_ = hint;
     } else if (pending_hint_ == RefreshHint::MonotonicPublish && hint == RefreshHint::DirtyMutation) {
@@ -2341,13 +2344,13 @@ const std::string& Publications::load_web_template_html_cached() {
 }
 
 std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(
-    pg::PgPool& pool, pg::DbClass db_class, RefreshHint hint) {
+    pg::PgPool& pool, pg::DbClass db_class, RefreshHint hint, std::optional<ArticleMutation> mutation) {
     std::lock_guard rebuild_lk(rebuild_mu_);
     lease_.require_current();
     auto previous = current();
     auto input = [&] {
         auto conn = pool.acquire(db_class);
-        return load_snapshot_inputs(conn.get(), previous.get(), hint, /*allow_optimistic_commit=*/true);
+        return load_snapshot_inputs(conn.get(), previous.get(), hint, /*allow_optimistic_commit=*/true, mutation);
     }(); // Return the committed read connection before candidate assembly.
     return assemble_snapshot(std::move(input), std::move(previous));
 }
@@ -2376,7 +2379,8 @@ std::array<std::uint64_t, 12> compute_site_pages_dir_sig(std::string_view dir) n
 } // namespace
 
 Publications::SnapshotBuildInput Publications::load_snapshot_inputs(
-    pg::PgConnection& db, const PublicSnapshot* previous, RefreshHint hint, bool allow_optimistic_commit) {
+    pg::PgConnection& db, const PublicSnapshot* previous, RefreshHint hint, bool allow_optimistic_commit,
+    std::optional<ArticleMutation> mutation) {
     SnapshotBuildInput input;
     const auto flags = ensure_table_flags(db);
     const auto dir_sig = compute_site_pages_dir_sig(caps_.site_pages_dir);
@@ -2478,9 +2482,9 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(
         };
         // Static lookup table of SQL variants gives stable pointers for PgConnection L0 prepared-cache hits.
         // Variants 0..7: full/legacy manifest (with category + cover joins).
-        // Variants 8..9: narrow 3-table MVCC warm manifest (drops category & cover LEFT JOINs completely).
-        static const std::array<std::string, 10> kArtSqlVariants = [] {
-            std::array<std::string, 10> arr{};
+        // Variants 8..11: narrow warm manifest, ordered or restricted to one article.
+        static const std::array<std::string, 12> kArtSqlVariants = [] {
+            std::array<std::string, 12> arr{};
             for (std::size_t idx = 0; idx < 8; ++idx) {
                 const bool m = (idx & 1u) != 0;
                 const bool v = (idx & 2u) != 0;
@@ -2506,21 +2510,18 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(
                     v ? "LEFT JOIN public.article_read_total art ON art.article_id = a.id" : "",
                     c ? "LEFT JOIN public.article_publication_cover apc ON apc.article_id = ap.article_id AND apc.publication_id = ap.publication_id" : "");
             }
-            arr[8] =
-                "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
-                "       a.created_at, a.updated_at, ap.published_at, 0::int4 "
-                "FROM public.article_publication ap "
-                "JOIN public.article a ON a.id = ap.article_id "
-                "WHERE NOT a.deleted "
-                "ORDER BY a.created_at DESC, a.id DESC";
-            arr[9] =
-                "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
-                "       a.created_at, a.updated_at, ap.published_at, COALESCE(art.views, 0)::int4 "
-                "FROM public.article_publication ap "
-                "JOIN public.article a ON a.id = ap.article_id "
-                "LEFT JOIN public.article_read_total art ON art.article_id = a.id "
-                "WHERE NOT a.deleted "
-                "ORDER BY a.created_at DESC, a.id DESC";
+            for (std::size_t idx = 8; idx < 12; ++idx) {
+                const bool views = (idx & 1u) != 0;
+                arr[idx] = std::format(
+                    "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
+                    "       a.created_at, a.updated_at, ap.published_at, {} "
+                    "FROM public.article_publication ap "
+                    "JOIN public.article a ON a.id = ap.article_id "
+                    "{} WHERE NOT a.deleted {}",
+                    views ? "COALESCE(art.views, 0)::int4" : "0::int4",
+                    views ? "LEFT JOIN public.article_read_total art ON art.article_id = a.id" : "",
+                    idx < 10 ? "ORDER BY a.created_at DESC, a.id DESC" : "AND ap.article_id = $1");
+            }
             return arr;
         }();
         // Single 1-row raw-table MVCC (ctid, xmin) fingerprint query (zero joins, ~1.0 ms for all aux tables).
@@ -2657,10 +2658,52 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(
                 false,
             });
         }
+        // Closed MVCC boundaries exclude any earlier outstanding writer. Only
+        // the confirmed local transaction may have become visible in between.
+        // Media staging can roll back one attempt before the successful write.
+        const auto xid = mutation ? mutation->xid : 0;
+        const bool eligible = use_mvcc_delta && mutation && mutation->article_id > 0 &&
+            xid > 0 && xid < std::numeric_limits<std::int64_t>::max();
+        const bool check_abort = eligible && previous->pg_xip_snapshot == std::format("{0}:{0}:", xid - 1);
+        const bool probe_article = eligible &&
+            (check_abort || previous->pg_xip_snapshot == std::format("{0}:{0}:", xid));
+        bool gap_accounted = !check_abort;
+        const std::array gap_params{pg::PgParam::i64(check_abort ? xid - 1 : 0)};
+        if (check_abort) {
+            pipe.push_back({
+                "SELECT pg_catalog.pg_xact_status($1::bigint::text::xid8) = 'aborted'", gap_params,
+                [&](const pg::PgRowView& row) { gap_accounted = row.as_bool(0); }, false,
+            });
+        }
+        const std::array point_params{pg::PgParam::i32(mutation ? mutation->article_id : 0)};
+        std::optional<contracts::PublishedArticleRecord> point;
+        if (probe_article) {
+            pipe.push_back({
+                kArtSqlVariants[art_sql_idx + 2], point_params,
+                [&](const pg::PgRowView& row) {
+                    ++snap->manifest_rows_read;
+                    if (row.size() != 8 || point || row.as_i32(0) != mutation->article_id) {
+                        throw ProtocolError("Invalid single-article manifest");
+                    }
+                    auto& rec = point.emplace();
+                    rec.id = row.as_i32(0);
+                    rec.revision = row.as_i64(1);
+                    rec.revision_no = static_cast<std::int32_t>(std::min<std::int64_t>(rec.revision, 2'000'000'000LL));
+                    rec.published_generation = row.as_i64(2);
+                    rec.publication_no = row.as_i32(3, 1);
+                    rec.created_at_ms = row.as_unix_ms(4);
+                    rec.updated_at_ms = row.as_unix_ms(5);
+                    rec.published_at_ms = row.as_unix_ms(6);
+                    rec.views = row.as_i32(7);
+                }, false,
+            });
+        }
+        const auto manifest_index = pipe.size();
         pipe.push_back({
             art_sql,
             {},
             [&](const pg::PgRowView& rv) {
+                ++snap->manifest_rows_read;
                 const std::size_t min_cols = use_mvcc_delta ? 8u : (use_manifest ? 10u : 13u);
                 if (rv.size() < min_cols) return;
                 contracts::PublishedArticleRecord rec;
@@ -3055,8 +3098,62 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(
             }
         }
 
+        const auto merge_article = [&] {
+            if (!gap_accounted || snap->pg_xip_snapshot != std::format("{0}:{0}:", xid + 1)) return false;
+            const auto& articles = previous->articles;
+            std::size_t insert_at = articles.size();
+            if (point) {
+                const auto old = previous->article_index_by_id.find(point->id);
+                if (old != previous->article_index_by_id.end()) {
+                    // Author publication never changes created_at.
+                    insert_at = old->second;
+                    if (articles[insert_at].created_at_ms != point->created_at_ms) return false;
+                } else {
+                    const auto pos = std::ranges::lower_bound(articles, point->created_at_ms, std::greater{},
+                        &contracts::PublishedArticleRecord::created_at_ms);
+                    // PostgreSQL orders by microseconds. A millisecond tie needs its exact order.
+                    if (pos != articles.end() && pos->created_at_ms == point->created_at_ms) return false;
+                    insert_at = static_cast<std::size_t>(pos - articles.begin());
+                }
+                if (point->published_generation <= previous->max_publication_id) return false;
+            }
+            for (std::size_t i = 0; i <= articles.size(); ++i) {
+                if (point && i == insert_at) {
+                    const auto slot = snap->articles.size();
+                    snap->article_index_by_id.emplace(point->id, slot);
+                    snap->article_has_category.push_back(0);
+                    slot_prev_index.push_back(std::numeric_limits<std::uint32_t>::max());
+                    missing.push_back({point->id, slot});
+                    snap->articles.push_back(std::move(*point));
+                }
+                if (i == articles.size() || articles[i].id == mutation->article_id) continue;
+                const auto& old = articles[i];
+                const auto slot = snap->articles.size();
+                snap->article_index_by_id.emplace(old.id, slot);
+                snap->article_has_category.push_back(0);
+                slot_prev_index.push_back(static_cast<std::uint32_t>(i));
+                input.reused_revisions.emplace_back(slot, i);
+                ++retained_prev_count;
+                auto& rec = snap->articles.emplace_back();
+                rec.id = old.id;
+                rec.revision = old.revision;
+                rec.revision_no = old.revision_no;
+                rec.published_generation = old.published_generation;
+                rec.publication_no = old.publication_no;
+                rec.created_at_ms = old.created_at_ms;
+                rec.updated_at_ms = old.updated_at_ms;
+                rec.published_at_ms = old.published_at_ms;
+                rec.views = old.views;
+            }
+            return true;
+        };
         try {
-            db.execute_pipeline_discard(pipe);
+            auto remaining = std::span(pipe);
+            if (probe_article) {
+                db.execute_pipeline_discard(remaining.first(manifest_index));
+                remaining = remaining.subspan(manifest_index + (merge_article() ? 1 : 0));
+            }
+            db.execute_pipeline_discard(remaining);
         } catch (...) {
             if (db.in_transaction()) {
                 pg::PgTransaction cleanup(db, pg::PgTransaction::AlreadyBegun{});
