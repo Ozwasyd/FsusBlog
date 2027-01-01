@@ -636,6 +636,7 @@ struct PublicSnapshot {
     // 128-bit MVCC (ctid, xmin) raw-table fingerprints for 100%-sound zero-join warm delta reuse.
     TableMvccFingerprints mvcc_fp;
     std::vector<std::uint8_t> article_has_category;
+    std::size_t manifest_rows_read = 0;
     // Logical article-body columns received from PostgreSQL for this build.
     std::size_t body_rows_read = 0;
     std::size_t body_bytes_read = 0;
@@ -797,12 +798,21 @@ public:
         MonotonicPublish = 2,
     };
 
+    // Only for a committed, single-article transaction. The issuer must account
+    // for every visible article affected by the transaction, including view counts.
+    struct ArticleMutation {
+        std::int32_t article_id;
+        std::int64_t xid;
+    };
+
     std::shared_ptr<const PublicSnapshot> rebuild_from_db(
-        pg::PgPool& pool, pg::DbClass db_class, RefreshHint hint = RefreshHint::IdlePoll);
+        pg::PgPool& pool, pg::DbClass db_class, RefreshHint hint = RefreshHint::IdlePoll,
+        std::optional<ArticleMutation> mutation = std::nullopt);
 
     // Out-of-transaction coalesced single-candidate refresh (fuses V2 PublicSnapshotCoordinator)
     std::shared_ptr<const PublicSnapshot> refresh_coalesced(
-        pg::PgPool& pool, RefreshHint hint = RefreshHint::DirtyMutation);
+        pg::PgPool& pool, RefreshHint hint = RefreshHint::DirtyMutation,
+        std::optional<ArticleMutation> mutation = std::nullopt);
     // Background commits do not wait for the new public snapshot.
     void request_background_refresh();
     void run_background_refresh(pg::PgPool& pool, std::stop_token stop);
@@ -846,6 +856,7 @@ private:
     std::condition_variable_any coord_cv_;
     std::uint64_t background_requested_epoch_ = 0; // Guarded by coord_mu_.
     RefreshHint pending_hint_ = RefreshHint::IdlePoll; // Guarded by coord_mu_.
+    std::optional<ArticleMutation> pending_mutation_; // Guarded by coord_mu_.
     bool build_in_flight_ = false;
     std::mutex rebuild_mu_;
 
@@ -862,7 +873,8 @@ private:
                                                                   std::unique_lock<std::mutex>& lk);
     struct SnapshotBuildInput;
     SnapshotBuildInput load_snapshot_inputs(
-        pg::PgConnection& db, const PublicSnapshot* previous, RefreshHint hint, bool allow_optimistic_commit);
+        pg::PgConnection& db, const PublicSnapshot* previous, RefreshHint hint, bool allow_optimistic_commit,
+        std::optional<ArticleMutation> mutation = std::nullopt);
     std::shared_ptr<const PublicSnapshot> assemble_snapshot(SnapshotBuildInput input,
                                                             std::shared_ptr<const PublicSnapshot> previous);
 
