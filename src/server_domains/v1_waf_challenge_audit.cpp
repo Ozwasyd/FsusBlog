@@ -119,7 +119,14 @@ struct WafCompiledSnapshot {
     bool has_ua_ac = false;
 };
 
+struct SecurityRetention {
+    std::atomic<std::int64_t> last_success_ms{}, last_failure_ms{}, failures{}, runs{};
+    std::atomic<std::int64_t> challenges_removed{}, events_removed{}, challenge_rejections{}, event_rejections{};
+    std::atomic<std::int64_t> next_csp_ms{}, csp_sampled_out{}, csp_failures{};
+};
+
 struct WafEngineState {
+    SecurityRetention retention;
     static constexpr std::uint8_t kModeReadOnly = 1u << 0;
     static constexpr std::uint8_t kModeIpOrRules = 1u << 1;
     static constexpr std::uint8_t kModeCrawlerSpoof = 1u << 2;
@@ -627,6 +634,84 @@ void record_v1_audit_event(
     }
 }
 
+namespace {
+
+// Each table has a distinct transaction lock, independent of the audit chain.
+// The INSERT must be a subsequent READ COMMITTED statement so that it sees
+// every earlier reservation, including after restart or a lease handoff.
+void enter_security_budget(pg::PgConnection& db, std::int32_t key) {
+    const std::array lock = {pg::PgParam::i32(0x46535553), pg::PgParam::i32(key)};
+    const std::array<pg::PgPipelineItem, 3> commands = {{
+        {"SET LOCAL lock_timeout = '50ms'", {}, {}, true},
+        {"SET LOCAL statement_timeout = '250ms'", {}, {}, true},
+        {"SELECT pg_catalog.pg_advisory_xact_lock($1, $2)", lock, {}, true},
+    }};
+    try {
+        db.execute_pipeline_discard(commands);
+    } catch (const pg::PgError& error) {
+        if (error.sqlstate != "55P03") throw;
+        throw PublicUnavailableError();
+    }
+}
+
+void insert_risk_event(pg::PgConnection& db, std::string_view path, std::string_view rule,
+                       std::int32_t score, std::string_view detail) {
+    enter_security_budget(db, 0x5249534b);
+    if (db.execute_args(
+            "INSERT INTO public.v1_waf_risk_event (ip_text, path, action, rule_id, score, detail_json) "
+            "SELECT 'redacted', $1, 'log', $2, $3, $4 WHERE NOT EXISTS "
+            "(SELECT 1 FROM public.v1_waf_risk_event OFFSET 32767 LIMIT 1)",
+            path, rule, score, detail) != 1) {
+        ++waf_engine().retention.event_rejections;
+        throw BusinessError(503, "Security event capacity temporarily exhausted.");
+    }
+}
+
+} // namespace
+
+void record_v1_anonymous_report(pg::PgConnection& db, std::int64_t comment_id, std::string_view reason) {
+    static constexpr std::string_view categories[] = {
+        "spam", "harassment", "hate", "privacy", "illegal", "misinformation", "other"};
+    if (!std::ranges::contains(categories, reason)) reason = "other";
+    insert_risk_event(db, std::format("/api/binary/comment/{}/anonymous-report", comment_id),
+                      "anon_report", 10, json::stringify(json::obj("reasonCode", std::string(reason))));
+}
+
+// Hold the selected tuples locked and use their physical addresses only within
+// this statement. An array of at most 512 TIDs avoids a second table scan.
+std::int64_t purge_expired_v1_challenges(pg::PgConnection& db) {
+    return db.execute(
+        "WITH victims AS MATERIALIZED (SELECT ctid FROM public.v1_security_challenge "
+        "WHERE expires_at <= pg_catalog.statement_timestamp() ORDER BY expires_at "
+        "LIMIT 512 FOR UPDATE SKIP LOCKED) "
+        "DELETE FROM public.v1_security_challenge "
+        "WHERE ctid = ANY(ARRAY(SELECT ctid FROM victims))");
+}
+
+void run_v1_security_retention_tick(ServerRuntimeContext& runtime) noexcept {
+    auto& counters = waf_engine().retention;
+    try {
+        auto conn = runtime.pool.acquire(pg::DbClass::Background, std::chrono::milliseconds(25));
+        const auto [challenges, events] = runtime.lease.run_protected_on(conn.get(), [](pg::PgConnection& db) {
+            db.execute_batch_sql("SET LOCAL lock_timeout = '25ms'; SET LOCAL statement_timeout = '200ms'");
+            const auto removed = purge_expired_v1_challenges(db);
+            const auto expired = db.execute(
+                "WITH victims AS MATERIALIZED (SELECT ctid FROM public.v1_waf_risk_event "
+                "WHERE occurred_at < pg_catalog.statement_timestamp() - INTERVAL '168 hours' "
+                "ORDER BY occurred_at, id LIMIT 512 FOR UPDATE SKIP LOCKED) "
+                "DELETE FROM public.v1_waf_risk_event WHERE ctid = ANY(ARRAY(SELECT ctid FROM victims))");
+            return std::pair{removed, expired};
+        });
+        counters.challenges_removed += challenges;
+        counters.events_removed += events;
+        counters.last_success_ms = unix_ms_now();
+        ++counters.runs;
+    } catch (...) {
+        counters.last_failure_ms = unix_ms_now();
+        ++counters.failures;
+    }
+}
+
 void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
     using http::Method;
     using http::RatePolicy;
@@ -701,22 +786,32 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             throw BusinessError(Rejection::Invalid, "Unknown security challenge provider.");
         }
 
-        std::string stored_json = json::stringify(json::Value(cobj));
-        auto ip_h = crypto::Sha384::hash(req.remote_ip);
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            db.execute_args("INSERT INTO public.v1_security_challenge "
-                "(id, provider, scope, challenge_json, answer_hash, difficulty, status, ip_hash, expires_at) "
-                "VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8)",
-                cid, provider, scope, stored_json, ans_hash, diff, ip_h, pg::PgTimestamptz{exp_ms});
-        });
-
-        // Strip private _targetX/_targetY before returning to client
-        json::Object client_obj;
-        for (const auto& [k, v] : cobj) {
-            if (!k.starts_with('_')) client_obj.emplace_back(k, v);
+        // Keep only verifier inputs. The response still includes all presentation fields.
+        json::Object verifier;
+        for (const auto& [key, value] : cobj) {
+            if (key == "salt" || key == "_targetX" || key == "_targetY" || key == "radius" ||
+                key == "targetOffsetPx" || key == "tolerancePx") verifier.emplace_back(key, value);
         }
-        return aeds_json_resp(json::Value(std::move(client_obj)));
+        const auto stored_json = json::stringify(json::Value(std::move(verifier)));
+        auto ip_h = crypto::Sha384::hash(req.remote_ip);
+        runtime.lease.run_protected(runtime.pool, [&](pg::PgConnection& db) {
+            enter_security_budget(db, 0x4348414c);
+            const auto inserted = db.execute_args(
+                "INSERT INTO public.v1_security_challenge "
+                "(id, provider, scope, challenge_json, answer_hash, difficulty, status, ip_hash, expires_at) "
+                "SELECT $1, $2, $3, $4, $5, $6, 'pending', $7, $8 "
+                "FROM (SELECT scope FROM public.v1_security_challenge LIMIT 16384) AS retained "
+                "HAVING count(*) < 16384 AND COALESCE(sum(octet_length(scope)), 0) + octet_length($3::text) <= 33554432",
+                cid, provider, scope, stored_json, ans_hash, diff, ip_h, pg::PgTimestamptz{exp_ms});
+            if (inserted != 1) {
+                ++waf_engine().retention.challenge_rejections;
+                throw BusinessError(503, "Challenge capacity temporarily exhausted.");
+            }
+        }, pg::IsolationLevel::ReadCommitted, pg::DbClass::Mutation);
+
+        // Frame the response after returning the slot and removing private targets.
+        std::erase_if(cobj, [](const auto& field) { return field.first.starts_with('_'); });
+        return aeds_json_resp(json::Value(std::move(cobj)));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, "/api/binary/security/challenge/verify", [&runtime](const http::Request& req) {
@@ -834,15 +929,23 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
     }, {RatePolicy::Command});
 
     // CSP Violation Report Ingestion
-    router.add(Method::Post, "/api/security/csp-report", [&runtime](const http::Request& req) {
-        std::string detail(reinterpret_cast<const char*>(req.body.data()), std::min<std::size_t>(req.body.size(), 4096));
-        try {
-            auto conn = runtime.pool.acquire(pg::DbClass::Background);
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                db.execute_args("INSERT INTO public.v1_waf_risk_event (ip_text, path, action, rule_id, score, detail_json) VALUES ($1, '/api/security/csp-report', 'log', 'csp_report', 5, $2)",
-                    req.remote_ip, detail);
-            });
-        } catch (...) {}
+    router.add(Method::Post, "/api/security/csp-report", [&runtime](const http::Request&) {
+        auto& counters = waf_engine().retention;
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        auto next = counters.next_csp_ms.load();
+        if (now >= next && counters.next_csp_ms.compare_exchange_strong(next, now + 60000)) {
+            try {
+                auto conn = runtime.pool.acquire(pg::DbClass::Background, std::chrono::milliseconds(25));
+                runtime.lease.run_protected_on(conn.get(), [](pg::PgConnection& db) {
+                    insert_risk_event(db, "/api/security/csp-report", "csp_report", 5, "{}");
+                });
+            } catch (...) {
+                ++counters.csp_failures;
+            }
+        } else {
+            ++counters.csp_sampled_out;
+        }
         http::Response r;
         r.status = 204;
         r.set_content_type({});
@@ -872,6 +975,17 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             "activeRules", rules_cnt,
             "ipListEntries", ip_cnt,
             "riskEvents", ev_cnt,
+            "retention", json::obj(
+                "maintenanceRuns", eng.retention.runs.load(),
+                "maintenanceFailures", eng.retention.failures.load(),
+                "lastSuccessMs", eng.retention.last_success_ms.load(),
+                "lastFailureMs", eng.retention.last_failure_ms.load(),
+                "challengesRemoved", eng.retention.challenges_removed.load(),
+                "eventsRemoved", eng.retention.events_removed.load(),
+                "challengeRejections", eng.retention.challenge_rejections.load(),
+                "eventRejections", eng.retention.event_rejections.load(),
+                "cspSampledOut", eng.retention.csp_sampled_out.load(),
+                "cspFailures", eng.retention.csp_failures.load()),
             "requestsInspected", static_cast<std::int64_t>(eng.requests_inspected.sum()),
             "requestsBlocked", static_cast<std::int64_t>(eng.requests_blocked.sum()),
             "requestsChallenged", static_cast<std::int64_t>(eng.requests_challenged.sum()),
@@ -1102,7 +1216,10 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
     auto list_risk_events = [&runtime](const http::Request& req) {
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query("SELECT id, ip_text, path, action, COALESCE(rule_id, ''), score, occurred_at FROM public.v1_waf_risk_event ORDER BY id DESC LIMIT 100");
+        auto rows = conn.get().query(
+            "SELECT id, CASE WHEN rule_id IN ('anon_report', 'csp_report') THEN 'redacted' ELSE left(ip_text, 64) END, "
+            "left(path, 512), left(action, 64), left(COALESCE(rule_id, ''), 128), score, occurred_at "
+            "FROM public.v1_waf_risk_event ORDER BY id DESC LIMIT 100");
         json::Array arr;
         for (const auto& r : rows.rows) {
             arr.emplace_back(json::obj(
