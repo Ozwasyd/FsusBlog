@@ -21,6 +21,7 @@ class ServerFixture:
         host: str = "127.0.0.1",
         server_bin: pathlib.Path | None = None,
         ready_path: str = "/healthz",
+        ready_headers: dict[str, str] | None = None,
         startup_timeout_s: float = 15.0,
     ) -> None:
         self.host = host
@@ -30,6 +31,7 @@ class ServerFixture:
         self.env.setdefault("FSUSBLOG_PUBLIC_ORIGIN", self.origin)
         self.server_bin = server_bin or bin_path("fsusblog-server")
         self.ready_path = ready_path
+        self.ready_headers = dict(ready_headers or {})
         self.startup_timeout_s = startup_timeout_s
         self.proc: subprocess.Popen[bytes] | None = None
         self.stdout_bytes: bytes = b""
@@ -59,7 +61,7 @@ class ServerFixture:
                 )
             try:
                 conn = http.client.HTTPConnection(self.host, self.port, timeout=1.0)
-                conn.request("GET", self.ready_path)
+                conn.request("GET", self.ready_path, headers=self.ready_headers)
                 resp = conn.getresponse()
                 resp.read()
                 conn.close()

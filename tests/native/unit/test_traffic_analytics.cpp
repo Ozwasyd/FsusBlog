@@ -54,6 +54,43 @@ void test_hll4096_accuracy_and_merge() {
 }
 
 void test_ipv6_cidr_and_region_matcher() {
+    for (auto invalid : {"", "1.2.3.4:80", "010.0.0.1", "10.1.2.256", "192.0.2.1/033",
+                         "[2001:db8::2]", "fe80::1%eth0", "::ffff:192.0.02.1", "1:::",
+                         "::ffff:c000:201/95", "2001:db8::/129", "192.0.2.1/33", "::/-0",
+                         "::/+1", "2001:db8::/64/7", "::1/01", "2001:db8::/","::1,::2"}) {
+        check(!PolicyPrefix::parse(invalid), "Reject invalid or ambiguous policy input");
+    }
+    check(PolicyPrefix::parse("::FFFF:c000:201/120")->text() == "192.0.2.0/24" &&
+          PolicyPrefix::parse("::ffff:192.0.2.1")->text() == "192.0.2.1" &&
+          PolicyPrefix::parse("192.0.2.1/32")->text() == "192.0.2.1",
+          "Mapped CIDRs and full-length hosts use canonical IPv4 keys");
+    check(PolicyPrefix::parse("2001:0DB8:0000:0:1:0:0:1/128")->text() == "2001:db8::1:0:0:1" &&
+          PolicyPrefix::parse("2001:db8:1:2:ffff::1/65")->text() == "2001:db8:1:2:8000::/65" &&
+          PolicyPrefix::parse("::1/0")->text() == "::/0" &&
+          PolicyPrefix::parse("::192.0.2.1")->text() == "::c000:201",
+          "Canonical IPv6 compression, masking and unmapped IPv4 tails");
+    IpPolicyTable policies;
+    policies.add(PolicyPrefix::parse("::/0").value(), 10);
+    policies.add(PolicyPrefix::parse("2001:db8::/64").value(), 20);
+    policies.add(PolicyPrefix::parse("2001:db8::1").value(), 30);
+    policies.add(PolicyPrefix::parse("2001:db8::1").value(), 15);
+    policies.add(PolicyPrefix::parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff").value());
+    policies.add(PolicyPrefix::parse("192.0.2.0/24").value(), 20);
+    policies.add(PolicyPrefix::parse("192.0.2.4").value(), 25);
+    policies.add(PolicyPrefix::parse("198.51.100.0/24").value());
+    policies.finalize();
+    auto matches = [&](std::string_view ip, std::int64_t now) {
+        return policies.contains(PolicyAddress::parse(ip).value(), now);
+    };
+    check(matches("::", 9) && !matches("::", 10) && !matches("203.0.113.1", 9) &&
+          matches("2001:db8::ffff:ffff:ffff:ffff", 19) && !matches("2001:db8:0:1::", 19) &&
+          matches("2001:db8::1", 29) && !matches("2001:db8::1", 30) &&
+          matches("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 31),
+          "IPv6 prefix bounds and latest overlapping expiry without rebuilding");
+    check(matches("::ffff:192.0.2.4", 24) && !matches("192.0.2.4", 25) &&
+          !matches("192.0.2.5", 20) && matches("::ffff:c633:6401", 30),
+          "IPv4 and mapped addresses share permanent and timed rules");
+
     auto v6_loop = IpCidrTable::parse_ipv6("::1");
     require(v6_loop.has_value(), "Parse ::1");
     check(v6_loop->hi == 0 && v6_loop->lo == 1, "::1 binary representation");

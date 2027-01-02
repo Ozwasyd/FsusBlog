@@ -2123,6 +2123,8 @@ public:
 
     void clear() { ranges_v4_.clear(); }
 
+    void add_range_v4(std::uint32_t lo, std::uint32_t hi) { ranges_v4_.push_back({lo, hi}); }
+
     bool add_cidr_v4(std::string_view cidr) {
         auto slash = cidr.find('/');
         std::string_view ip_part = (slash == std::string_view::npos) ? cidr : cidr.substr(0, slash);
@@ -2334,6 +2336,199 @@ public:
 
 private:
     std::vector<RangeV4> ranges_v4_;
+};
+
+// Ingress and policy syntax is intentionally stricter than region-file syntax.
+// Use one key for IPv4 and its IPv4-mapped IPv6 spelling, never for ::/96.
+struct PolicyAddress {
+    using V6 = IpCidrTable::IpV6Addr;
+    V6 bits{};
+    bool v4 = false;
+
+    [[nodiscard]] static PolicyAddress ipv4(std::uint32_t ip) noexcept {
+        return {{0, ip}, true};
+    }
+
+    [[nodiscard]] static std::optional<PolicyAddress> parse(std::string_view text) noexcept {
+        if (text.empty() || text.size() > 45 || text.find_first_of("%[]") != text.npos) return {};
+        if (text.contains('.')) {
+            // Reject ambiguous octal-looking components, including embedded tails.
+            const auto tail = text.substr(text.rfind(':') + 1);
+            for (std::size_t i = 0; i + 1 < tail.size(); ++i) {
+                if ((i == 0 || tail[i - 1] == '.') && tail[i] == '0' && tail[i + 1] != '.') return {};
+            }
+        }
+        if (!text.contains(':')) {
+            if (auto ip = IpCidrTable::parse_ipv4(text)) return ipv4(*ip);
+            return {};
+        }
+        auto ip = IpCidrTable::parse_ipv6(text);
+        if (!ip) return {};
+        if (auto mapped = IpCidrTable::extract_ipv4_mapped_v6(*ip)) return ipv4(*mapped);
+        return PolicyAddress{*ip, false};
+    }
+
+    [[nodiscard]] std::string text() const {
+        if (v4) {
+            return std::format("{}.{}.{}.{}", bits.lo >> 24, (bits.lo >> 16) & 255,
+                               (bits.lo >> 8) & 255, bits.lo & 255);
+        }
+        std::array<std::uint16_t, 8> words{};
+        unsigned start = 8, longest = 1, run = 0;
+        for (unsigned i = 0; i < 8; ++i) {
+            words[i] = static_cast<std::uint16_t>((i < 4 ? bits.hi : bits.lo) >> (16 * (3 - i % 4)));
+            run = words[i] ? 0 : run + 1;
+            if (run > longest) {
+                longest = run;
+                start = i + 1 - run;
+            }
+        }
+        char buf[40];
+        char* out = buf;
+        for (unsigned i = 0; i < 8;) {
+            if (i == start) {
+                *out++ = ':';
+                *out++ = ':';
+                i += longest;
+            } else {
+                if (out != buf && out[-1] != ':') *out++ = ':';
+                out = std::to_chars(out, buf + sizeof(buf), words[i++], 16).ptr;
+            }
+        }
+        return {buf, out};
+    }
+};
+
+struct PolicyPrefix {
+    PolicyAddress network;
+    unsigned length;
+
+    [[nodiscard]] static std::optional<PolicyPrefix> parse(std::string_view text) noexcept {
+        if (text.size() > 49) return {};
+        const auto slash = text.find('/');
+        const auto host = text.substr(0, slash);
+        auto ip = PolicyAddress::parse(host);
+        if (!ip) return {};
+        unsigned len = host.contains(':') ? 128 : 32;
+        if (slash != text.npos) {
+            auto prefix = text.substr(slash + 1);
+            if (prefix.empty() || (prefix.size() > 1 && prefix.front() == '0')) return {};
+            auto end = prefix.data() + prefix.size();
+            auto [p, ec] = std::from_chars(prefix.data(), end, len);
+            if (ec != std::errc{} || p != end || len > 128) return {};
+        }
+        if (ip->v4 && host.contains(':')) {
+            if (len < 96) return {};
+            len -= 96;
+        }
+        if (ip->v4 && len > 32) return {};
+        PolicyPrefix result{*ip, len};
+        const auto mask = result.host_mask();
+        result.network.bits.hi &= ~mask.hi;
+        result.network.bits.lo &= ~mask.lo;
+        return result;
+    }
+
+    [[nodiscard]] PolicyAddress::V6 host_mask() const noexcept {
+        auto low_bits = [](unsigned n) { return n == 64 ? ~0ULL : (1ULL << n) - 1; };
+        unsigned host = (network.v4 ? 32 : 128) - length;
+        return {low_bits(host > 64 ? host - 64 : 0), low_bits(std::min(64u, host))};
+    }
+
+    [[nodiscard]] std::string text() const {
+        auto out = network.text();
+        if (length != (network.v4 ? 32u : 128u)) out += std::format("/{}", length);
+        return out;
+    }
+};
+
+// Compile overlapping rules of the same action into disjoint intervals.
+// The action applies while ANY covering rule is live. A sweep at publication
+// records the latest expiry, so readers never need a rebuild or a linear scan.
+class IpPolicyTable {
+    using V6 = PolicyAddress::V6;
+    static constexpr auto forever = std::numeric_limits<std::int64_t>::max();
+    template<class Key>
+    struct Range { Key lo, hi; std::int64_t until; };
+
+    IpCidrTable permanent_v4_;
+    std::vector<Range<std::uint32_t>> timed_v4_;
+    std::vector<Range<V6>> v6_;
+
+    template<class Key>
+    static void compile(std::vector<Range<Key>>& entries) {
+        if (entries.size() < 2) return;
+        struct Event { Key point; std::int64_t until; bool add; };
+        std::vector<Event> events;
+        events.reserve(2 * entries.size());
+        constexpr auto max_key = [] {
+            if constexpr (std::is_same_v<Key, V6>) return V6{~0ULL, ~0ULL};
+            else return std::numeric_limits<Key>::max();
+        }();
+        for (auto [lo, hi, until] : entries) {
+            events.push_back({lo, until, true});
+            if (hi == max_key) continue;
+            if constexpr (std::is_same_v<Key, V6>) {
+                if (++hi.lo == 0) ++hi.hi;
+            } else ++hi;
+            events.push_back({hi, until, false});
+        }
+        std::ranges::sort(events, {}, &Event::point);
+        entries.clear();
+        std::multiset<std::int64_t> active;
+        Key cursor = events.front().point;
+        for (const auto& event : events) {
+            if (cursor < event.point && !active.empty()) {
+                auto prev = event.point;
+                if constexpr (std::is_same_v<Key, V6>) {
+                    if (prev.lo-- == 0) --prev.hi;
+                } else --prev;
+                entries.push_back({cursor, prev, *active.rbegin()});
+            }
+            cursor = event.point;
+            if (event.add) active.insert(event.until);
+            else active.erase(active.find(event.until));
+        }
+        if (!active.empty()) entries.push_back({cursor, max_key, *active.rbegin()});
+    }
+
+    template<class Key>
+    [[nodiscard]] static bool match(const std::vector<Range<Key>>& entries, Key ip, std::int64_t now) noexcept {
+        auto it = std::ranges::upper_bound(entries, ip, {}, &Range<Key>::lo);
+        if (it == entries.begin()) return false;
+        --it;
+        return ip <= it->hi && now < it->until;
+    }
+
+public:
+    void add(const PolicyPrefix& prefix, std::int64_t until = forever) {
+        auto lo = prefix.network.bits;
+        auto mask = prefix.host_mask();
+        if (prefix.network.v4) {
+            auto first = static_cast<std::uint32_t>(lo.lo);
+            auto last = static_cast<std::uint32_t>(lo.lo | mask.lo);
+            if (until == forever) permanent_v4_.add_range_v4(first, last);
+            else timed_v4_.push_back({first, last, until});
+        } else {
+            v6_.push_back({lo, {lo.hi | mask.hi, lo.lo | mask.lo}, until});
+        }
+    }
+
+    void finalize() {
+        permanent_v4_.finalize();
+        compile(timed_v4_);
+        compile(v6_);
+    }
+
+    [[nodiscard]] std::size_t interval_count() const noexcept {
+        return permanent_v4_.interval_count() + timed_v4_.size() + v6_.size();
+    }
+
+    [[nodiscard]] bool contains(PolicyAddress ip, std::int64_t now) const noexcept {
+        if (!ip.v4) return match(v6_, ip.bits, now);
+        auto v4 = static_cast<std::uint32_t>(ip.bits.lo);
+        return permanent_v4_.contains_v4(v4) || (!timed_v4_.empty() && match(timed_v4_, v4, now));
+    }
 };
 
 // Privacy-preserving fixed-size HyperLogLog (p=12, m=4096 registers, 4 KiB, ~1.6% std error)

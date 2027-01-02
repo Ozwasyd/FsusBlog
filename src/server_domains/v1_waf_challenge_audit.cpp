@@ -110,10 +110,22 @@ struct WafCompiledSnapshot {
     int risk_challenge_threshold = 60;
     bool perception_v2_enabled = true;
 
-    IpCidrTable allow_cidrs;
-    IpCidrTable block_cidrs;
-    IpCidrTable challenge_cidrs;
-    IpCidrTable verified_crawlers;
+    IpPolicyTable allow_cidrs;
+    IpPolicyTable block_cidrs;
+    IpPolicyTable challenge_cidrs;
+    IpPolicyTable verified_crawlers;
+    // Old rows can use host bits or an explicit full-width prefix. Retain only
+    // noncanonical keys so the next admin update can replace all their aliases.
+    std::map<std::string, std::vector<std::string>> aliases;
+
+    [[nodiscard]] std::string policy_keys(const std::string& canonical, std::string_view supplied) const {
+        json::Array keys{canonical, supplied};
+        if (auto it = aliases.find(canonical); it != aliases.end()) {
+            for (const auto& key : it->second) keys.emplace_back(key);
+        }
+        return json::stringify(json::Value(std::move(keys)));
+    }
+
     std::vector<WafRuleCompiled> rules;
     FlatAcAutomaton ua_rules_ac;
     bool has_ua_ac = false;
@@ -191,28 +203,50 @@ struct WafEngineState {
         return std::clamp(s->base_pow_difficulty + extra, 12, s->max_pow_difficulty);
     }
 
-    std::shared_ptr<const WafCompiledSnapshot> reload_from_db(pg::PgConnection& db) {
-        // Fetch and compile all 3 WAF tables in ONE pipelined RTT outside writer_mu!
+    // Serialize policy writers through commit and publication. Readers only take
+    // an RCU guard. A failed write, audit or lease check cannot publish its rows.
+    template<class Mutate>
+    void update(ServerRuntimeContext& runtime, pg::PgConnection& db, Mutate mutate) {
+        std::lock_guard lk(writer_mu);
+        auto next = runtime.lease.run_protected_on(db, [&](pg::PgConnection& tx) {
+            mutate(tx);
+            return compile_locked(tx);
+        });
+        publish_locked(std::move(next));
+    }
+
+    std::shared_ptr<const WafCompiledSnapshot> compile_locked(pg::PgConnection& db) {
         auto next = std::make_shared<WafCompiledSnapshot>();
+        std::size_t policies = 0, crawlers = 0;
+        bool invalid = false;
         const std::array<pg::PgPipelineItem, 3> pipe = {{
             {
-                "SELECT cidr, list_kind FROM public.v1_waf_ip_list WHERE expires_at IS NULL OR expires_at > pg_catalog.clock_timestamp()",
+                "SELECT left(cidr, 50), list_kind, CASE WHEN expires_at IS NULL OR expires_at = 'infinity' "
+                "THEN 9223372036854775807 ELSE least(9223372036854775807, floor(extract(epoch FROM expires_at) * 1000))::bigint END "
+                "FROM public.v1_waf_ip_list WHERE expires_at IS NULL OR expires_at > pg_catalog.clock_timestamp() LIMIT 65537",
                 {},
                 [&](const pg::PgRowView& rv) {
-                    std::string cidr = rv.as_str(0);
-                    if (cidr.find('/') == std::string::npos) cidr += "/32";
-                    std::string kind = rv.as_str(1);
-                    if (kind == "allow") (void)next->allow_cidrs.add_cidr_v4(cidr);
-                    else if (kind == "block") (void)next->block_cidrs.add_cidr_v4(cidr);
-                    else if (kind == "challenge") (void)next->challenge_cidrs.add_cidr_v4(cidr);
+                    auto key = rv.as_str(0);
+                    auto prefix = PolicyPrefix::parse(key);
+                    if (!prefix || ++policies > 65536) { invalid = true; return; }
+                    auto canonical = prefix->text();
+                    if (key != canonical) next->aliases[canonical].push_back(std::move(key));
+                    auto kind = rv.as_str(1);
+                    auto until = rv.as_i64(2);
+                    if (kind == "allow") next->allow_cidrs.add(*prefix, until);
+                    else if (kind == "block") next->block_cidrs.add(*prefix, until);
+                    else if (kind == "challenge") next->challenge_cidrs.add(*prefix, until);
+                    else invalid = true;
                 },
                 false,
             },
             {
-                "SELECT cidr FROM public.v1_waf_crawler_cidr WHERE verified",
+                "SELECT left(cidr, 50) FROM public.v1_waf_crawler_cidr WHERE verified LIMIT 65537",
                 {},
                 [&](const pg::PgRowView& rv) {
-                    (void)next->verified_crawlers.add_cidr_v4(rv.as_str(0));
+                    auto prefix = PolicyPrefix::parse(rv.as_str(0));
+                    if (!prefix || ++crawlers > 65536) { invalid = true; return; }
+                    next->verified_crawlers.add(*prefix);
                 },
                 false,
             },
@@ -236,6 +270,7 @@ struct WafEngineState {
             },
         }};
         (void)db.execute_pipeline(pipe);
+        if (invalid) throw BusinessError(Rejection::Invalid, "Invalid or oversized address policy.");
         next->allow_cidrs.finalize();
         next->block_cidrs.finalize();
         next->challenge_cidrs.finalize();
@@ -250,7 +285,6 @@ struct WafEngineState {
             next->has_ua_ac = true;
         }
 
-        std::lock_guard lk(writer_mu);
         auto prev = canonical_snap;
         next->generation = prev->generation + 1;
         next->enabled = prev->enabled;
@@ -260,7 +294,6 @@ struct WafEngineState {
         next->risk_block_threshold = prev->risk_block_threshold;
         next->risk_challenge_threshold = prev->risk_challenge_threshold;
         next->perception_v2_enabled = prev->perception_v2_enabled;
-        publish_locked(next);
         return next;
     }
 };
@@ -406,10 +439,10 @@ auto evaluate_waf_path(const http::Request& req, std::string_view path, std::int
 
     const bool has_ip_lists = (s->allow_cidrs.interval_count() > 0 || s->block_cidrs.interval_count() > 0 ||
                                s->challenge_cidrs.interval_count() > 0 || s->verified_crawlers.interval_count() > 0);
-    std::optional<std::uint32_t> ip4 = has_ip_lists
-        ? (req.has_remote_ipv4 ? std::optional<std::uint32_t>(req.remote_ipv4) : IpCidrTable::parse_ipv4(req.remote_ip))
-        : std::nullopt;
-    if (ip4 && s->allow_cidrs.contains_v4(*ip4)) return {};
+    const auto ip = !has_ip_lists ? std::optional<PolicyAddress>{}
+        : req.has_remote_ipv4 ? PolicyAddress::ipv4(req.remote_ipv4) : PolicyAddress::parse(req.remote_ip);
+    const auto now = has_ip_lists ? unix_ms_now() : 0;
+    if (ip && s->allow_cidrs.contains(*ip, now)) return {};
 
     auto make_action_resp = [&](std::string_view action, std::string_view rule_id) -> Result {
         if (action == "allow" || action == "log") return {};
@@ -440,14 +473,13 @@ auto evaluate_waf_path(const http::Request& req, std::string_view path, std::int
         }
     };
 
-    if (ip4 && s->block_cidrs.contains_v4(*ip4)) return make_action_resp("block", "ip_blocklist");
-    if (ip4 && s->challenge_cidrs.contains_v4(*ip4)) return make_action_resp("challenge", "ip_challengelist");
+    if (ip && s->block_cidrs.contains(*ip, now)) return make_action_resp("block", "ip_blocklist");
+    if (ip && s->challenge_cidrs.contains(*ip, now)) return make_action_resp("challenge", "ip_challengelist");
 
     // 2. Zero-alloc Verified Search-Engine Crawler Anti-Spoofing Check (cached single-pass UA scan)
     if (s->block_spoofed_crawlers && !ua.empty()) {
         if (is_crawler_ua()) [[unlikely]] {
-            if (!ip4) ip4 = req.has_remote_ipv4 ? std::optional<std::uint32_t>(req.remote_ipv4) : IpCidrTable::parse_ipv4(req.remote_ip);
-            if (ip4 && s->verified_crawlers.contains_v4(*ip4)) return {}; // verified crawler
+            if (ip && s->verified_crawlers.contains(*ip, now)) return {}; // verified crawler
             if (!req.peer_is_loopback || s->verified_crawlers.interval_count() > 0) {
                 if constexpr (EmitResponse) eng.crawler_spoofs_blocked.add();
                 return make_action_resp("block", "spoofed_search_crawler");
@@ -630,6 +662,14 @@ void record_v1_audit_event(
 void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
     using http::Method;
     using http::RatePolicy;
+
+    // Install persisted policy before the first listener can accept traffic.
+    {
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        auto& eng = waf_engine();
+        std::lock_guard lk(eng.writer_mu);
+        eng.publish_locked(eng.compile_locked(conn.get()));
+    }
 
     // =========================================================================
     // A. 8-Provider Security Challenge Orchestrator (3 routes)
@@ -984,7 +1024,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        waf_engine().update(runtime, conn.get(), [&](pg::PgConnection& db) {
             auto rev = db.scalar_args("INSERT INTO public.v1_waf_rule (id, name, priority, action, enabled, match_json, revision, updated_at) "
                 "VALUES ($1, $2, $3, $4, $5, $6, 1, pg_catalog.clock_timestamp()) "
                 "ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, priority = EXCLUDED.priority, action = EXCLUDED.action, "
@@ -993,7 +1033,6 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
                 id, name, prio, action, enabled, match_json)->as_i32();
             db.execute_args("INSERT INTO public.v1_waf_rule_revision (rule_id, revision, match_json, action) VALUES ($1, $2, $3, $4)",
                 id, rev, match_json, action);
-            (void)waf_engine().reload_from_db(db);
             record_v1_audit_event(runtime, &db, "security", admin.handle_or_name, "admin", "waf.rule.upsert", "waf_rule", id, "ok", match_json);
         });
         return aeds_json_resp(json::obj("id", id, "action", action, "saved", true));
@@ -1004,9 +1043,8 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         std::string id = std::string(req.route_param("id").value_or(""));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        waf_engine().update(runtime, conn.get(), [&](pg::PgConnection& db) {
             db.execute_args("DELETE FROM public.v1_waf_rule WHERE id = $1", id);
-            (void)waf_engine().reload_from_db(db);
             record_v1_audit_event(runtime, &db, "security", admin.handle_or_name, "admin", "waf.rule.delete", "waf_rule", id, "ok");
         });
         return aeds_json_resp(json::obj("deleted", true, "id", id));
@@ -1026,35 +1064,49 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
     };
     auto add_ip_kind = [&runtime](const http::Request& req, std::string_view kind) {
         auto doc = decode_aeds_json_body(req);
-        std::string cidr = std::string(doc.str_or("cidr"));
+        const auto prefix = PolicyPrefix::parse(doc.str_or("cidr"));
+        if (!prefix) throw BusinessError(Rejection::Invalid, "Invalid address or prefix.");
+        const auto cidr = prefix->text();
         std::string reason = std::string(doc.str_or("reason"));
-        if (cidr.empty()) throw BusinessError(Rejection::Invalid, "Missing cidr.");
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            db.execute_args("INSERT INTO public.v1_waf_ip_list (cidr, list_kind, reason) VALUES ($1, $2, $3) ON CONFLICT (cidr) DO UPDATE SET list_kind = EXCLUDED.list_kind, reason = EXCLUDED.reason",
-                cidr, kind, reason);
-            (void)waf_engine().reload_from_db(db);
+        waf_engine().update(runtime, conn.get(), [&](pg::PgConnection& db) {
+            const auto keys = waf_engine().canonical_snap->policy_keys(cidr, doc.str_or("cidr"));
+            db.execute_args(
+                "WITH previous AS (DELETE FROM public.v1_waf_ip_list "
+                "WHERE cidr IN (SELECT pg_catalog.json_array_elements_text($4::json)) RETURNING expires_at, created_at) "
+                "INSERT INTO public.v1_waf_ip_list (cidr, list_kind, reason, expires_at, created_at) "
+                "SELECT $1, $2, $3, min(expires_at) FILTER (WHERE expires_at > pg_catalog.clock_timestamp()), "
+                "coalesce(min(created_at), pg_catalog.clock_timestamp()) FROM previous",
+                cidr, kind, reason, keys);
             record_v1_audit_event(runtime, &db, "security", admin.handle_or_name, "admin", "waf.ip.upsert", "waf_ip", cidr, "ok");
         });
         return aeds_json_resp(json::obj("cidr", cidr, "listKind", std::string(kind), "saved", true));
     };
     auto del_ip_kind = [&runtime](const http::Request& req) {
-        std::string cidr = std::string(req.route_param("id").value_or(""));
+        std::string key(req.route_param("id").value_or(""));
+        if (auto suffix = req.route_param("length")) key += "/" + std::string(*suffix);
+        auto prefix = PolicyPrefix::parse(key);
+        if (!prefix) throw BusinessError(Rejection::Invalid, "Invalid address or prefix.");
+        const auto cidr = prefix->text();
+        const auto kind = req.path.contains("/allowlist/") ? "allow" : "block";
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            db.execute_args("DELETE FROM public.v1_waf_ip_list WHERE cidr = $1", cidr);
-            (void)waf_engine().reload_from_db(db);
+        waf_engine().update(runtime, conn.get(), [&](pg::PgConnection& db) {
+            const auto keys = waf_engine().canonical_snap->policy_keys(cidr, key);
+            db.execute_args("DELETE FROM public.v1_waf_ip_list WHERE list_kind = $1 "
+                            "AND cidr IN (SELECT pg_catalog.json_array_elements_text($2::json))", kind, keys);
         });
         return aeds_json_resp(json::obj("deleted", true, "cidr", cidr));
     };
     router.add(Method::Get, "/api/binary/admin/security/anti-crawler/allowlist", [list_ip_kind](const http::Request& req) { return list_ip_kind(req, "allow"); }, {RatePolicy::Query, true});
     router.add(Method::Post, "/api/binary/admin/security/anti-crawler/allowlist", [add_ip_kind](const http::Request& req) { return add_ip_kind(req, "allow"); }, {RatePolicy::Command, true});
     router.add(Method::Delete, "/api/binary/admin/security/anti-crawler/allowlist/{id}", del_ip_kind, {RatePolicy::Command, true});
+    router.add(Method::Delete, "/api/binary/admin/security/anti-crawler/allowlist/{id}/{length}", del_ip_kind, {RatePolicy::Command, true});
     router.add(Method::Get, "/api/binary/admin/security/anti-crawler/blocklist", [list_ip_kind](const http::Request& req) { return list_ip_kind(req, "block"); }, {RatePolicy::Query, true});
     router.add(Method::Post, "/api/binary/admin/security/anti-crawler/blocklist", [add_ip_kind](const http::Request& req) { return add_ip_kind(req, "block"); }, {RatePolicy::Command, true});
     router.add(Method::Delete, "/api/binary/admin/security/anti-crawler/blocklist/{id}", del_ip_kind, {RatePolicy::Command, true});
+    router.add(Method::Delete, "/api/binary/admin/security/anti-crawler/blocklist/{id}/{length}", del_ip_kind, {RatePolicy::Command, true});
 
     // Verified Search-Crawler Ranges Sync & Status
     add_admin_route(router, runtime, Method::Get, "/api/binary/admin/security/anti-crawler/crawler-ranges/status", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
@@ -1069,12 +1121,11 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             {"bingbot", "40.77.167.0/24"}, {"bingbot", "157.55.39.0/24"},
             {"applebot", "17.58.96.0/19"},
         }};
-        runtime.lease.run_protected_on(conn_db, [&](pg::PgConnection& db) {
+        waf_engine().update(runtime, conn_db, [&](pg::PgConnection& db) {
             for (const auto& [prov, cidr] : kDefaults) {
                 db.execute_args("INSERT INTO public.v1_waf_crawler_cidr (provider, cidr, verified, synced_at) VALUES ($1, $2, true, pg_catalog.clock_timestamp()) ON CONFLICT (provider, cidr) DO UPDATE SET synced_at = EXCLUDED.synced_at",
                     prov, cidr);
             }
-            (void)waf_engine().reload_from_db(db);
         });
         return json::obj("synced", true, "count", std::int64_t{5});
     }, RatePolicy::Command);
@@ -1087,7 +1138,10 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         http::Request fake;
         fake.method = http::Method::Get;
         fake.path = std::string(doc.str_or("path", "/"));
-        fake.remote_ip = std::string(doc.str_or("ip", "203.0.113.10"));
+        const auto* supplied = doc.find("ip");
+        auto ip = PolicyAddress::parse(supplied ? supplied->as_str() : "203.0.113.10");
+        if (!ip) throw BusinessError(Rejection::Invalid, "Invalid address.");
+        fake.remote_ip = ip->text();
         if (auto* ua = doc.find("userAgent")) fake.headers.push_back({"User-Agent", std::string(ua->as_str())});
         auto decision = evaluate_v1_waf_shield(fake);
         return aeds_json_resp(json::obj(

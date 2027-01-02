@@ -2299,6 +2299,12 @@ std::uint16_t socket_local_port(int fd) {
     return 0;
 }
 
+static PolicyAddress ipv6_policy_address(const std::uint8_t* bytes) noexcept {
+    const PolicyAddress::V6 ip{read_u64_be(bytes), read_u64_be(bytes + 8)};
+    if (auto mapped = IpCidrTable::extract_ipv4_mapped_v6(ip)) return PolicyAddress::ipv4(*mapped);
+    return {ip, false};
+}
+
 std::optional<AcceptedClient> accept_nonblocking(int listener_fd) {
     struct sockaddr_storage ss{};
     socklen_t slen = sizeof(ss);
@@ -2333,8 +2339,7 @@ std::optional<AcceptedClient> accept_nonblocking(int listener_fd) {
         client.is_loopback = ((host_ip & 0xFF000000u) == 0x7F000000u);
     } else if (ss.ss_family == AF_INET6) {
         const auto* a6 = reinterpret_cast<const struct sockaddr_in6*>(&ss);
-        ::inet_ntop(AF_INET6, &a6->sin6_addr, ipbuf, sizeof(ipbuf));
-        client.remote_ip = ipbuf;
+        client.remote_ip = ipv6_policy_address(a6->sin6_addr.s6_addr).text();
         client.remote_port = ntohs(a6->sin6_port);
         if (IN6_IS_ADDR_LOOPBACK(&a6->sin6_addr)) {
             client.is_loopback = true;
@@ -2621,9 +2626,7 @@ std::string UdpEndpoint::to_ip_string() const {
         std::memcpy(&a4.s_addr, addr_bytes.data(), 4);
         if (::inet_ntop(AF_INET, &a4, buf, sizeof(buf))) return std::string(buf);
     } else {
-        struct in6_addr a6{};
-        std::memcpy(&a6.s6_addr, addr_bytes.data(), 16);
-        if (::inet_ntop(AF_INET6, &a6, buf, sizeof(buf))) return std::string(buf);
+        return ipv6_policy_address(addr_bytes.data()).text();
     }
     return {};
 }
