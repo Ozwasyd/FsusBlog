@@ -57,15 +57,25 @@ class E2EStack:
         pause_pdf: bool = False,
         enable_vault: bool = False,
         hostname: str = "127.0.0.1",
+        bin_dir: pathlib.Path | None = None,
     ) -> None:
         self.pg = TempPgCluster(prefix=prefix, db_name="fsusblog_v3", auth_mode="scram")
+        try:
+            self._start(extra_env, pause_pdf, enable_vault, hostname, bin_dir)
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self, extra_env: dict[str, str] | None, pause_pdf: bool, enable_vault: bool,
+               hostname: str, bin_dir: pathlib.Path | None) -> None:
         self.pg.start()
         assert self.pg.tmp_root is not None
         self.tmpdir = self.pg.tmp_root
         self.data_dir = self.tmpdir / "data"
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.cli_bin = bin_path("fsusblog-cli")
-        self.server_bin = bin_path("fsusblog-server")
+        binaries = bin_dir or bin_path("fsusblog-cli").parent
+        self.cli_bin = binaries / "fsusblog-cli"
+        self.server_bin = binaries / "fsusblog-server"
 
         self.env = self.pg.env.copy()
         self.env["FSUSBLOG_DB"] = self.pg.kv_conn_string()
@@ -182,11 +192,7 @@ int main(int argc, char **argv) {
             "Sec-Fetch-Site": "same-origin",
         }
         self.server = ServerFixture(self.env, port=self.http_port, server_bin=self.server_bin)
-        try:
-            self.server.start()
-        except Exception:
-            self.close()
-            raise
+        self.server.start()
 
         # Lazy state caches so individual test modules can run standalone or together
         self.admin_key: SoftPasskey | None = None
@@ -483,8 +489,10 @@ def isolated_stack(
     pause_pdf: bool = False,
     enable_vault: bool = False,
     hostname: str = "127.0.0.1",
+    bin_dir: pathlib.Path | None = None,
 ) -> Iterator[E2EStack]:
-    stack = E2EStack(prefix=prefix, extra_env=extra_env, pause_pdf=pause_pdf, enable_vault=enable_vault, hostname=hostname)
+    stack = E2EStack(prefix=prefix, extra_env=extra_env, pause_pdf=pause_pdf, enable_vault=enable_vault,
+                     hostname=hostname, bin_dir=bin_dir)
     try:
         yield stack
     finally:

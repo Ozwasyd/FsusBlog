@@ -156,3 +156,47 @@ Benchmarks are strictly separated from pass/fail correctness suites and invoked 
 - **`pg-explain`** (`tests/bench/pg_explain_bench.cpp` + `tests/bench/run_pg_bench.py`): Vanilla PostgreSQL 18 `EXPLAIN (ANALYZE, BUFFERS)` query-plan & wire-engine latency proof (pass `--tcp` to benchmark loopback TCP instead of UDS).
 - **`http-protocols`** (`tests/bench/bench_http_protocols.py` via `tests/bench/run_http_bench.py`): Paired HTTP/1.1 vs. HTTP/2 (`h2c`) (and optional `--h3` when invoked directly) byte-equality and throughput comparison at `q=1` and `q=8`.
 - **`mixed-arrivals`** (`tests/bench/bench_http_arrivals.py` via `tests/bench/run_http_bench.py`): Fixed-arrival 50 req/s mixed workload separating client scheduling/queue delay from server service latency across RSS, article detail, private media, publish, and ZIP export. The arrival producer sleeps until the absolute monotonic deadline rather than spinning under the Python GIL; late submissions retain their scheduled timestamps.
+
+## Scheduled same-build calibration
+
+Run from a trusted checkout with PostgreSQL 18, the native build toolchain and Python 3.12 or later. Supply an exact commit from the local object store. The runner builds the three production binaries in a clean Git archive and verifies the compiler target and binary checksums before each comparison. Keep build caches local and trusted. Use a new output file each time.
+
+```sh
+python3 tools/test.py compare --baseline "$(git rev-parse origin/main)" \
+  --rate 25 --seconds 60 --noise-pct 15 --output build/aa.jsonl
+```
+
+The first JSON Lines record specifies the machine, build, driver hashes and tolerances. Each arm uses the same binaries and its own disposable SCRAM PostgreSQL cluster. The mixed HTTP/1.1 cycle schedules 100 operations at absolute monotonic deadlines. It includes prewarmed article, RSS, search and authenticated media reads, one distinct article beyond the 1,200-entry prewarm window, connection close, ZIP export, a paced ZIP reader (16 KiB every 5 ms), and one authenticated create/read/update/publish/retract/delete sequence. This sequence counts as one operation and checks each receipt. Older publications are synthetic SQL fixtures inserted while the server is stopped. The cold designation describes the expected snapshot position, without proof of a physical cache miss.
+
+Each run reports operation counts and nearest-rank p50/p95/p99/p99.9/max in milliseconds, in aggregate and per kind. Successful latency starts at the scheduled time and includes client queue delay, network, body drain and client work. Service time starts at worker dispatch. `all_attempts_ms` includes failed attempts. Saturated client capacity produces a drop without a latency sample. HTTP 429 and 503 count as rejections. Timeouts are per socket operation. A small sample can put p99.9 at the maximum. Server CPU seconds and sampled peak RSS (KiB, 250 ms interval) exclude PostgreSQL and the driver. Database counter deltas can lag and include measurement queries. Missing counters remain unavailable.
+
+A/A exits nonzero for any unsuccessful operation or absolute aggregate p99 shift above the declared tolerance relative to the first run. Noise within tolerance alone cannot establish an improvement. Single-host results include client contention and cannot establish external capacity.
+
+### Interleaved comparisons and soak
+
+Use the same driver checkout throughout. Set `BASE` and `CHANGE` to exact trusted local commits. Use the actual candidate branch in place of `HEAD` when running this driver from another branch.
+
+```sh
+BASE=$(git rev-parse origin/main)
+CHANGE=$(git rev-parse HEAD)
+python3 tools/test.py compare --baseline "$BASE" --candidate "$CHANGE" \
+  --rate 25 --rate 50 --seconds 60 --pairs 3 --soak-seconds 900 \
+  --noise-pct 15 --regression-pct 5 --gain-pct 10 --output build/mixed.jsonl
+
+# Separate TLS connection churn with optional QUIC loss injection
+python3 tools/test.py compare --baseline "$BASE" --candidate "$CHANGE" \
+  --profile tls --rate 8 --seconds 60 --pairs 3 --soak-seconds 0 --output build/tls.jsonl
+
+# Fresh Chromium contexts using locked offline web dependencies
+python3 tools/test.py compare --baseline "$BASE" --candidate "$CHANGE" \
+  --profile browser --workers 1 --rate 1 --seconds 120 --timeout 10 \
+  --pairs 3 --soak-seconds 0 --output build/browser.jsonl
+```
+
+Each rate starts with A/A, then at least two pairs alternating A/B and B/A. Every result includes its chronological position. With a candidate the default soak is 900 seconds **per build** at the first rate. Without a candidate, pass a positive `--soak-seconds` for a single baseline soak. The soak is separate from paired statistics. Zero explicitly skips it. Use shorter durations for diagnosis only. A complete invocation has one run per scheduled arm plus a comparison or calibration record per rate. Preserve partial files after interruption and rerun with a new output path.
+
+Choose the primary operation up front with `--kind` (for example `hot`, `search`, `media` or `authoring`). The default is aggregate latency. Client pacing and process startup can dominate aggregate tails. Compare identical profiles, offered rates, coverage and fixture sizes. Each pair reports percentage changes relative to A. The runner fails for unsuccessful operations anywhere, excessive A/A p99 noise, fewer than 100 successful selected operations per comparison arm, or median paired p99 regression over the declared limit. The gain indicator also requires at least 60 seconds per arm, distinct commits, a median p99 reduction at least as large as the declared gain and every pair beating observed absolute A/A noise. It is a screening statistic only. Review every kind, queue delays, p99.9 sample counts, server CPU/RSS and soak outcomes separately. Require all four CI jobs and independent correctness checks before accepting any claim.
+
+- The TLS profile uses `FSUSBLOG_H3_CURL` or `curl` and OpenSSL for a temporary test certificate. Each operation includes process launch, a new verified TLS connection, negotiation and an exact article byte check. With full support, five H1/H2/H3 triplets alternate with one HTTP/3 connection through a local UDP relay that drops the first client datagram. Packet counts cover that relay only. Missing curl protocol features are listed as skipped. Simulated loss does not model a real path.
+- The browser profile creates a fresh production bundle per revision with `pnpm install --offline --frozen-lockfile` and `pnpm build`. It needs the locked private package and Playwright Chromium (or `FSUS_BROWSER_EXECUTABLE`). Each arm reuses one browser, with a fresh 1280 × 800 context per scheduled navigation. Timing includes context setup, article load, visible heading check and context close. Other origins and service workers are blocked. These are navigation measurements, separate from visual acceptance and Web Vitals.
+- Both profiles use the same disposable cluster machinery. Treat missing tools, a blocked setup record or any unintended skipped operation as incomplete coverage. No allocation instrumentation, kernel packet traces or external clients are assumed. The driver rejects changed binaries, mismatched build settings and non-durable PostgreSQL settings. Keep receipts local and publish only reviewed aggregate results.

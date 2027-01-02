@@ -375,6 +375,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--tcp", action="store_true", help="Use loopback TCP for PG benchmarks")
     p_bench.add_argument("--search-compare", action="store_true", help="Include 1-vs-4 worker search build comparison in micro bench")
 
+    from tests.bench import compare
+    compare.configure(sub.add_parser("compare", help=compare.__doc__))
+
     p_web = sub.add_parser("web", help="Run frontend typecheck, Vite build, and Playwright smoke tests")
     p_web.add_argument("--skip-playwright", action="store_true", help="Only run typecheck and Vite build")
     p_web.add_argument("--no-build", action="store_true", help="Do not rebuild native backend binaries for Playwright")
@@ -410,6 +413,9 @@ def main() -> int:
         return cmd_e2e(args)
     if args.command == "bench":
         return cmd_bench(args)
+    if args.command == "compare":
+        from tests.bench import compare
+        return compare.main(args)
     if args.command == "web":
         return cmd_web(args)
     if args.command in ("fast", "full", "ci"):
