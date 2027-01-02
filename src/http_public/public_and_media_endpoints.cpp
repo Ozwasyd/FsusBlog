@@ -224,12 +224,13 @@ enum class FastQueryResult : std::uint8_t { Missing, Ok, Duplicate, TooLong };
     // 1. Zero-copy Pre-Encoded Hot Page Fast Path (Home10 / Home20 / Archive10 — V2 PublicListProjection parity!)
     if (page == 1 && !has_cursor && !has_kw &&
         !filter_cat && !filter_tag && sort_mode == "latest") {
-        const PrecompressedBlob* hot_blob = nullptr;
-        if (scope_tag == "home" && size == 10 && !snap->preencoded_home_10.raw.empty()) hot_blob = &snap->preencoded_home_10;
-        else if (scope_tag == "home" && size == 20 && !snap->preencoded_home_20.raw.empty()) hot_blob = &snap->preencoded_home_20;
-        else if (scope_tag == "archive" && size == 10 && !snap->preencoded_archive_10.raw.empty()) hot_blob = &snap->preencoded_archive_10;
-        else if (scope_tag == "archive" && size == 20 && !snap->preencoded_archive_20.raw.empty()) hot_blob = &snap->preencoded_archive_20;
-        if (hot_blob) {
+        const PublicSnapshot::ListPages* pages = nullptr;
+        if (scope_tag == "home" && size == 10) pages = &snap->preencoded_home_10_pages;
+        else if (scope_tag == "home" && size == 20) pages = &snap->preencoded_home_20_pages;
+        else if (scope_tag == "archive" && size == 10) pages = &snap->preencoded_archive_10_pages;
+        else if (scope_tag == "archive" && size == 20) pages = &snap->preencoded_archive_20_pages;
+        if (pages && !pages->empty() && pages->front() && !pages->front()->raw.empty()) {
+            const auto& hot_blob = pages->front();
             if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
             auto resp = make_aeds_borrowed_gz(req, guard, hot_blob->raw, hot_blob->gzip);
             resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
@@ -295,9 +296,9 @@ enum class FastQueryResult : std::uint8_t { Missing, Ok, Duplicate, TooLong };
         const auto& pages = scope_tag == "home"
             ? snap->preencoded_home_10_pages : snap->preencoded_archive_10_pages;
         const std::size_t page_index = start_idx / 10;
-        if (page_index < pages.size() && !pages[page_index].raw.empty()) {
+        if (page_index < pages.size() && pages[page_index] && !pages[page_index]->raw.empty()) {
             if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
-            auto resp = make_aeds_borrowed_gz(req, guard, pages[page_index].raw, pages[page_index].gzip);
+            auto resp = make_aeds_borrowed_gz(req, guard, pages[page_index]->raw, pages[page_index]->gzip);
             resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
             return resp;
         }
@@ -308,9 +309,9 @@ enum class FastQueryResult : std::uint8_t { Missing, Ok, Duplicate, TooLong };
         const auto& pages = scope_tag == "home"
             ? snap->preencoded_home_20_pages : snap->preencoded_archive_20_pages;
         const std::size_t page_index = start_idx / 20;
-        if (page_index < pages.size() && !pages[page_index].raw.empty()) {
+        if (page_index < pages.size() && pages[page_index] && !pages[page_index]->raw.empty()) {
             if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
-            auto resp = make_aeds_borrowed_gz(req, guard, pages[page_index].raw, pages[page_index].gzip);
+            auto resp = make_aeds_borrowed_gz(req, guard, pages[page_index]->raw, pages[page_index]->gzip);
             resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
             return resp;
         }
@@ -318,7 +319,7 @@ enum class FastQueryResult : std::uint8_t { Missing, Ok, Duplicate, TooLong };
 
     if (!has_kw && sort_mode == "latest" && size == 10 && start_idx % 10 == 0 &&
         (filter_cat.has_value() != filter_tag.has_value())) {
-        const std::vector<PrecompressedBlob>* pages = nullptr;
+        const PublicSnapshot::ListPages* pages = nullptr;
         if (filter_cat) {
             if (auto it = snap->category_index_by_id.find(*filter_cat); it != snap->category_index_by_id.end() &&
                 it->second < snap->preencoded_category_10_pages.size()) {
@@ -329,9 +330,9 @@ enum class FastQueryResult : std::uint8_t { Missing, Ok, Duplicate, TooLong };
             pages = &snap->preencoded_tag_10_pages[it->second];
         }
         const std::size_t page_index = start_idx / 10;
-        if (pages && page_index < pages->size() && !(*pages)[page_index].raw.empty()) {
+        if (pages && page_index < pages->size() && (*pages)[page_index] && !(*pages)[page_index]->raw.empty()) {
             if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
-            auto resp = make_aeds_borrowed_gz(req, guard, (*pages)[page_index].raw, (*pages)[page_index].gzip);
+            auto resp = make_aeds_borrowed_gz(req, guard, (*pages)[page_index]->raw, (*pages)[page_index]->gzip);
             resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
             return resp;
         }
