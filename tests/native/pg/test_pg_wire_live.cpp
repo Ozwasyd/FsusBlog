@@ -183,6 +183,34 @@ void test_pg_query_scheduler() {
     require(a && b && c && a->get().is_healthy() && b->get().is_healthy() && c->get().is_healthy(),
             "Driver releases capacity and never recycles an unsynchronized connection");
 
+    // A grant callback may submit before the previous completion runs.
+    // With one slot, returning the lease first can spuriously reject the
+    // next waiter even though no other connection can be in flight.
+    {
+        pg::PgPool serial_pool(cfg, 1);
+        auto serial = std::make_shared<pg::PgQueryScheduler>(1);
+        std::optional<pg::PgPool::Lease> pin(serial_pool.acquire(Class::AuthSession));
+        std::array<std::future<bool>, 128> results;
+        for (auto& result : results) {
+            auto completion = std::make_shared<std::promise<bool>>();
+            result = completion->get_future();
+            require(serial_pool.acquire_idle_async(Class::AuthSession, deadline(), {},
+                [serial, completion](pg::PgPool::AsyncStatus status, std::optional<pg::PgPool::Lease> lease) {
+                    if (status != pg::PgPool::AsyncStatus::Granted || !lease ||
+                        !serial->submit(std::move(*lease), "SELECT 1::int4", {}, Clock::now() + 5s, {}, {},
+                            [completion](std::exception_ptr error) { completion->set_value(!error); })) {
+                        completion->set_value(false);
+                    }
+                }), "Admit a bounded batch behind the held connection");
+        }
+        pin.reset();
+        for (auto& result : results) {
+            require(await(result), "Every serial grant must find a free scheduler slot");
+        }
+        require(serial_pool.try_acquire_available(Class::AuthSession).has_value(),
+                "The last completion observes a returned connection");
+    }
+
     // Multi-threaded 2-word (>64 slots) lock-free scheduler stress: concurrent submits, cancels & stop() drain
     {
         pg::PgPool stress_pool(cfg, 8);
