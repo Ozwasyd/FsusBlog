@@ -204,6 +204,11 @@ void test_quic_tls_crypto_and_udp_primitives() {
         int cli_fd = sys::create_nonblocking_udp_client(false);
         const std::uint16_t port = sys::socket_local_port(srv_fd);
         check(port != 0, "UDP listener bound ephemeral loopback port");
+        const auto mapped = sys::udp_endpoint_from_ip("::ffff:c000:201", port);
+        const auto native = sys::udp_endpoint_from_ip("2001:0db8:0:0:0:0::1", port);
+        check(mapped && mapped->is_ipv6 && mapped->to_ip_string() == "192.0.2.1" &&
+              native && native->is_ipv6 && native->to_ip_string() == "2001:db8::1",
+              "UDP source policy canonicalization leaves transport families intact");
         auto dst = sys::udp_endpoint_from_ip("127.0.0.1", port);
         check(dst.has_value() && dst->is_loopback && dst->to_ip_string() == "127.0.0.1", "Parsed IPv4 loopback UdpEndpoint");
 

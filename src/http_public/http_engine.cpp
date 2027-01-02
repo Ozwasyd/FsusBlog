@@ -1020,27 +1020,6 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         return resp;
     }
 
-    static bool is_valid_forwarded_ip(std::string_view ip, std::optional<std::uint32_t>& out_v4) noexcept {
-        out_v4.reset();
-        if (ip.empty() || ip.size() > 45) return false;
-        if (ip.find('%') != std::string_view::npos || ip.find('[') != std::string_view::npos ||
-            ip.find(',') != std::string_view::npos || ip.find(' ') != std::string_view::npos) {
-            return false;
-        }
-        if (auto v4 = IpCidrTable::parse_ipv4(ip)) {
-            out_v4 = *v4;
-            return true;
-        }
-        // Strict IPv6 hex/colon syntax validation (no zone IDs, no brackets)
-        bool has_colon = false;
-        for (char c : ip) {
-            if (c == ':') { has_colon = true; continue; }
-            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == '.') continue;
-            return false;
-        }
-        return has_colon;
-    }
-
     static bool is_admin_surface_path(std::string_view path) noexcept {
         if (path.size() < 6 || path[0] != '/' || path[1] != 'a') [[likely]] return false;
         auto seg = [&](std::string_view prefix) noexcept {
@@ -1215,14 +1194,17 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         }
         const auto xff = req.match_header("X-Forwarded-For");
         const auto xfp = req.match_header("X-Forwarded-Proto");
-        std::optional<std::uint32_t> parsed_v4;
-        if (xff.count != 1 || xfp.count != 1 || !is_valid_forwarded_ip(xff.first, parsed_v4) ||
+        const auto ip = PolicyAddress::parse(xff.first);
+        if (xff.count != 1 || xfp.count != 1 || !ip ||
             (xfp.first != "https" && xfp.first != "http")) {
             return make_pipeline_error(req, 400, "Invalid forwarding headers.");
         }
-        req.remote_ip.assign(xff.first);
-        req.has_remote_ipv4 = parsed_v4.has_value();
-        req.remote_ipv4 = parsed_v4.value_or(0);
+        if (ip->v4 && !xff.first.contains(':')) req.remote_ip.assign(xff.first);
+        else req.remote_ip = ip->text();
+        req.has_remote_ipv4 = ip->v4;
+        req.remote_ipv4 = ip->v4 ? static_cast<std::uint32_t>(ip->bits.lo) : 0;
+        // The proxy peer is local. Its forwarded client has no loopback privileges.
+        req.peer_is_loopback = false;
         req.scheme.assign(xfp.first);
         req.is_https = xfp.first == "https";
         if (!req.is_https) {

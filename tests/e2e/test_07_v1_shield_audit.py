@@ -5,11 +5,94 @@ import hashlib
 import json
 import unittest
 
-from tests.e2e.base import shared_stack
+from tests.e2e.base import isolated_stack, shared_stack
 from tests.support.aeds_client import decode_aeds, encode_aeds
+from tests.support.server_fixture import ServerFixture
 
 
 class V1ShieldChallengesAndAuditE2ETest(unittest.TestCase):
+    def test_dual_stack_address_policy(self) -> None:
+        with isolated_stack(prefix="fsusv3_address_policy_") as s:
+            _, _, auth = s.ensure_admin()
+            root = "/api/binary/admin/security/anti-crawler/"
+
+            def post(route: str, expected: int = 200, **fields):
+                payload = encode_aeds(240, json.dumps(fields).encode())
+                status, _, _, raw = s.req("POST", root + route, payload, auth)
+                self.assertEqual(status, expected)
+                frame, body = decode_aeds(raw)
+                if expected == 200:
+                    self.assertEqual(frame, 240)
+                    return json.loads(body)
+                self.assertNotEqual(frame, 240)
+
+            def simulate(ip: str, status: int, agent: str = "Reader") -> None:
+                result = post("simulate", ip=ip, userAgent=agent)
+                self.assertEqual((result["status"], result["blocked"]), (status, status != 200))
+
+            for invalid in ("2001:::1", "10.0.0.1/33", "192.0.02.1", "::/129", "::ffff:c000:201/95",
+                            "::1%lo", "[::1]", "203.0.113.1:80", "2001:db8::/64/7"):
+                post("blocklist", 400, cidr=invalid)
+            post("simulate", 400, ip="::1/128")
+            post("simulate", 400, ip=1234)
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_waf_ip_list"), "0")
+
+            s.sql("INSERT INTO public.v1_waf_crawler_cidr(provider, cidr, verified) VALUES "
+                  "('fixture','2001:db8:1::/48',true), ('fixture','2001:db8:2::/48',false)")
+            s.sql("INSERT INTO public.v1_waf_ip_list(cidr, list_kind, expires_at) VALUES "
+                  "('2001:db8:3::/48','challenge',NULL), ('2001:db8:4::/48','block',now() - interval '1 second'), "
+                  "('192.0.2.42/24','allow',NULL)")
+            saved = post("blocklist", cidr="2001:0DB8:0005::AB/64")
+            self.assertEqual(saved["cidr"], "2001:db8:5::/64")
+            simulate("2001:db8:1::1", 200, "Googlebot")
+            simulate("2001:db8:2::1", 403, "Googlebot")
+            simulate("2001:db8:3::1", 428)
+            simulate("2001:db8:4::1", 200)
+            simulate("2001:db8:5::1", 403)
+            simulate("2001:db8:5:1::1", 200)
+            post("allowlist", cidr="2001:db8:5::1/128")
+            simulate("2001:DB8:5:0::1", 200)
+            simulate("2001:db8:5::2", 403)
+            post("blocklist", cidr="2001:0DB8:5::1")
+            simulate("2001:db8:5::1", 403)
+            self.assertEqual(s.req("DELETE", root + "blocklist/2001:db8:5::1", headers=auth)[0], 200)
+            self.assertEqual(s.req("DELETE", root + "blocklist/2001:db8:5::%2F64", headers=auth)[0], 200)
+            simulate("2001:db8:5::1", 200)
+
+            self.assertEqual(post("blocklist", cidr="::FFFF:C000:201/120")["cidr"], "192.0.2.0/24")
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_waf_ip_list WHERE cidr='192.0.2.42/24'"), "0")
+            simulate("192.0.2.42", 403)
+            simulate("::ffff:192.0.2.42", 403)
+            post("allowlist", cidr="192.0.2.0/24")
+            simulate("::ffff:c000:22a", 200)
+
+            # A failed reload must roll back the write and preserve the prior snapshot.
+            s.sql("INSERT INTO public.v1_waf_ip_list(cidr, list_kind) VALUES ('invalid', 'block')")
+            post("blocklist", 400, cidr="192.0.2.0/24")
+            simulate("192.0.2.42", 200)
+            self.assertEqual(s.sql("SELECT list_kind FROM public.v1_waf_ip_list WHERE cidr='192.0.2.0/24'"), "allow")
+            s.sql("DELETE FROM public.v1_waf_ip_list WHERE cidr='invalid'")
+
+            # Native requests must ignore spoofed forwarding headers. Restart with a
+            # committed rule to cover the startup path before the first admin write.
+            s.sql("INSERT INTO public.v1_waf_ip_list(cidr, list_kind) VALUES ('127.0.0.1/32', 'block')")
+            s.restart_server()
+            status, headers, _, _ = s.req("GET", "/api/v2/identity/session.aeds",
+                                          headers={"X-Forwarded-For": "192.0.2.1"})
+            self.assertEqual((status, headers.get("x-fsus-waf-rule")), (403, "ip_blocklist"))
+
+            s.server.stop()
+            forwarded = {"X-Forwarded-For": "2001:db8:3::1", "X-Forwarded-Proto": "https"}
+            with ServerFixture({**s.env, "FSUSBLOG_TRUST_LOOPBACK_PROXY": "1"}, port=s.http_port,
+                               server_bin=s.server_bin, ready_headers=forwarded):
+                path = "/api/v2/identity/session.aeds"
+                self.assertEqual(s.req("GET", path)[0], 400)
+                status, headers, _, _ = s.req("GET", path, headers=forwarded)
+                self.assertEqual((status, headers.get("x-fsus-waf-rule")), (428, "ip_challengelist"))
+                for client, expected in (("2001:0DB8:1:0::1", 401), ("2001:db8:2::1", 403)):
+                    fields = {**forwarded, "X-Forwarded-For": client, "User-Agent": "Googlebot"}
+                    self.assertEqual(s.req("GET", path, headers=fields)[0], expected)
+
     def test_reader_authority_retains_session_waf_restrictions(self) -> None:
         s = shared_stack()
         _, _, auth = s.ensure_admin()

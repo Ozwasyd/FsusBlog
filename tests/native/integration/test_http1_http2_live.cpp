@@ -802,12 +802,38 @@ void test_websocket_trusted_loopback_proxy() {
         return false;
     };
     router.add_websocket("/wake", std::move(handler), true);
+    router.add(http::Method::Get, "/client", [](const http::Request& req) {
+        check(!req.peer_is_loopback, "Proxy clients do not inherit peer privileges");
+        return http::Response::text(req.remote_ip);
+    }, {http::RatePolicy::Query});
     http::RequestPipelineConfig cfg;
     cfg.trust_loopback_proxy = true;
+    cfg.query_rate_per_sec = 1;
     cfg.public_origin_authority = "blog.example.com";
     cfg.public_origin_scheme = "https";
     http::HttpServer server(router, std::move(cfg));
     server.bind_and_start("127.0.0.1", 0, 1);
+
+    auto peer = [&](std::string_view ip) {
+        return http_loopback_request(server.bound_port(), "GET", "/client",
+                                     std::format("X-Forwarded-For: {}\r\nX-Forwarded-Proto: https\r\n", ip));
+    };
+    for (auto bad : {"2001:::1", "1:2", "fe80::1%lo", "[::1]", "192.0.2.1, 192.0.2.2", "010.0.0.1"}) {
+        check(peer(bad).status == 400, "Single unambiguous forwarded address required");
+    }
+    for (auto ip : {"2001:0DB8:0:0::1", "2001:db8::1", "2001:DB8::0001", "2001:db8::1", "2001:db8::1"}) {
+        const auto r = peer(ip);
+        check(r.status == 200 && std::ranges::equal(r.body, as_bytes("2001:db8::1")),
+              "Forwarded IPv6 source uses one canonical address");
+    }
+    check(peer("2001:db8:0::1").status == 429 && peer("2001:db8::2").status == 200,
+          "Equivalent IPv6 spellings share rate admission while another host proceeds");
+    for (auto ip : {"192.0.2.9", "::ffff:192.0.2.9", "::FFFF:C000:209", "192.0.2.9", "192.0.2.9"}) {
+        const auto r = peer(ip);
+        check(r.status == 200 && std::ranges::equal(r.body, as_bytes("192.0.2.9")),
+              "Mapped proxy addresses become IPv4");
+    }
+    check(peer("::ffff:c000:209").status == 429, "Mapped and plain IPv4 share rate admission");
 
     auto connect = [&](std::string_view origin, std::string_view headers) {
         auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
