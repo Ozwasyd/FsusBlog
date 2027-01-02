@@ -86,6 +86,9 @@ struct PgQueryScheduler::Impl {
         Slot& sl = slots[idx];
         if (error && sl.lease) (*sl.lease)->cancel_query();
         sl.wake_on_cancel.reset();
+        // A waiter can immediately submit on the connection being returned.
+        // Publish capacity first, but keep the lease local until the slot is clear.
+        auto finished_lease = std::move(sl.lease);
         sl.lease.reset();
         Done done = std::move(sl.done);
         sl.done = {};
@@ -96,6 +99,7 @@ struct PgQueryScheduler::Impl {
         sl.active = false;
         release_free_slot(idx);
         state_.fetch_sub(1, std::memory_order_acq_rel);
+        finished_lease.reset();
         try { if (done) done(std::move(error)); } catch (...) {}
     }
 

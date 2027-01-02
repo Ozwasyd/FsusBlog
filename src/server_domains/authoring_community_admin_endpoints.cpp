@@ -337,6 +337,85 @@ namespace {
     return detail;
 }
 
+// Owner-scoped metadata reads return at most one row. Keep all framing and
+// exceptions on a worker, after the slot has returned to the pool.
+template<class Params, class Read, class Finish>
+http::Response draft_metadata(ServerRuntimeContext& runtime, const http::Request& req,
+                              std::string_view sql, Params params, Read read, Finish finish) {
+    using Record = std::invoke_result_t<Read, const pg::PgRowView&>;
+    using Pool = pg::PgPool;
+    using Clock = std::chrono::steady_clock;
+    constexpr auto cls = pg::DbClass::AuthSession;
+    const auto pre = runtime.precheck_admin_request(req);
+    auto respond = [finish](std::optional<Record>& result) {
+        if (!result) throw BusinessError(Rejection::NotFound, "Draft not found.");
+        return finish(*result);
+    };
+    auto sync = [&runtime, pre, sql, params, read, respond] {
+        std::optional<Record> result;
+        {
+            auto conn = runtime.pool.acquire(cls);
+            const auto actor = runtime.require_admin_with_digest(conn.get(), pre.digest, pre.expected_perm, false, true);
+            (void)conn->query_each(sql, params(actor.uuid), [&](const pg::PgRowView& row) { result.emplace(read(row)); });
+        }
+        return respond(result);
+    };
+    if (!req.allow_deferred_response || !runtime.query_scheduler) return sync();
+
+    http::Response pending;
+    auto& cold = pending.ensure_cold();
+    // Never hold a granted slot in the general queue: other workers may
+    // already be blocked acquiring the same pool's last connection.
+    cold.deferred_post_inline = true;
+    cold.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+        [&runtime, digest = pre.digest, sql, params, read, respond, sync](
+            const http::Request&, std::stop_token cancel, http::Response::DeferredResume resume,
+            http::Response::DeferredPost post) {
+            auto unavailable = []() -> http::Response { throw PublicUnavailableError(); };
+            auto grant = [=, &runtime](Pool::AsyncStatus status, std::optional<Pool::Lease> lease) {
+                if (cancel.stop_requested() || status == Pool::AsyncStatus::Cancelled) return;
+                if (!lease) { resume(unavailable); return; }
+                try {
+                    // Inline post protects runtime access against shutdown. Recheck
+                    // the session after waiting, never on the readiness thread.
+                    if (post([&] {
+                        runtime.lease.require_current();
+                        const auto cached = runtime.session_cache
+                            ? runtime.session_cache->try_lookup(digest) : SessionProjection::LookupResult{};
+                        if (!cached.hit || !cached.actor || !cached.actor->is_admin) {
+                            // Authentication on cache miss may run SQL. Return the
+                            // slot first and let the normal worker path validate it.
+                            lease.reset();
+                            resume(sync);
+                            return;
+                        }
+                        const auto deadline = Clock::now() +
+                            std::chrono::milliseconds(std::max(1, runtime.pool.config().command_timeout_ms));
+                        auto result = std::make_shared<std::optional<Record>>();
+                        if (!runtime.query_scheduler->submit(std::move(*lease), sql, params(cached.actor->uuid),
+                                deadline, cancel, [read, result](const pg::PgRowView& row) { result->emplace(read(row)); },
+                                [result, respond, resume](std::exception_ptr error) {
+                                    resume([result, respond, error] {
+                                        if (error) std::rethrow_exception(error);
+                                        return respond(*result);
+                                    });
+                                }, true)) throw PublicUnavailableError();
+                    })) return;
+                } catch (...) {
+                    lease.reset();
+                    resume([error = std::current_exception()]() -> http::Response { std::rethrow_exception(error); });
+                    return;
+                }
+                lease.reset();
+                resume(unavailable);
+            };
+            if (!runtime.pool.acquire_idle_async(cls, Clock::now() + std::chrono::seconds(2), cancel, std::move(grant))) {
+                resume(unavailable);
+            }
+        });
+    return pending;
+}
+
 template <std::size_t PrefixSize>
 [[nodiscard]] std::array<std::uint8_t, 48> article_command_fingerprint(
     const char (&action_prefix)[PrefixSize], const wire::ArticleCommand& cmd) noexcept {
@@ -1379,36 +1458,34 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
     router.add(Method::Get, wire::routes::DraftRights, [&runtime](const http::Request& req) {
         std::int32_t id = req.route_i32("id").value_or(0);
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        auto arows = conn.get().query_args("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", id, admin.uuid);
-        if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
-        std::int64_t rev = arows[0][0].as_i64();
-
-        wire::ArticleRightsPolicy pol{};
-        pol.id = id;
-        pol.revision = rev;
-        auto rrows = conn.get().query_args("SELECT enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-            "attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled "
-            "FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2",
-            id, rev);
-        if (!rrows.empty()) {
-            const auto& r = rrows[0];
-            pol.present = true;
-            pol.enabled = r[0].as_bool();
-            pol.license_type = r[1].as_str();
-            pol.copyright_holder = r[2].as_str();
-            pol.copyright_year = r[3].as_i32();
-            pol.rights_statement = r[4].as_str();
-            pol.attribution_template = r[5].as_str();
-            pol.copy_policy = r[6].as_str();
-            pol.max_excerpt_chars = r[7].as_i32();
-            pol.allow_code_copy = r[8].as_bool();
-            pol.show_public_badge = r[9].as_bool();
-            pol.proof_binding_enabled = r[10].as_bool();
-        }
-        return aeds_no_store(pol);
-    }, {RatePolicy::Query});
+        return draft_metadata(runtime, req,
+            "SELECT a.revision, r.enabled, r.license_type, r.copyright_holder, r.copyright_year, "
+            "r.rights_statement, r.attribution_template, r.copy_policy, r.max_excerpt_chars, "
+            "r.allow_code_copy, r.show_public_badge, r.proof_binding_enabled "
+            "FROM public.article a LEFT JOIN public.article_revision_rights r "
+            "ON r.article_id = a.id AND r.revision = a.revision WHERE a.id = $1 AND a.owner_id = $2",
+            [id](const Uuid& owner) { return std::array{pg::PgParam::i32(id), pg::PgParam::uuid(owner)}; },
+            [id](const pg::PgRowView& row) {
+                wire::ArticleRightsPolicy pol{};
+                pol.id = id;
+                pol.revision = row.as_i64(0);
+                if (row.is_null(1)) return pol;
+                pol.present = true;
+                pol.enabled = row.as_bool(1);
+                pol.license_type = row.as_str(2);
+                pol.copyright_holder = row.as_str(3);
+                pol.copyright_year = row.as_i32(4);
+                pol.rights_statement = row.as_str(5);
+                pol.attribution_template = row.as_str(6);
+                pol.copy_policy = row.as_str(7);
+                pol.max_excerpt_chars = row.as_i32(8);
+                pol.allow_code_copy = row.as_bool(9);
+                pol.show_public_badge = row.as_bool(10);
+                pol.proof_binding_enabled = row.as_bool(11);
+                return pol;
+            },
+            [](const wire::ArticleRightsPolicy& policy) { return aeds_no_store(policy); });
+    }, {.rate_policy = RatePolicy::Query, .cancellable_deferred = true});
 
     router.add(Method::Post, wire::routes::DraftRightsCommand, [&runtime](const http::Request& req) {
         auto cmd = wire::Aeds::decode_record<wire::ArticleRightsCommand>(
@@ -1578,32 +1655,34 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (rev_q && (!req_rev || *req_rev <= 0)) {
             throw BusinessError(Rejection::Invalid, "Invalid backdrop revision.");
         }
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        auto arows = conn.get().query_args(
-            "SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", id, admin.uuid);
-        if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
-        const std::int64_t cur_rev = arows[0][0].as_i64();
-        const std::int64_t target_rev = req_rev.value_or(cur_rev);
-        if (target_rev > cur_rev) throw BusinessError(Rejection::NotFound, "Revision not found.");
-
-        contracts::ArticleBackdropRecord rec{};
-        rec.article_id = id;
-        rec.revision = target_rev;
-        auto rows = conn.get().query_args(
-            "SELECT schema_version, source_json::text, baked_pack "
-            "FROM public.article_revision_backdrop WHERE article_id = $1 AND revision = $2",
-            id, target_rev);
-        if (!rows.empty()) {
-            rec.enabled = true;
-            rec.schema_version = rows[0][0].as_i32();
-            rec.source_json = rows[0][1].as_str();
-            rec.baked_pack = rows[0][2].as_bytes();
-        }
-        auto resp = http::Response::aeds_owned(contracts::encode_article_backdrop_frame(rec));
-        resp.set_no_store();
-        return resp;
-    }, {RatePolicy::Query});
+        return draft_metadata(runtime, req,
+            "SELECT a.revision, b.schema_version, b.source_json::text, b.baked_pack "
+            "FROM public.article a LEFT JOIN public.article_revision_backdrop b "
+            "ON b.article_id = a.id AND b.revision = COALESCE(NULLIF($3, 0), a.revision) "
+            "AND b.revision <= a.revision WHERE a.id = $1 AND a.owner_id = $2",
+            [id, req_rev](const Uuid& owner) {
+                return std::array{pg::PgParam::i32(id), pg::PgParam::uuid(owner), pg::PgParam::i64(req_rev.value_or(0))};
+            },
+            [id](const pg::PgRowView& row) {
+                contracts::ArticleBackdropRecord rec{};
+                rec.article_id = id;
+                rec.revision = row.as_i64(0);
+                if (!row.is_null(1)) {
+                    rec.enabled = true;
+                    rec.schema_version = row.as_i32(1);
+                    rec.source_json = row.as_str(2);
+                    rec.baked_pack = row.as_bytes(3);
+                }
+                return rec;
+            },
+            [req_rev](contracts::ArticleBackdropRecord& rec) {
+                if (req_rev && *req_rev > rec.revision) throw BusinessError(Rejection::NotFound, "Revision not found.");
+                if (req_rev) rec.revision = *req_rev;
+                auto resp = http::Response::aeds_owned(contracts::encode_article_backdrop_frame(rec));
+                resp.set_no_store();
+                return resp;
+            });
+    }, {.rate_policy = RatePolicy::Query, .cancellable_deferred = true});
 
     router.add(Method::Post, wire::routes::ArticleBackdropSave, [&runtime](const http::Request& req) {
         auto raw = req.require_aeds_body(wire::limits::MaxArticleBackdropCommandFrameBytes);

@@ -1110,6 +1110,7 @@ Response::Response(const Response& other)
         c->deferred_registration = other.cold_->deferred_registration;
         c->deferred_work = other.cold_->deferred_work;
         c->deferred_resume_inline = other.cold_->deferred_resume_inline;
+        c->deferred_post_inline = other.cold_->deferred_post_inline;
         if (other.cold_->sendfile_fd.valid()) {
             c->sendfile_fd = other.cold_->sendfile_fd.duplicate();
         }

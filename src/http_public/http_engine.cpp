@@ -1447,9 +1447,13 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
                         shared_from_this(), resume_gate, std::move(permit), req, cancel, matched.meta, publish);
                     auto* cold = resp.cold();
                     if (cold && cold->deferred_work) {
-                        auto post = [held](std::function<void()> work) {
+                        auto post = [held, inline_post = cold->deferred_post_inline](std::function<void()> work) {
                             auto guard = held->gate->try_enter();
                             if (!guard || held->stopped() || held->claimed.test(std::memory_order_acquire)) return false;
+                            if (inline_post) {
+                                work();
+                                return true;
+                            }
                             return held->owner->general_work.enqueue_inline([held, work = std::move(work)] {
                                 if (!held->stopped() && !held->claimed.test(std::memory_order_acquire)) work();
                             });
