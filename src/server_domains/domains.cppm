@@ -429,6 +429,9 @@ void run_document_export_worker_tick(ServerRuntimeContext& runtime, std::stop_to
 void run_media_orphan_gc_tick(ServerRuntimeContext& runtime);
 void run_scheduled_publish_tick(ServerRuntimeContext& runtime);
 void run_v1_cluster_and_telemetry_tick(ServerRuntimeContext& runtime);
+void run_v1_security_retention_tick(ServerRuntimeContext& runtime) noexcept;
+std::int64_t purge_expired_v1_challenges(pg::PgConnection& db);
+void record_v1_anonymous_report(pg::PgConnection& db, std::int64_t comment_id, std::string_view reason);
 void run_v1_vault_sync_tick(ServerRuntimeContext& runtime);
 
 struct PublicationMediaManifestEntry {

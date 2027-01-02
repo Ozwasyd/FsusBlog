@@ -63,8 +63,18 @@ Issued via `POST /api/binary/security/challenge`, verified via `.../verify`, and
 
 ### 3.4 Admin Security Console Routes (49 Total Routes Across Domain 3)
 
-- Public (4): `/api/binary/security/challenge{,/verify,/cancel}`, `POST /api/security/csp-report` (`<= 4 KiB` raw body -> `204`, logged into `v1_waf_risk_event`).
+- Public (4): `/api/binary/security/challenge{,/verify,/cancel}`, `POST /api/security/csp-report` (`204` with best-effort sampling).
 - Admin Overview Aliases (8 `GET`), Options & Rollback (12 routes across `anti-crawler`, `pow`, `risk-control`, `perception-v2`), WAF Rules CRUD (4), IP Allowlist/Blocklist CRUD (6), Crawler Ranges status/sync (2), Simulation & Risk Events/Reset (8), and Hash-Chained Audit (5). Full paths are listed in [API and Routes Reference](../reference/api-and-routes.md).
+
+### 3.5 Retention and capacity
+
+The existing cluster tick attempts one protected transaction approximately every ten seconds. It waits up to 25 ms for a background pool slot, then applies a 25 ms lock timeout and a 200 ms statement timeout to cleanup. Each indexed pass takes up to 512 expired challenges and 512 risk events older than 168 hours, oldest first. Locked rows wait for a later tick. Both deletes roll back together on error. Delays, interruptions and backlogs can extend physical retention. Verification still checks expiry at read and at single-use update.
+
+Admission uses separate transaction locks per table with a 50 ms lock timeout and 250 ms statement timeout. A subsequent read-committed statement includes prior committed inserts and counts existing rows after restart. It checks at most 16,384 challenges or 32,768 risk events. Challenges also share a 32 MiB scope budget. These are logical limits on new admissions. Existing databases above budget drain gradually and PostgreSQL manages physical space through vacuum. Issuance and anonymous reports return `503` at capacity. No unexpired record is evicted.
+
+The five-minute challenge response still carries presentation assets. New rows store only the verifier inputs in `challenge_json`. The verifier accepts earlier full objects as well. Anonymous reports keep the numeric subject and a bounded reason category. The server samples at most one CSP event per process per minute and discards the body. Both event types store a redacted IP. Admin event lists return up to 100 entries and also redact IPs for these types in older rows.
+
+Authenticated `GET /api/binary/admin/security/overview` and its aliases include process-local `retention` counters for successful automatic runs, failures, committed removals, rejected admissions, skipped CSP samples and failed CSP writes. Compare `lastSuccessMs` and `lastFailureMs` (Unix milliseconds, zero until observed) to check recovery. Counters reset on restart. Audit rows and checkpoints are outside this policy.
 
 ## 4. Security & Privacy Boundaries
 

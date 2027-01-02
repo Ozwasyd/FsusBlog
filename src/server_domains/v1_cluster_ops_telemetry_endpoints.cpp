@@ -231,6 +231,7 @@ void run_v1_cluster_and_telemetry_tick(ServerRuntimeContext& runtime) {
                 });
         });
     } catch (...) {}
+    run_v1_security_retention_tick(runtime);
     st.schedule_otlp_flush(runtime);
 }
 
@@ -543,7 +544,7 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            db.execute("DELETE FROM public.v1_security_challenge WHERE expires_at < pg_catalog.clock_timestamp()");
+            (void)purge_expired_v1_challenges(db);
             db.execute("DELETE FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp()");
             db.execute("DELETE FROM public.user_session WHERE expires_at < pg_catalog.clock_timestamp()");
             db.execute("UPDATE public.v1_cluster_node SET status = 'offline' WHERE last_heartbeat_at < pg_catalog.clock_timestamp() - INTERVAL '10 minutes'");

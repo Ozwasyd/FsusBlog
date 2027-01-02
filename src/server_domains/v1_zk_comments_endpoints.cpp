@@ -999,8 +999,7 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         std::string reason = std::string(doc.str_or("reasonCode", "other"));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            db.execute_args("INSERT INTO public.v1_waf_risk_event (ip_text, path, action, rule_id, score, detail_json) VALUES ($1, $2, 'log', 'anon_report', 10, $3)",
-                req.remote_ip, std::format("/api/binary/comment/{}/anonymous-report", cid), json::stringify(doc));
+            record_v1_anonymous_report(db, cid, reason);
         });
         return aeds_json_resp(json::obj("recorded", true, "commentId", cid, "reasonCode", reason));
     }, {RatePolicy::Command});

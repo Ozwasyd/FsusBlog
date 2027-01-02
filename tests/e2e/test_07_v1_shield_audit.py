@@ -3,9 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
-from tests.e2e.base import shared_stack
+from tests.e2e.base import isolated_stack, shared_stack
 from tests.support.aeds_client import decode_aeds, encode_aeds
 
 
@@ -97,6 +101,130 @@ class V1ShieldChallengesAndAuditE2ETest(unittest.TestCase):
                     self.assertEqual(headers.get("x-fsus-waf-rule"), f"reader-passkey-{action}")
         self.assertEqual(denial_counts(), (before[0] + 2, before[1] + 1))
 
+    def test_security_retention_limits_and_privacy(self) -> None:
+        with isolated_stack() as s:
+            _, _, auth = s.ensure_admin()
+            challenge = "/api/binary/security/challenge"
+            issue = encode_aeds(240, b'{"provider":"human_read_proof_v1","scope":"consumer"}')
+            report = "/api/binary/comment/42/anonymous-report"
+            event = encode_aeds(240, b'{"reasonCode":"custom-value","detail":"ignored"}')
+            events = "/api/binary/admin/security/risk/events"
+            for _ in range(5):
+                self.assertEqual(s.req("POST", "/api/security/csp-report", b'{"extra":"ignored"}',
+                                       {**s.base_mut, "Content-Type": "application/csp-report"})[0], 204)
+            self.assertEqual(s.req("POST", report, event, auth)[0], 400)
+            status, _, _, raw = s.req("POST", report, event, s.base_mut)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(decode_aeds(raw)[1]),
+                             {"recorded": True, "commentId": 42, "reasonCode": "custom-value"})
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_waf_risk_event"), "2")
+            overview = s.req("GET", "/api/binary/admin/security/overview", headers=auth)
+            self.assertEqual(overview[0], 200)
+            self.assertEqual(json.loads(decode_aeds(overview[3])[1])["retention"]["cspSampledOut"], 4)
+            self.assertEqual(s.sql("""SELECT count(*) FROM public.v1_waf_risk_event WHERE ip_text = 'redacted'
+                AND ((rule_id = 'csp_report' AND detail_json = '{}')
+                  OR (rule_id = 'anon_report' AND detail_json = '{"reasonCode":"other"}'))"""), "2")
+            s.sql("UPDATE public.v1_waf_risk_event SET ip_text = 'legacy'")
+            self.assertEqual(s.req("GET", events)[0], 401)
+            status, _, _, raw = s.req("GET", events, headers=auth)
+            self.assertEqual(status, 200)
+            self.assertEqual([e["ip"] for e in json.loads(decode_aeds(raw)[1])["events"]], ["redacted"] * 2)
+            s.sql("""INSERT INTO public.v1_waf_risk_event (ip_text, path, action)
+                     SELECT 'redacted', '/', 'log' FROM generate_series(1, 32766)""")
+            s.sql("""INSERT INTO public.v1_security_challenge
+                     (id, provider, scope, challenge_json, answer_hash, ip_hash, expires_at)
+                     SELECT n::text, 'human_read_proof_v1', '', '{}', repeat('0', 48)::bytea, repeat('1', 48)::bytea,
+                            now() + interval '5 minutes' FROM generate_series(1, 16383) n""")
+            s.restart_server()
+            self.assertEqual(s.req("POST", report, event, s.base_mut)[0], 503)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                statuses = list(pool.map(lambda _: s.req("POST", challenge, issue, s.base_mut)[0], range(2)))
+            self.assertEqual(sorted(statuses), [200, 503])
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_security_challenge"), "16384")
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_waf_risk_event"), "32768")
+            s.sql("DELETE FROM public.v1_security_challenge WHERE id = '1'")
+            s.sql("UPDATE public.v1_security_challenge SET scope = repeat('a', 131072) WHERE id::text IN "
+                  "(SELECT n::text FROM generate_series(2, 257) n)")
+            self.assertEqual(s.req("POST", challenge, issue, s.base_mut)[0], 503)
+            s.sql("DELETE FROM public.v1_security_challenge WHERE id = '2'")
+            self.assertEqual(s.req("POST", challenge, issue, s.base_mut)[0], 200)
+
+    def test_security_retention_recovery_and_replay(self) -> None:
+        with isolated_stack() as s:
+            _, _, auth = s.ensure_admin()
+            path = "/api/binary/security/challenge"
+
+            def issue() -> bytes:
+                status, _, _, raw = s.req("POST", path, encode_aeds(240, b'{"provider":"human_read_proof_v1"}'),
+                                          s.base_mut)
+                self.assertEqual(status, 200)
+                return encode_aeds(240, json.dumps({"challengeId": json.loads(decode_aeds(raw)[1])["challengeId"],
+                                                  "dwellMs": 1500, "scrollRatio": 0.6}).encode())
+
+            def verify(body: bytes) -> int:
+                return s.req("POST", path + "/verify", body, s.base_mut)[0]
+
+            def counters() -> dict:
+                status, _, _, raw = s.req("GET", "/api/binary/admin/security/overview", headers=auth)
+                self.assertEqual(status, 200)
+                return json.loads(decode_aeds(raw)[1])["retention"]
+
+            def wait_for(field: str, threshold: int) -> dict:
+                until = time.monotonic() + 25
+                while (current := counters())[field] < threshold:
+                    self.assertLess(time.monotonic(), until, field)
+                    time.sleep(0.25)
+                return current
+
+            @contextmanager
+            def hold(statement: str):
+                with subprocess.Popen(
+                    s.psql_cmd(as_superuser=True) + ["-X", "-qAt", "-v", "ON_ERROR_STOP=1"],
+                    env=s.env, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                ) as lock:
+                    assert lock.stdin and lock.stdout
+                    lock.stdin.write(f"BEGIN; {statement}; SELECT 1;\n")
+                    lock.stdin.flush()
+                    self.assertEqual(lock.stdout.readline().strip(), "1")
+                    yield
+
+            expired = issue()
+            s.sql("UPDATE public.v1_security_challenge SET expires_at = now() - interval '1 minute'")
+            self.assertEqual(verify(expired), 409)
+            first, second = issue(), issue()
+            s.sql("""INSERT INTO public.v1_security_challenge
+                     (id, provider, scope, challenge_json, answer_hash, ip_hash, expires_at)
+                     SELECT n::text, 'human_read_proof_v1', '', '{}', repeat('0', 48)::bytea, repeat('1', 48)::bytea,
+                            now() - interval '1 hour' FROM generate_series(1, 514) n""")
+            s.sql("""INSERT INTO public.v1_waf_risk_event (ip_text, path, action, occurred_at)
+                     SELECT 'redacted', '/', 'log', now() - interval '8 days' FROM generate_series(1, 513)
+                     UNION ALL SELECT 'redacted', '/', 'log', now()""")
+            # SHARE permits the admin overview to read while blocking the second
+            # DELETE. The first batch must roll back with the failed transaction.
+            with hold("LOCK public.v1_waf_risk_event IN SHARE MODE"):
+                failed = wait_for("maintenanceFailures", 1)
+            self.assertGreater(failed["lastFailureMs"], 0)
+            self.assertEqual(failed["challengesRemoved"], 0)
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_security_challenge"), "517")
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_waf_risk_event"), "514")
+            with hold("SELECT 1 FROM public.v1_security_challenge WHERE id = '1' FOR UPDATE"):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    self.assertEqual(sorted(pool.map(verify, [first, first])), [200, 409])
+                recovered = wait_for("maintenanceRuns", failed["maintenanceRuns"] + 1)
+                self.assertGreater(recovered["lastSuccessMs"], failed["lastFailureMs"])
+                self.assertEqual((recovered["challengesRemoved"], recovered["eventsRemoved"]), (512, 512))
+                self.assertEqual(s.sql("SELECT count(*) FROM public.v1_security_challenge WHERE id = '1'"), "1")
+                self.assertEqual(s.sql("SELECT count(*) FROM public.v1_waf_risk_event"), "2")
+            s.restart_server()
+            self.assertEqual(verify(first), 409)
+            self.assertEqual(verify(expired), 409)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                repair = pool.submit(s.req, "POST", "/api/binary/author/integrity/fix", encode_aeds(240, b"{}"), auth)
+                self.assertEqual(sorted(pool.map(verify, [second, second])), [200, 409])
+                self.assertEqual(repair.result()[0], 200)
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_security_challenge WHERE status = 'verified'"), "2")
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_security_challenge"), "2")
+
     def test_01_eight_provider_security_challenges(self) -> None:
         s = shared_stack()
         _, _, auth = s.ensure_admin()
@@ -182,6 +310,8 @@ class V1ShieldChallengesAndAuditE2ETest(unittest.TestCase):
         ch3 = json.loads(decode_aeds(raw)[1])
         self.assertIn("<svg", ch3["svg"])
         self.assertTrue(ch3["audioWavBase64"].startswith("UklGR"))
+        stored = s.sql(f"SELECT challenge_json FROM public.v1_security_challenge WHERE id = '{ch3['challengeId']}'")
+        self.assertEqual(json.loads(stored), {"salt": ch3["salt"]})
         st, _, _, raw = s.req(
             "POST", "/api/binary/security/challenge/cancel",
             encode_aeds(240, json.dumps({"challengeId": ch3["challengeId"]}).encode()), s.base_mut,

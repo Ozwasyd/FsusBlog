@@ -45,7 +45,7 @@ Covers V1-Fusion operational telemetry, multi-slot deployment fencing, Redis L2 
 - **Public Stats & Admin Diagnostics**:
   - Public: `GET /api/binary/stats`, `GET /api/binary/stats/recent-comments` (filters `comment_blocked_region`), `GET /api/binary/stats/regions` (unions `site_traffic_daily` + `v1_rum_beacon`).
   - Admin: `GET /api/ops/health/ready-detail` (alias `/api/binary/author/ops/health`), `GET /api/binary/author/ops/{backup,dangerous-operations/policy}`, `GET /api/binary/author/analytics`.
-- **Integrity Check & Repair**: `GET /api/binary/author/integrity`, `GET .../integrity/fix-preview`, `POST .../integrity/fix` (purges expired `v1_security_challenge`, `scoped_pow_consumed`, and `user_session` rows; marks `v1_cluster_node` entries stale `> 10 min` as `'offline'`; releases DB lease before refreshing `PublicSnapshot`).
+- **Integrity Check & Repair**: `GET /api/binary/author/integrity`, `GET .../integrity/fix-preview`, `POST .../integrity/fix` (purges up to 512 unlocked expired `v1_security_challenge` rows and expired `scoped_pow_consumed` and `user_session` rows; marks `v1_cluster_node` entries stale `> 10 min` as `'offline'`; releases DB lease before refreshing `PublicSnapshot`).
 
 ### 3.4 Article Vault Watcher (`FSUSBLOG_VAULT_DIR`)
 
