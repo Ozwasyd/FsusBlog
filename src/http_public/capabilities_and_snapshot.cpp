@@ -3300,10 +3300,6 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         snap->cold_article_cache = prev_snap->cold_article_cache;
         snap->preencoded_neighbor_aeds = prev_snap->preencoded_neighbor_aeds;
         snap->preencoded_search_index_pages = prev_snap->preencoded_search_index_pages;
-        snap->preencoded_home_10 = prev_snap->preencoded_home_10;
-        snap->preencoded_home_20 = prev_snap->preencoded_home_20;
-        snap->preencoded_archive_10 = prev_snap->preencoded_archive_10;
-        snap->preencoded_archive_20 = prev_snap->preencoded_archive_20;
         snap->preencoded_home_10_pages = prev_snap->preencoded_home_10_pages;
         snap->preencoded_archive_10_pages = prev_snap->preencoded_archive_10_pages;
         snap->preencoded_home_20_pages = prev_snap->preencoded_home_20_pages;
@@ -3976,132 +3972,72 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     };
 
     auto run_stage_lists_and_hot = [&]() {
-        // Pre-encode hottest listing pages (Home10, Home20, Archive10, Archive20)
-        // Reuse verbatim when total count, cursor generation (if paginated), and every list-encoded article field match prev_snap.
-        auto list_range_same = [&](std::size_t start, std::size_t take) -> bool {
-            if (!prev_snap || prev_snap->articles.size() != snap->articles.size()) return false;
-            if (start > snap->articles.size() || take > snap->articles.size() - start) return false;
-            if (start + take < snap->articles.size() && prev_snap->generation != snap->generation) return false;
-            for (std::size_t i = 0; i < take; ++i) {
-                const std::size_t idx = start + i;
-                const auto& a = snap->articles[idx];
-                const auto& p = prev_snap->articles[idx];
+        // A cursor authenticates the generation, scope and offset. Only reuse pages
+        // from the same layout, then compare each slot's serialized inputs once
+        // across both page sizes, home, archive and all taxonomy postings.
+        const bool same_layout = can_reuse_same_base && prev_snap->generation == snap->generation &&
+            prev_snap->articles.size() == snap->articles.size();
+        std::vector<std::uint8_t> unchanged;
+        if (same_layout) {
+            unchanged.resize(snap->articles.size());
+            for (std::size_t i = 0; i < snap->articles.size(); ++i) {
+                const auto& a = snap->articles[i];
+                const auto& p = prev_snap->articles[i];
                 if (a.id != p.id || a.views != p.views || a.created_at_ms != p.created_at_ms ||
                     a.category_id != p.category_id || a.scheduled_at_ms != p.scheduled_at_ms ||
                     a.published_at_ms != p.published_at_ms || a.revision != p.revision ||
                     a.revision_no != p.revision_no || a.published_generation != p.published_generation ||
-                    a.publication_no != p.publication_no) {
-                    return false;
+                    a.publication_no != p.publication_no) continue;
+                if (a.category_id > 0 && a.category_name != p.category_name) continue;
+                if (!std::ranges::equal(a.tags, p.tags, [](const auto& t, const auto& old) {
+                        return t.id == old.id && t.name == old.name;
+                    })) continue;
+                unchanged[i] = reused_prev_slot[i] == i || (a.title() == p.title() && a.summary() == p.summary());
+            }
+        }
+
+        using ListPages = PublicSnapshot::ListPages;
+        using Postings = std::span<const std::uint32_t>;
+        auto encode_pages = [&](std::string_view scope, std::size_t page_size, const ListPages* previous,
+                                bool taxonomy = false, Postings slots = {}, Postings old_slots = {}) {
+            const std::size_t total = taxonomy ? slots.size() : snap->articles.size();
+            ListPages pages(total == 0 ? 1 : (total + page_size - 1) / page_size);
+            const bool reuse = previous && previous->size() == pages.size() && slots.size() == old_slots.size();
+            std::vector<const contracts::PublishedArticleRecord*> items;
+            items.reserve(page_size);
+            for (std::size_t page = 0; page < pages.size(); ++page) {
+                const auto start = page * page_size;
+                const auto end = std::min(total, start + page_size);
+                const auto slot = [&](std::size_t i) -> std::size_t { return taxonomy ? slots[i] : i; };
+                bool matches = reuse && (*previous)[page] && !(*previous)[page]->raw.empty();
+                for (std::size_t i = start; matches && i < end; ++i) {
+                    matches = (!taxonomy || slots[i] == old_slots[i]) && unchanged[slot(i)];
                 }
-                if (a.category_id > 0 && a.category_name != p.category_name) return false;
-                if (a.tags.size() != p.tags.size()) return false;
-                for (std::size_t t = 0; t < a.tags.size(); ++t) {
-                    if (a.tags[t].id != p.tags[t].id || a.tags[t].name != p.tags[t].name) return false;
+                if (matches) {
+                    pages[page] = (*previous)[page];
+                    continue;
                 }
-                if (reused_prev_slot[idx] != idx && (a.title() != p.title() || a.summary() != p.summary())) {
-                    return false;
+                items.clear();
+                for (std::size_t i = start; i < end; ++i) items.push_back(&snap->articles[slot(i)]);
+                std::string cursor;
+                if (end < total) {
+                    cursor = make_preencoded_list_cursor(cursor_key_, snap->generation, scope,
+                                                        static_cast<std::int32_t>(end));
                 }
+                pages[page] = std::make_shared<const PrecompressedBlob>(make_precompressed(
+                    contracts::encode_article_list_frame_ptrs(
+                        snap->generation, static_cast<std::int32_t>(total), items, cursor)));
             }
-            return true;
+            return pages;
         };
-        auto list_prefix_same = [&](std::size_t take) -> bool { return list_range_same(0, take); };
-        const bool same_top_10 = list_prefix_same(std::min<std::size_t>(10, snap->articles.size()));
-        const bool same_top_20 = same_top_10 && list_prefix_same(std::min<std::size_t>(20, snap->articles.size()));
-        auto preencode_list_slice = [&](std::string_view scope_tag, std::size_t start, std::size_t sz) -> PrecompressedBlob {
-            if (start >= snap->articles.size() && start != 0) return {};
-            const std::size_t take = start < snap->articles.size()
-                ? std::min(sz, snap->articles.size() - start) : 0;
-            std::vector<const contracts::PublishedArticleRecord*> ptrs;
-            ptrs.reserve(take);
-            for (std::size_t i = 0; i < take; ++i) ptrs.push_back(&snap->articles[start + i]);
-            std::string next_cur;
-            if (start + take < snap->articles.size()) {
-                std::string full_scope = std::format("{}|latest||0|0", scope_tag);
-                next_cur = make_preencoded_list_cursor(
-                    cursor_key_, snap->generation, full_scope, static_cast<std::int32_t>(start + take));
-            }
-            return make_precompressed(contracts::encode_article_list_frame_ptrs(
-                snap->generation, static_cast<std::int32_t>(snap->articles.size()), ptrs, next_cur));
-        };
-        auto preencode_list_page = [&](std::string_view scope_tag, std::size_t sz) -> PrecompressedBlob {
-            return preencode_list_slice(scope_tag, 0, sz);
-        };
-        if (same_top_10 && !prev_snap->preencoded_home_10.raw.empty()) [[likely]] {
-            snap->preencoded_home_10 = prev_snap->preencoded_home_10;
-        } else {
-            snap->preencoded_home_10 = preencode_list_page("home", 10);
-        }
-        if (same_top_20 && !prev_snap->preencoded_home_20.raw.empty()) [[likely]] {
-            snap->preencoded_home_20 = prev_snap->preencoded_home_20;
-        } else {
-            snap->preencoded_home_20 = preencode_list_page("home", 20);
-        }
-        if (same_top_10 && !prev_snap->preencoded_archive_10.raw.empty()) [[likely]] {
-            snap->preencoded_archive_10 = prev_snap->preencoded_archive_10;
-        } else {
-            snap->preencoded_archive_10 = preencode_list_page("archive", 10);
-        }
-        if (same_top_20 && !prev_snap->preencoded_archive_20.raw.empty()) [[likely]] {
-            snap->preencoded_archive_20 = prev_snap->preencoded_archive_20;
-        } else {
-            snap->preencoded_archive_20 = preencode_list_page("archive", 20);
-        }
-        const std::size_t list_10_pages = snap->articles.empty()
-            ? 1 : (snap->articles.size() + 9) / 10;
-        snap->preencoded_home_10_pages.resize(list_10_pages);
-        snap->preencoded_archive_10_pages.resize(list_10_pages);
-        for (std::size_t page = 0; page < list_10_pages; ++page) {
-            const std::size_t start = page * 10;
-            const std::size_t take = start < snap->articles.size()
-                ? std::min<std::size_t>(10, snap->articles.size() - start) : 0;
-            if (page == 0) {
-                snap->preencoded_home_10_pages[page] = snap->preencoded_home_10;
-                snap->preencoded_archive_10_pages[page] = snap->preencoded_archive_10;
-                continue;
-            }
-            const bool reuse_home = prev_snap && page < prev_snap->preencoded_home_10_pages.size() &&
-                !prev_snap->preencoded_home_10_pages[page].raw.empty() && list_range_same(start, take);
-            const bool reuse_archive = prev_snap && page < prev_snap->preencoded_archive_10_pages.size() &&
-                !prev_snap->preencoded_archive_10_pages[page].raw.empty() && list_range_same(start, take);
-            snap->preencoded_home_10_pages[page] = reuse_home
-                ? prev_snap->preencoded_home_10_pages[page]
-                : preencode_list_slice("home", start, 10);
-            snap->preencoded_archive_10_pages[page] = reuse_archive
-                ? prev_snap->preencoded_archive_10_pages[page]
-                : preencode_list_slice("archive", start, 10);
-        }
-        const std::size_t list_20_pages = snap->articles.empty()
-            ? 1 : (snap->articles.size() + 19) / 20;
-        snap->preencoded_home_20_pages.resize(list_20_pages);
-        for (std::size_t page = 0; page < list_20_pages; ++page) {
-            const std::size_t start = page * 20;
-            const std::size_t take = start < snap->articles.size()
-                ? std::min<std::size_t>(20, snap->articles.size() - start) : 0;
-            if (page == 0) {
-                snap->preencoded_home_20_pages[page] = snap->preencoded_home_20;
-                continue;
-            }
-            const bool reuse_home = prev_snap && page < prev_snap->preencoded_home_20_pages.size() &&
-                !prev_snap->preencoded_home_20_pages[page].raw.empty() && list_range_same(start, take);
-            snap->preencoded_home_20_pages[page] = reuse_home
-                ? prev_snap->preencoded_home_20_pages[page]
-                : preencode_list_slice("home", start, 20);
-        }
-        snap->preencoded_archive_20_pages.resize(list_20_pages);
-        for (std::size_t page = 0; page < list_20_pages; ++page) {
-            const std::size_t start = page * 20;
-            const std::size_t take = start < snap->articles.size()
-                ? std::min<std::size_t>(20, snap->articles.size() - start) : 0;
-            if (page == 0) {
-                snap->preencoded_archive_20_pages[page] = snap->preencoded_archive_20;
-                continue;
-            }
-            const bool reuse_archive = prev_snap && page < prev_snap->preencoded_archive_20_pages.size() &&
-                !prev_snap->preencoded_archive_20_pages[page].raw.empty() && list_range_same(start, take);
-            snap->preencoded_archive_20_pages[page] = reuse_archive
-                ? prev_snap->preencoded_archive_20_pages[page]
-                : preencode_list_slice("archive", start, 20);
-        }
+        snap->preencoded_home_10_pages = encode_pages(
+            "home|latest||0|0", 10, same_layout ? &prev_snap->preencoded_home_10_pages : nullptr);
+        snap->preencoded_archive_10_pages = encode_pages(
+            "archive|latest||0|0", 10, same_layout ? &prev_snap->preencoded_archive_10_pages : nullptr);
+        snap->preencoded_home_20_pages = encode_pages(
+            "home|latest||0|0", 20, same_layout ? &prev_snap->preencoded_home_20_pages : nullptr);
+        snap->preencoded_archive_20_pages = encode_pages(
+            "archive|latest||0|0", 20, same_layout ? &prev_snap->preencoded_archive_20_pages : nullptr);
 
         // Neighbor frames encode only their ordered adjacent article entries, not
         // generation. Share the whole byte projection only on an exact input match.
@@ -4193,61 +4129,6 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                         snap->generation, t.id, true, t.name, t.description, count));
             }
         }
-        auto taxonomy_slot_same = [&](std::uint32_t slot) -> bool {
-            if (!prev_snap || slot >= snap->articles.size() || slot >= prev_snap->articles.size()) return false;
-            const auto& a = snap->articles[slot];
-            const auto& p = prev_snap->articles[slot];
-            if (a.id != p.id || a.views != p.views || a.created_at_ms != p.created_at_ms ||
-                a.category_id != p.category_id || a.scheduled_at_ms != p.scheduled_at_ms ||
-                a.published_at_ms != p.published_at_ms || a.revision != p.revision ||
-                a.revision_no != p.revision_no || a.published_generation != p.published_generation ||
-                a.publication_no != p.publication_no) {
-                return false;
-            }
-            if (a.category_id > 0 && a.category_name != p.category_name) return false;
-            if (a.tags.size() != p.tags.size()) return false;
-            for (std::size_t t = 0; t < a.tags.size(); ++t) {
-                if (a.tags[t].id != p.tags[t].id || a.tags[t].name != p.tags[t].name) return false;
-            }
-            return reused_prev_slot[slot] == slot || (a.title() == p.title() && a.summary() == p.summary());
-        };
-        auto preencode_taxonomy_pages = [&](std::string_view scope_tag, std::int32_t taxonomy_id,
-                                            std::span<const std::uint32_t> postings) {
-            const std::size_t total = postings.size();
-            const std::size_t pages = total == 0 ? 1 : (total + 9) / 10;
-            std::vector<PrecompressedBlob> out(pages);
-            for (std::size_t page = 0; page < pages; ++page) {
-                const std::size_t start = page * 10;
-                const std::size_t take = start < total ? std::min<std::size_t>(10, total - start) : 0;
-                std::vector<const contracts::PublishedArticleRecord*> ptrs;
-                ptrs.reserve(take);
-                for (std::size_t i = 0; i < take; ++i) ptrs.push_back(&snap->articles[postings[start + i]]);
-                std::string next_cur;
-                if (start + take < total) {
-                    const auto full_scope = scope_tag == "category"
-                        ? std::format("category|latest||{}|0", taxonomy_id)
-                        : std::format("tag|latest||0|{}", taxonomy_id);
-                    next_cur = make_preencoded_list_cursor(
-                        cursor_key_, snap->generation, full_scope, static_cast<std::int32_t>(start + take));
-                }
-                out[page] = make_precompressed(contracts::encode_article_list_frame_ptrs(
-                    snap->generation, static_cast<std::int32_t>(total), ptrs, next_cur));
-            }
-            return out;
-        };
-        auto taxonomy_pages_same = [&](std::span<const std::uint32_t> postings,
-                                       std::span<const std::uint32_t> prev_postings) -> bool {
-            if (!prev_snap || postings.size() != prev_postings.size()) return false;
-            if (!std::ranges::equal(postings, prev_postings)) return false;
-            for (std::size_t start = 0; start < postings.size(); start += 10) {
-                const std::size_t take = std::min<std::size_t>(10, postings.size() - start);
-                if (start + take < postings.size() && prev_snap->generation != snap->generation) return false;
-                for (std::size_t i = 0; i < take; ++i) {
-                    if (!taxonomy_slot_same(postings[start + i])) return false;
-                }
-            }
-            return true;
-        };
         snap->preencoded_category_10_pages.resize(snap->categories.size());
         for (std::size_t i = 0; i < snap->categories.size(); ++i) {
             const auto id = snap->categories[i].id;
@@ -4256,7 +4137,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 postings = it->second;
             }
             std::span<const std::uint32_t> prev_postings;
-            const bool have_prev = prev_snap && i < prev_snap->categories.size() &&
+            const bool have_prev = same_layout && i < prev_snap->categories.size() &&
                 prev_snap->categories[i].id == id &&
                 i < prev_snap->preencoded_category_10_pages.size() &&
                 !prev_snap->preencoded_category_10_pages[i].empty();
@@ -4265,9 +4146,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                     prev_postings = it->second;
                 }
             }
-            snap->preencoded_category_10_pages[i] = have_prev && taxonomy_pages_same(postings, prev_postings)
-                ? prev_snap->preencoded_category_10_pages[i]
-                : preencode_taxonomy_pages("category", id, postings);
+            snap->preencoded_category_10_pages[i] = encode_pages(
+                std::format("category|latest||{}|0", id), 10,
+                have_prev ? &prev_snap->preencoded_category_10_pages[i] : nullptr, true, postings, prev_postings);
         }
         snap->preencoded_tag_10_pages.resize(snap->tags.size());
         for (std::size_t i = 0; i < snap->tags.size(); ++i) {
@@ -4277,7 +4158,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 postings = it->second;
             }
             std::span<const std::uint32_t> prev_postings;
-            const bool have_prev = prev_snap && i < prev_snap->tags.size() &&
+            const bool have_prev = same_layout && i < prev_snap->tags.size() &&
                 prev_snap->tags[i].id == id &&
                 i < prev_snap->preencoded_tag_10_pages.size() &&
                 !prev_snap->preencoded_tag_10_pages[i].empty();
@@ -4286,9 +4167,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                     prev_postings = it->second;
                 }
             }
-            snap->preencoded_tag_10_pages[i] = have_prev && taxonomy_pages_same(postings, prev_postings)
-                ? prev_snap->preencoded_tag_10_pages[i]
-                : preencode_taxonomy_pages("tag", id, postings);
+            snap->preencoded_tag_10_pages[i] = encode_pages(
+                std::format("tag|latest||0|{}", id), 10,
+                have_prev ? &prev_snap->preencoded_tag_10_pages[i] : nullptr, true, postings, prev_postings);
         }
         if (same_seo && !prev_snap->preencoded_seo_aeds.empty()) {
             snap->preencoded_seo_aeds = prev_snap->preencoded_seo_aeds;

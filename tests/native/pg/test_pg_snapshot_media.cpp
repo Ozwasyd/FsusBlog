@@ -110,7 +110,7 @@ std::string check_indexed_article_lists(server::ServerRuntimeContext& runtime,
     Rows latest;
     latest.reserve(snapshot->articles.size());
     for (const auto& article : snapshot->articles) latest.push_back(&article);
-    const auto check_later_page = [&](std::string_view scope, const std::vector<server::PrecompressedBlob>& pages) {
+    const auto check_later_page = [&](std::string_view scope, const server::PublicSnapshot::ListPages& pages) {
         const auto first = dispatch(std::format("/api/binary/article/list/{}/1/10.aeds", scope));
         const auto first_frame = fsus::test::resp_body_span(first);
         const auto first_payload = wire::Aeds::decode(first_frame, wire::FrameType::ArticleList);
@@ -120,7 +120,7 @@ std::string check_indexed_article_lists(server::ServerRuntimeContext& runtime,
         const auto later = dispatch(std::format("/api/binary/article/list/{}/2/10.aeds?cursor={}", scope, cursor));
         const auto later_body = fsus::test::resp_body_span(later);
         require(later.status == 200 && later.worker_lane == http::WorkerLane::None &&
-                later_body.data() == pages[1].raw.data() && later_body.size() == pages[1].raw.size(),
+                later_body.data() == pages[1]->raw.data() && later_body.size() == pages[1]->raw.size(),
                 "A later size-10 latest page borrows the snapshot-preencoded frame");
         const auto expected = contracts::encode_article_list_frame_ptrs(
             snapshot->generation, static_cast<std::int32_t>(latest.size()),
@@ -145,8 +145,8 @@ std::string check_indexed_article_lists(server::ServerRuntimeContext& runtime,
     const auto home20_later = dispatch(std::format("/api/binary/article/list/home/2/20.aeds?cursor={}", home20_cursor));
     const auto home20_body = fsus::test::resp_body_span(home20_later);
     require(home20_later.status == 200 && home20_later.worker_lane == http::WorkerLane::None &&
-            home20_body.data() == snapshot->preencoded_home_20_pages[1].raw.data() &&
-            home20_body.size() == snapshot->preencoded_home_20_pages[1].raw.size(),
+            home20_body.data() == snapshot->preencoded_home_20_pages[1]->raw.data() &&
+            home20_body.size() == snapshot->preencoded_home_20_pages[1]->raw.size(),
             "A later size-20 home page borrows the snapshot-preencoded frame");
     const auto home20_later_payload = wire::Aeds::decode(home20_body, wire::FrameType::ArticleList);
     const auto home20_later_len = read_u32_le(home20_later_payload.data() + wire::layouts::ArticleListCursorLengthOffset);
@@ -162,8 +162,8 @@ std::string check_indexed_article_lists(server::ServerRuntimeContext& runtime,
     const auto archive20_first = dispatch("/api/binary/article/list/archive/1/20.aeds");
     const auto archive20_first_body = fsus::test::resp_body_span(archive20_first);
     require(archive20_first.status == 200 && archive20_first.worker_lane == http::WorkerLane::None &&
-            archive20_first_body.data() == snapshot->preencoded_archive_20.raw.data() &&
-            archive20_first_body.size() == snapshot->preencoded_archive_20.raw.size(),
+            archive20_first_body.data() == snapshot->preencoded_archive_20_pages.front()->raw.data() &&
+            archive20_first_body.size() == snapshot->preencoded_archive_20_pages.front()->raw.size(),
             "The first size-20 archive page borrows the snapshot-preencoded frame");
     const auto archive20_payload = wire::Aeds::decode(archive20_first_body, wire::FrameType::ArticleList);
     const auto archive20_len = read_u32_le(archive20_payload.data() + wire::layouts::ArticleListCursorLengthOffset);
@@ -172,8 +172,8 @@ std::string check_indexed_article_lists(server::ServerRuntimeContext& runtime,
     const auto archive20_later = dispatch(std::format("/api/binary/article/list/archive/2/20.aeds?cursor={}", archive20_cursor));
     const auto archive20_body = fsus::test::resp_body_span(archive20_later);
     require(archive20_later.status == 200 && archive20_later.worker_lane == http::WorkerLane::None &&
-            archive20_body.data() == snapshot->preencoded_archive_20_pages[1].raw.data() &&
-            archive20_body.size() == snapshot->preencoded_archive_20_pages[1].raw.size(),
+            archive20_body.data() == snapshot->preencoded_archive_20_pages[1]->raw.data() &&
+            archive20_body.size() == snapshot->preencoded_archive_20_pages[1]->raw.size(),
             "A later size-20 archive page borrows the snapshot-preencoded frame");
     const auto archive20_later_payload = wire::Aeds::decode(archive20_body, wire::FrameType::ArticleList);
     const auto archive20_later_len = read_u32_le(archive20_later_payload.data() + wire::layouts::ArticleListCursorLengthOffset);
@@ -191,8 +191,8 @@ std::string check_indexed_article_lists(server::ServerRuntimeContext& runtime,
     const auto category_page = dispatch(std::format("/api/binary/article/list/category/{}/1/10.aeds", category_id));
     const auto category_body = fsus::test::resp_body_span(category_page);
     require(category_page.status == 200 && category_page.worker_lane == http::WorkerLane::None &&
-            category_body.data() == snapshot->preencoded_category_10_pages.front().front().raw.data() &&
-            category_body.size() == snapshot->preencoded_category_10_pages.front().front().raw.size(),
+            category_body.data() == snapshot->preencoded_category_10_pages.front().front()->raw.data() &&
+            category_body.size() == snapshot->preencoded_category_10_pages.front().front()->raw.size(),
             "A size-10 category page borrows the snapshot-preencoded frame");
     return category_popular_cursor;
 }
@@ -409,7 +409,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     server::Publications full(caps, lease);
     const auto cold = full.rebuild_from_db(pool, Class::PublicRead);
     require(cold->body_rows_read == changed_scope->articles.size() && cold->generation == changed_scope->generation &&
-            cold->preencoded_home_10.raw == changed_scope->preencoded_home_10.raw &&
+            cold->preencoded_home_10_pages.front()->raw == changed_scope->preencoded_home_10_pages.front()->raw &&
             cold->preencoded_rss.raw == changed_scope->preencoded_rss.raw,
             "Warm and full reads produce the same home and RSS bytes");
     require(cold->preencoded_tags_aeds == changed_scope->preencoded_tags_aeds &&
@@ -541,7 +541,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     server::Publications tag_reference(caps, lease);
     const auto cold_tags = tag_reference.rebuild_from_db(pool, Class::PublicRead);
     require(edited_tags->preencoded_tags_aeds == cold_tags->preencoded_tags_aeds &&
-            edited_tags->preencoded_home_10.raw == cold_tags->preencoded_home_10.raw &&
+            edited_tags->preencoded_home_10_pages.front()->raw == cold_tags->preencoded_home_10_pages.front()->raw &&
             edited_tags->search_engine.local_fspk_etag() == cold_tags->search_engine.local_fspk_etag(),
             "Warm and cold tag projection preserves taxonomy, home and local search bytes");
 
@@ -1108,6 +1108,78 @@ void test_pg_public_media_projection() {
     lease.stop();
 }
 
+void test_pg_list_page_reuse() {
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{};
+    opts.num_articles = 240;
+    (void)fsus::test::seed_dataset(db, opts);
+
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "InstanceLease::start schema verification");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool pool(cfg, 1);
+    server::Publications pubs(caps, lease);
+    const auto initial = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+    const auto check = [&](const auto& before, bool allow_reuse) {
+        const auto warm = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+        server::Publications reference(caps, lease);
+        const auto cold = reference.rebuild_from_db(pool, pg::DbClass::PublicRead);
+        require(warm->generation == cold->generation && warm->articles_by_tag == cold->articles_by_tag &&
+                warm->articles_by_category == cold->articles_by_category &&
+                warm->popular_article_order == cold->popular_article_order,
+                "Cold and warm snapshots agree on generation, postings and popularity");
+        require((warm->generation == before->generation) == allow_reuse, "Expected cursor generation");
+        std::size_t shared = 0;
+        std::size_t changed = 0;
+        const auto pages = [&](const auto& old, const auto& current, const auto& expected) {
+            require(current.size() == expected.size(), "Complete page count");
+            for (std::size_t i = 0; i < current.size(); ++i) {
+                const auto& page = current[i];
+                require(page && expected[i] && page->raw == expected[i]->raw && page->gzip == expected[i]->gzip,
+                        "Each raw and gzip list page matches full encoding");
+                if (i >= old.size()) continue;
+                if (allow_reuse && old[i]->raw == page->raw) {
+                    require(old[i] == page, "Unchanged list pages keep the original immutable bytes");
+                    ++shared;
+                } else {
+                    require(old[i] != page, "Changed list inputs or generation replace the page");
+                    ++changed;
+                }
+            }
+        };
+        pages(before->preencoded_home_10_pages, warm->preencoded_home_10_pages, cold->preencoded_home_10_pages);
+        pages(before->preencoded_home_20_pages, warm->preencoded_home_20_pages, cold->preencoded_home_20_pages);
+        pages(before->preencoded_archive_10_pages, warm->preencoded_archive_10_pages, cold->preencoded_archive_10_pages);
+        pages(before->preencoded_archive_20_pages, warm->preencoded_archive_20_pages, cold->preencoded_archive_20_pages);
+        const auto groups = [&](const auto& old, const auto& current, const auto& expected) {
+            require(current.size() == expected.size() && old.size() == current.size(), "Stable taxonomy layout");
+            for (std::size_t i = 0; i < current.size(); ++i) pages(old[i], current[i], expected[i]);
+        };
+        groups(before->preencoded_tag_10_pages, warm->preencoded_tag_10_pages, cold->preencoded_tag_10_pages);
+        groups(before->preencoded_category_10_pages, warm->preencoded_category_10_pages,
+               cold->preencoded_category_10_pages);
+        require(changed > 0 && (shared > 0) == allow_reuse, "Reuse follows the changed list dependencies");
+        return warm;
+    };
+
+    (void)db.execute("UPDATE public.article_read_total SET views=views+1 WHERE article_id=1");
+    const auto viewed = check(initial, true);
+    // Swap categories 2 and 3 while preserving both posting counts and the taxonomy epoch.
+    (void)db.execute("UPDATE public.article_revision_category SET category_id=5-category_id WHERE article_id IN (1,2)");
+    const auto moved = check(viewed, true);
+    (void)db.execute("UPDATE public.category SET name=name || ' changed' WHERE id=3");
+    const auto renamed = check(moved, true);
+    (void)db.execute("UPDATE public.site_config_override SET revision=revision+1, "
+                     "seo_json='{}', compliance_json='{}' WHERE singleton");
+    const auto configured = check(renamed, false);
+    (void)db.execute("DELETE FROM public.article_publication WHERE article_id=1");
+    const auto withdrawn = check(configured, false);
+    require(!withdrawn->article_index_by_id.contains(1) && initial->article_index_by_id.contains(1),
+            "Withdrawal preserves a pinned snapshot and removes the article from the new one");
+    lease.stop();
+}
+
 void test_pg_hot_articles_refresh_parity() {
     const auto cfg = fsus::test::require_pg_config();
     pg::PgConnection db(cfg);
@@ -1166,16 +1238,16 @@ void test_pg_hot_articles_refresh_parity() {
     const auto rebuilt_same = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
     const auto rebound_same = pubs.current_hot();
     require(rebuilt_same && rebuilt_same->generation == rebuilt->generation &&
-            rebuilt_same->preencoded_home_10.raw == rebuilt->preencoded_home_10.raw &&
-            rebuilt_same->preencoded_home_20.raw == rebuilt->preencoded_home_20.raw &&
-            rebuilt_same->preencoded_archive_10.raw == rebuilt->preencoded_archive_10.raw &&
-            rebuilt_same->preencoded_archive_20.raw == rebuilt->preencoded_archive_20.raw &&
+            rebuilt_same->preencoded_home_10_pages.front()->raw == rebuilt->preencoded_home_10_pages.front()->raw &&
+            rebuilt_same->preencoded_home_20_pages.front()->raw == rebuilt->preencoded_home_20_pages.front()->raw &&
+            rebuilt_same->preencoded_archive_10_pages.front()->raw == rebuilt->preencoded_archive_10_pages.front()->raw &&
+            rebuilt_same->preencoded_archive_20_pages.front()->raw == rebuilt->preencoded_archive_20_pages.front()->raw &&
             rebuilt_same->preencoded_home_10_pages.size() == rebuilt->preencoded_home_10_pages.size() &&
             rebuilt_same->preencoded_archive_20_pages.size() == rebuilt->preencoded_archive_20_pages.size() &&
             !rebuilt->preencoded_home_10_pages.empty() &&
-            rebuilt_same->preencoded_home_10_pages.back().raw == rebuilt->preencoded_home_10_pages.back().raw &&
+            rebuilt_same->preencoded_home_10_pages.back()->raw == rebuilt->preencoded_home_10_pages.back()->raw &&
             !rebuilt->preencoded_archive_20_pages.empty() &&
-            rebuilt_same->preencoded_archive_20_pages.back().raw == rebuilt->preencoded_archive_20_pages.back().raw &&
+            rebuilt_same->preencoded_archive_20_pages.back()->raw == rebuilt->preencoded_archive_20_pages.back()->raw &&
             rebuilt_same->preencoded_categories_aeds == rebuilt->preencoded_categories_aeds &&
             rebuilt_same->preencoded_tags_aeds == rebuilt->preencoded_tags_aeds &&
             rebound_same && rebound_same->frames_by_size[40].raw == rebound->frames_by_size[40].raw &&
@@ -2368,6 +2440,7 @@ const fsus::test::Registrar reg_comment_roots_timeout{"pg", "comment_roots_pipel
 const fsus::test::Registrar reg_hot_ref{"pg", "hot_articles_refresh_parity", fsus::test::Tier::Fast, test_pg_hot_articles_refresh_parity};
 const fsus::test::Registrar reg_cold_fmt{"pg", "cold_artifact_format_parity", fsus::test::Tier::Fast, test_pg_cold_artifact_format_parity};
 const fsus::test::Registrar reg_cold_reuse{"pg", "cold_html_reuse", fsus::test::Tier::Fast, test_pg_cold_html_reuse};
+const fsus::test::Registrar reg_list_reuse{"pg", "list_page_reuse", fsus::test::Tier::Fast, test_pg_list_page_reuse};
 const fsus::test::Registrar reg_snap_inc{"pg", "snapshot_incremental_read_and_taxonomy", fsus::test::Tier::Fast, test_pg_snapshot_incremental_read_and_taxonomy};
 const fsus::test::Registrar reg_neighbor_reuse{"pg", "neighbor_frame_incremental_reuse", fsus::test::Tier::Fast, test_pg_neighbor_frame_incremental_reuse};
 const fsus::test::Registrar reg_prewarm{"pg", "prewarm_parallel_parity", fsus::test::Tier::Full, test_pg_prewarm_parallel_parity};
